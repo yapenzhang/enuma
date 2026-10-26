@@ -152,7 +152,7 @@ def _timeseries_profiles(result) -> dict:
     h2o_L = np.asarray(jax.device_get(ctx.h2o_chol_L))
     active = np.any(temp_L != 0, axis=1) | np.any(h2o_L != 0, axis=1)
     return dict(z_km=z_km, t_ref=t_ref, vmr_ref_h2o=vmr_ref_h2o, t_dev=t_dev,
-                t_profile=t_profile, h2o_dex=h2o_dex, h2o_vmr=h2o_vmr, active=active)
+                t_profile=t_profile, h2o_dex=10.0 ** h2o_dex, h2o_vmr=h2o_vmr, active=active)
 
 
 def _timeseries_time_axis(result):
@@ -296,19 +296,19 @@ def plot_timeseries_parameters(result, output_path: str = "timeseries_parameters
             axes[0].plot(x, rel, ".-", color=c, lw=1.2, label=s)
         else:
             axes[0].axhline(float(rel[0]), color=c, ls="--", lw=1.2, label=f"{s} (shared)")
-    axes[0].set(ylabel=r"Dry column $10^{\rm dex}$", title="Dry-species relative columns")
+    axes[0].set(ylabel=r"Dry column / reference", title="Dry-species relative columns")
     axes[0].legend(fontsize="x-small", ncol=2)
     _airmass_twin(axes[0])
 
     # Panel 1: H2O column proxy + airmass twin.
     axes[1].plot(x, h2o_col, "C0.-", lw=1.2)
-    axes[1].set(ylabel="Mean H2O dex", title="H2O column proxy")
+    axes[1].set(ylabel="Mean H2O / reference", title="H2O column")
     _airmass_twin(axes[1])
 
     # Panel 2: temperature proxy.
     axes[2].plot(x, t_col, "C3.-", lw=1.2)
     # axes[2].axhline(0.0, color="k", ls=":", lw=0.8, alpha=0.6)
-    axes[2].set(ylabel=r"Mean $\Delta T/T_{\rm ref}$ [%]", title="Temperature proxy")
+    axes[2].set(ylabel=r"Mean $\Delta T/T_{\rm ref}$ [%]", title="Temperature")
 
     for ax in axes:
         ax.grid(True, alpha=0.3); ax.minorticks_on()

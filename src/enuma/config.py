@@ -242,7 +242,7 @@ class FitConfig:
     # ---- Learned stellar template (stellar_model="gp") ----
     #: ``"newera"`` multiplies the fixed PHOENIX-NewEra template (when
     #: ``stellar_enabled``). ``"gp"`` learns the stellar spectrum from the data, in
-    #: one or several nights (:func:`~enuma.inference.stellar_em.fit_nights`); it
+    #: one or several nights (:func:`~enuma.inference.fit.fit_nights`); it
     #: needs a time series.
     stellar_model: str = "newera"
     #: Mean of the learned template's prior: ``"newera"`` (the template selected by

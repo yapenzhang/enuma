@@ -10,9 +10,9 @@ Public API (typical user workflow):
 
 Lower-level building blocks live in role-based subpackages and can be imported
 directly: ``enuma.model`` (forward model + setup, opacities, atmosphere),
-``enuma.inference`` (sites, NumPyro model, SVI runner, fit), ``enuma.io``
-(loading + persistence), plus the top-level ``enuma.state``,
-``enuma.config``, ``enuma.constants``, and ``enuma.plotting``.
+``enuma.inference`` (sites, NumPyro model, SVI runner, fits, learned stellar
+template), ``enuma.io`` (loading + persistence), plus the top-level
+``enuma.state``, ``enuma.config``, ``enuma.constants``, and ``enuma.plotting``.
 """
 
 from enuma.backend import set_device, set_num_threads
@@ -24,10 +24,12 @@ from enuma.model.setup import build_context, get_observatory, setup_model
 from enuma.config import FitConfig
 from enuma.inference.fit import (
     FitResult,
+    MultiNightResult,
+    fit_nights,
     fit_spectrum,
     fit_timeseries,
 )
-from enuma.inference.stellar_em import MultiNightResult, fit_nights, mask_order_overlaps
+from enuma.inference.stellar import mask_order_overlaps
 from enuma.model.forward import forward_model, forward_model_batched
 from enuma.io.results import (
     generate_best_fit_spectrum,

@@ -32,10 +32,7 @@ SVI optimizer
 Learned stellar template
 ------------------------
 
-.. automodapi:: enuma.inference.stellar_em
-   :no-inheritance-diagram:
-
-.. automodapi:: enuma.inference.stellar_gp
+.. automodapi:: enuma.inference.stellar
    :no-inheritance-diagram:
 
 

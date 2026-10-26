@@ -3,9 +3,10 @@ high-level fit entry points.
 
 ``sites`` is the registry of fittable quantities (and samples them via
 ``draw_sites``); ``optimizer`` runs AutoDelta SVI; ``fit`` defines the generative
-model (``telluric_model``) and wires everything into :func:`fit_spectrum` /
-:func:`fit_timeseries`. ``stellar_gp`` (with the banded solver ``banded``) and
-``stellar_em`` learn the stellar spectrum from the data (:func:`fit_nights`).
+model (``telluric_model``) and every fit entry point: :func:`fit_spectrum`,
+:func:`fit_timeseries` and :func:`fit_nights`. ``stellar`` is the learned stellar
+template, whose star step :func:`fit_nights` alternates with the SVI; it solves
+with the block-tridiagonal algebra of ``banded``.
 """
 
 from enuma.inference.sites import (
@@ -19,9 +20,15 @@ from enuma.inference.sites import (
     resolve_fit_species,
 )
 from enuma.inference.optimizer import run_svi
-from enuma.inference.fit import FitResult, fit_spectrum, fit_timeseries, telluric_model
-from enuma.inference.stellar_gp import StellarTemplate
-from enuma.inference.stellar_em import MultiNightResult, fit_nights, mask_order_overlaps
+from enuma.inference.fit import (
+    FitResult,
+    MultiNightResult,
+    fit_nights,
+    fit_spectrum,
+    fit_timeseries,
+    telluric_model,
+)
+from enuma.inference.stellar import StellarTemplate, mask_order_overlaps
 
 __all__ = [
     "Param",

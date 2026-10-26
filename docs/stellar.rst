@@ -33,7 +33,7 @@ Quick start
     multi.stellar.flux, multi.stellar.sigma    # template and its error bars
 
 The night is first fitted with the fixed NewEra template (pass ``initial=`` to
-:func:`~enuma.inference.stellar_em.fit_nights` to reuse earlier fits). Then the
+:func:`~enuma.inference.fit.fit_nights` to reuse earlier fits). Then the
 template and the tellurics are refined in turn. See :example:`fit_mdwarf_gp.py`.
 
 
@@ -288,7 +288,11 @@ with :math:`S = \mathrm{diag}(1/\sqrt{M_{jj}})`, and the results are mapped back
    \ln\det M = \ln\det \tilde{M} - 2 \sum_j \ln S_{jj}, \qquad
    [M^{-1}]_{jj} = S_{jj}^2\, [\tilde{M}^{-1}]_{jj}.
 
-This keeps the float32 Cholesky factorisation accurate.
+This keeps the float32 Cholesky factorisation accurate, provided every product
+runs in full float32. On GPUs JAX defaults to TF32, which keeps about 3
+significant digits. With it the evidence is too noisy to optimise, and the
+factorisation can break down, so the template code asks for full precision as
+the forward model does.
 
 **Error bars.** The error bars need only the diagonal of :math:`\Sigma = M^{-1} =
 L^{-\mathsf T} L^{-1}`. The identity :math:`\Sigma L = L^{-\mathsf T}` has a block
@@ -357,10 +361,11 @@ The loop
 
 1. Fit each night with the fixed NewEra template, giving tellurics θ and the RV.
    The RV is then held fixed: it defines the template's rest frame.
-2. **Star step**: refit the continuum (linear once the template is fixed), build
-   ``A_n`` at θ, refit the hyperparameters, and solve for the template.
+2. **Star step**: build ``A_n`` at θ, refit the hyperparameters, and solve for
+   the template. Then refit the continuum for the new template; it is linear
+   once the template is fixed.
 3. **Telluric step**: refit θ with the template fixed. This is the usual SVI,
-   warm-started, with ``stellar_mstep_steps`` steps.
+   warm-started from that continuum, with ``stellar_mstep_steps`` steps.
 4. Repeat ``stellar_em_iterations`` times, then finish with a star step at the
    final θ, which also gives the error bars.
 
@@ -424,7 +429,7 @@ unmasked pixels at one wavelength. Orders that overlap, as in most echelle
 spectrographs, or that lie closer together than about the LSF window, are
 therefore masked apart before the fit starts. ``fit_timeseries`` and
 ``fit_nights`` do this themselves with
-:func:`~enuma.inference.stellar_em.mask_order_overlaps`, which can also be called
+:func:`~enuma.inference.stellar.mask_order_overlaps`, which can also be called
 on its own to see the mask:
 
 .. code-block:: python
@@ -491,7 +496,7 @@ Outputs
 *******
 
 The result's ``stellar`` field is a
-:class:`~enuma.inference.stellar_gp.StellarTemplate`, saved by ``res.plot()`` as
+:class:`~enuma.inference.stellar.StellarTemplate`, saved by ``res.plot()`` as
 ``stellar_template.npz``:
 
 * ``wave``: rest-frame node wavelengths;

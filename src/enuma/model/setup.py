@@ -121,8 +121,12 @@ def _opacity_wave_range(obs_wave) -> Tuple[float, float]:
             float(obs_wave[-1, -1]) * (1.0 + OPACITY_WAVE_PAD_FRAC))
 
 
-def load_opacities(fit_config: FitConfig, obs_wave) -> Tuple[dict, np.ndarray]:
-    return get_opacities(list(fit_config.species), _opacity_wave_range(obs_wave),
+def load_opacities(fit_config: FitConfig, *obs_waves) -> Tuple[dict, np.ndarray]:
+    """The opacity grids over the padded span of an observed wavelength grid, or of
+    several, such as the nights of :func:`~enuma.inference.fit.fit_nights`, which
+    then share one set."""
+    lo, hi = zip(*(_opacity_wave_range(w) for w in obs_waves))
+    return get_opacities(list(fit_config.species), (min(lo), max(hi)),
                          opacity_dir=fit_config.opacity_dir)
 
 

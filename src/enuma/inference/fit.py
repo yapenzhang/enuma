@@ -1,6 +1,12 @@
+"""Every fit entry point: :func:`fit_spectrum` (one exposure), :func:`fit_timeseries`
+(one night) and :func:`fit_nights` (one or several nights with the learned stellar
+template), and the NumPyro model they share (:func:`telluric_model`)."""
+
+import dataclasses
+import itertools
 import logging
 from pathlib import Path
-from typing import Dict, List, NamedTuple, Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import jax
 import jax.numpy as jnp
@@ -22,6 +28,7 @@ from enuma.inference.sites import (
     resolve_fit_species,
 )
 from enuma.inference.optimizer import run_svi
+from enuma.inference.stellar import StellarTemplate, TemplateSolver, mask_order_overlaps
 from enuma.state import (
     Layout,
     ModelConfig,
@@ -33,9 +40,11 @@ from enuma.state import (
 
 __all__ = [
     "FitResult",
+    "MultiNightResult",
     "telluric_model",
     "fit_spectrum",
     "fit_timeseries",
+    "fit_nights",
 ]
 
 logger = logging.getLogger("enuma.inference.fit")
@@ -77,10 +86,10 @@ class FitResult(NamedTuple):
     #: or ``None`` when the result is rebuilt from a saved best fit.
     param_history: Optional[tuple] = None
     #: The learned stellar template (``stellar_model="gp"``), a
-    #: :class:`~enuma.inference.stellar_gp.StellarTemplate`; ``None`` otherwise.
-    stellar: Optional[object] = None
+    #: :class:`~enuma.inference.stellar.StellarTemplate`; ``None`` otherwise.
+    stellar: Optional[StellarTemplate] = None
     #: One dict per round of the template fit (``stellar_model="gp"``); ``None``
-    #: otherwise. See :func:`~enuma.inference.stellar_em.fit_nights`.
+    #: otherwise. See :func:`fit_nights`.
     stellar_history: Optional[list] = None
 
     def plot(self, output_dir: str = ".", *,
@@ -143,6 +152,19 @@ class FitResult(NamedTuple):
                                   self.dry_species, self.layout)
         n_free = sum(int(np.size(v)) for v in free.values())
         return chi2 / max(n_pix - n_free, 1), n_pix, n_free
+
+
+class MultiNightResult(NamedTuple):
+    """Result of :func:`fit_nights`."""
+    #: Final fit of every night: the learned template is in ``context`` (so
+    #: ``forward_model_batched`` reproduces the model) and in ``stellar``.
+    nights: Tuple[FitResult, ...]
+    #: The learned template with error bars and hyperparameters.
+    stellar: StellarTemplate
+    #: One dict per star step (round), see :func:`fit_nights`.
+    history: List[dict]
+    #: The fixed-template fits that seeded the loop, one per night.
+    initial: Tuple[FitResult, ...]
 
 
 def _log_fit_quality(result: FitResult) -> None:
@@ -308,10 +330,21 @@ class _Prepared(NamedTuple):
 
 
 def _prepare(data: dict, fit_config: FitConfig, n_exp: int, *,
-             opacities=None) -> _Prepared:
-    """Load the observation, build the context and partition the sites."""
+             opacities=None, template_rv: Optional[float] = None) -> _Prepared:
+    """Load the observation, build the context and partition the sites.
+
+    With ``template_rv`` the model takes the learned stellar template of
+    :func:`fit_nights` in place of NewEra: a spectrum on the model grid in the stellar
+    rest frame (the solver puts it in the context), Doppler-shifted by the RV pinned
+    at ``template_rv`` and not rotated, as it is the broadened spectrum already.
+    ``fit_config`` then leaves ``stellar_enabled`` off, so that no NewEra template is
+    loaded and the RV and vsini stay pinned."""
     obs_flux, obs_err, obs_mask = _load_observation(data, fit_config)
     context, config = build_context(data, fit_config, Layout(n_exp=n_exp), opacities=opacities)
+    if template_rv is not None:
+        config = config._replace(stellar_enabled=True, stellar_rot_half_width=0,
+                                 stellar_rv_init=float(template_rv), stellar_vsini_init=0.0)
+        context = context._replace(stellar_dv_kms=context.model_dv_kms)
     dry_species = dry_species_of(context, tuple(fit_config.species))
     per_exp = per_exposure_sites(fit_config, dry_species) if n_exp else frozenset()
     layout = Layout(n_exp=n_exp, per_exposure=per_exp)
@@ -470,11 +503,10 @@ def fit_timeseries(data: dict, fit_config: FitConfig = FitConfig(), *,
         :func:`~enuma.model.forward.forward_model_batched`.
 
         With ``fit_config.stellar_model="gp"`` the stellar spectrum is learned from
-        the data (:func:`~enuma.inference.stellar_em.fit_nights` with one night);
-        the result then also carries ``stellar`` and ``stellar_history``.
+        the data (:func:`fit_nights` with one night); the result then also carries
+        ``stellar`` and ``stellar_history``.
     """
     if fit_config.stellar_model == "gp":
-        from enuma.inference.stellar_em import fit_nights
         return fit_nights([data], fit_config, print_freq=print_freq,
                           rng_seed=rng_seed).nights[0]
 
@@ -492,3 +524,156 @@ def fit_timeseries(data: dict, fit_config: FitConfig = FitConfig(), *,
     #TODO: save best-fit params and models
 
     return result
+
+
+def fit_nights(datasets: Sequence[dict], fit_config: FitConfig = FitConfig(), *,
+               initial: Optional[Sequence[FitResult]] = None,
+               print_freq: int = 10, rng_seed: int = 42) -> MultiNightResult:
+    """Learn the stellar spectrum and the tellurics from one or several nights.
+
+    All nights must observe the same star with the same instrument setting. Each
+    night keeps its own telluric and instrument parameters; the stellar spectrum
+    is one template, in the star's rest frame, shared by every night. Orders that
+    overlap in wavelength are first masked apart with
+    :func:`~enuma.inference.stellar.mask_order_overlaps`, and the results carry that
+    mask. The fit then runs the loop of ``docs/stellar.rst``:
+
+    0. Fit every night with the fixed NewEra template, unless ``initial`` is given.
+       This gives the tellurics and the stellar RV, which then defines the
+       template's rest frame.
+    1. **Star step** (:class:`~enuma.inference.stellar.TemplateSolver`), with the
+       tellurics fixed: refit the prior's hyperparameters by the evidence and solve
+       for the template, shared by every night. Then refit the continuum, which is
+       linear given the template.
+    2. **Telluric step**, with the template fixed: refit every night with the SVI,
+       warm-started from the previous round.
+    3. Repeat ``stellar_em_iterations`` times; finish with a star step at the final
+       tellurics, which also gives the template's error bars.
+
+    The prior mean, the reference spectrum (NewEra, flat, or a file), stays fixed in
+    every round; only the template, the tellurics and the hyperparameters change.
+
+    Args:
+        datasets: night dicts, as for :func:`fit_timeseries`.
+        fit_config: the fit configuration; the ``stellar_*`` knobs of the learned
+            template (``stellar_reference``, ``stellar_node_kms``,
+            ``stellar_gp_length_kms``, ``stellar_gp_sigma``,
+            ``stellar_em_iterations``, ``stellar_mstep_steps``, ``stellar_em_tol``)
+            apply. ``stellar_model`` itself is not consulted.
+        initial: optional seed fits, one per night (e.g. earlier
+            ``fit_timeseries`` results with the NewEra template). Without them every
+            night is first fitted with the fixed template.
+        print_freq: progress-bar update cadence (cosmetic).
+        rng_seed: PRNG seed for the SVI runs.
+
+    Returns:
+        A :class:`MultiNightResult`. Each entry of ``history`` describes one star
+        step: ``round``, ``neg2_lnz`` (−2 ln evidence without the data-only
+        constant), ``chi2``, ``penalty``, ``logdet_post``, ``logdet_prior``, the
+        hyperparameters (``sigma``, ``alpha`` and ``ell_kms``, per order),
+        the dry-species columns per night (``dry``), and, after the
+        telluric step, ``mstep_loss`` (final SVI loss per night).
+    """
+    fc = fit_config
+    if fc.fit_windows:
+        raise NotImplementedError("fit_windows is not supported with the learned template.")
+    datasets = list(datasets)
+    if initial is not None and len(initial) != len(datasets):
+        raise ValueError("Pass one initial fit per night.")
+
+    # One set of opacity grids serves every night. Every order gets its own template
+    # nodes: overlapping orders are masked apart first, so that the seed fits see the
+    # same pixels.
+    opacities = load_opacities(fc, *(np.asarray(d["wave"], np.float64) for d in datasets))
+    datasets = mask_order_overlaps(datasets, fc, model_wave=opacities[1])
+
+    # 0. Seed fits with the fixed template: the tellurics, and the stellar rest frame.
+    if initial is None:
+        newera = fc.stellar_teff is not None and fc.stellar_logg is not None
+        logger.info("Seed fits with the %s.", "NewEra template" if newera
+                    else "tellurics only (no stellar_teff/logg)")
+        fc_seed = dataclasses.replace(fc, stellar_model="newera", stellar_enabled=newera)
+        initial = [_fit_full(d, fc_seed, int(np.shape(d["flux"])[0]), print_freq=print_freq,
+                             rng_seed=rng_seed, opacities=opacities) for d in datasets]
+    initial = tuple(initial)
+    seeded_star = all(r.config.stellar_enabled for r in initial)
+    rv = float(fc.rv_kms)
+    if seeded_star and fc.fit_rv:
+        rvs = [float(np.asarray(r.sites["rv_systemic"])) for r in initial]
+        rv = float(np.median(rvs))
+        if np.ptp(rvs) > 0.5:
+            logger.warning("Seed fits disagree on the systemic RV (%s km/s); using %.2f.",
+                           ", ".join(f"{x:.2f}" for x in rvs), rv)
+    vsini = (float(np.median([np.asarray(r.sites["vsini"]) for r in initial]))
+             if seeded_star else float(fc.vsini))
+
+    # The nights with the learned template in place of NewEra. Every free site starts
+    # from the seed fit where the shapes agree.
+    fc_gp = dataclasses.replace(fc, stellar_enabled=False)
+    preps, sites = [], []
+    for data, seed in zip(datasets, initial):
+        prep = _prepare(data, fc_gp, int(np.shape(data["flux"])[0]), opacities=opacities,
+                        template_rv=rv)
+        start = {k: jnp.asarray(seed.sites[k]) for k, v in prep.init_values.items()
+                 if k in seed.sites and np.shape(seed.sites[k]) == np.shape(v)}
+        fresh = [k for k in prep.init_values if k not in start]
+        if fresh:
+            logger.info("Seed fit has no matching value for %s; starting from the defaults.",
+                        fresh)
+        preps.append(prep)
+        sites.append({**prep.fixed_values, **prep.init_values, **start})
+    solver = TemplateSolver(preps, [d["wave"] for d in datasets],
+                            [sites_to_params(s, p.dry_species) for s, p in zip(sites, preps)],
+                            fc, opacities=opacities, rv_kms=rv, vsini_kms=vsini)
+
+    fc_m = dataclasses.replace(fc_gp, max_steps=fc.stellar_mstep_steps)
+    history: List[dict] = []
+    last: List[Optional[FitResult]] = [None] * len(preps)     # the latest telluric step
+    losses: List[List[float]] = [[] for _ in preps]
+    n_rounds = fc.stellar_em_iterations
+    for r in itertools.count():
+        final = r >= n_rounds
+        # 1. Star step at the current tellurics and continuum, which the seed fit or the
+        #    last telluric step fitted together for the current template.
+        params = [sites_to_params(s, p.dry_species) for s, p in zip(sites, preps)]
+        history.append(dict(
+            round=r, **solver.solve(params, final=final),
+            dry=[{k[len("dry_vmr_"):]: np.asarray(v).ravel().tolist()
+                  for k, v in s.items() if k.startswith("dry_vmr_")} for s in sites]))
+        # The template changed: refit the continuum for it, so the telluric step starts
+        # from it and the results carry it.
+        for i, prep in enumerate(preps):
+            if "continuum_coeffs" in prep.init_values:
+                sites[i]["continuum_coeffs"] = solver.continuum(i, params[i])
+        if final:
+            break
+        if fc.stellar_em_tol > 0 and r > 0:
+            prev = history[-2]["neg2_lnz"]
+            if abs(prev - history[-1]["neg2_lnz"]) <= fc.stellar_em_tol * abs(prev):
+                n_rounds = r + 1          # converged: one more telluric step, then finish
+
+        # 2. Telluric step with the template fixed.
+        mstep_loss = []
+        for i, prep in enumerate(preps):
+            res = _optimize(prep._replace(context=solver.context(i),
+                                          init_values={k: sites[i][k] for k in prep.init_values}),
+                            datasets[i], fc_m, print_freq=print_freq, rng_seed=rng_seed)
+            last[i], sites[i] = res, dict(res.sites)
+            losses[i].extend(res.losses)
+            mstep_loss.append(float(res.losses[-1]))
+        history[-1]["mstep_loss"] = mstep_loss
+
+    # The final template goes with the final sites, whose continuum was refitted for it.
+    stellar = solver.result()
+    nights = []
+    for i, prep in enumerate(preps):
+        nights.append(FitResult(
+            params=sites_to_params(sites[i], prep.dry_species), sites=sites[i],
+            losses=losses[i], data=datasets[i], obs_mask=prep.obs_mask,
+            context=solver.context(i), config=prep.config, fit_config=fc,
+            dry_species=prep.dry_species, layout=prep.layout,
+            param_history=None if last[i] is None else last[i].param_history,
+            stellar=stellar, stellar_history=history))
+        _log_fit_quality(nights[-1])
+    return MultiNightResult(nights=tuple(nights), stellar=stellar, history=history,
+                            initial=initial)

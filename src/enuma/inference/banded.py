@@ -10,19 +10,27 @@ stored as two arrays:
 
 The Cholesky factor ``M = L Lᵀ`` is block lower-bidiagonal and is stored the same
 way: ``Ld`` ``(K, B, B)`` holds the lower-triangular diagonal blocks ``L[k, k]`` and
-``Ls`` ``(K − 1, B, B)`` the blocks ``L[k + 1, k]``.
+``Ls`` ``(K − 1, B, B)`` the blocks ``L[k + 1, k]``. :func:`band_to_blocks` converts a
+matrix kept in upper-band storage to this form.
 
 Every function is a ``lax.scan`` over the K blocks, so it is jit-compatible,
 differentiable, costs ``O(K·B³)``, and batches over leading axes with ``jax.vmap``.
-The stellar template (:mod:`enuma.inference.stellar_gp`) uses this for its normal
+The stellar template (:mod:`enuma.inference.stellar`) uses this for its normal
 equations, whose bandwidth is set by the LSF.
+
+Every product runs in full float32 (``MATMUL_PRECISION``). JAX's GPU default,
+TF32, keeps about 3 significant digits, too few to factorise matrices with
+condition numbers of 10³–10⁴ like the template's.
 """
 
 import jax
 import jax.numpy as jnp
 from jax.scipy.linalg import solve_triangular
 
+from enuma.constants import MATMUL_PRECISION
+
 __all__ = [
+    "band_to_blocks",
     "block_cholesky",
     "block_solve",
     "block_logdet",
@@ -31,6 +39,11 @@ __all__ = [
     "block_to_dense",
     "jacobi_scale",
 ]
+
+
+def _mm(a: jnp.ndarray, b: jnp.ndarray) -> jnp.ndarray:
+    """``a @ b`` in full float32."""
+    return jnp.matmul(a, b, precision=MATMUL_PRECISION)
 
 
 def _pad_front(sub: jnp.ndarray) -> jnp.ndarray:
@@ -43,6 +56,21 @@ def _pad_back(sub: jnp.ndarray) -> jnp.ndarray:
     """``(K − 1, B, B)`` → ``(K, B, B)`` with a zero block at the end, so block ``k``
     holds ``L[k + 1, k]`` (zero for the last block)."""
     return jnp.concatenate([sub, jnp.zeros_like(sub[:1])], axis=0)
+
+
+def band_to_blocks(band: jnp.ndarray):
+    """Upper-band storage ``(K·B, B)``, ``band[i, d] = M[i, i + d]``, → the
+    block-tridiagonal ``(diag (K, B, B), sub (K − 1, B, B))``."""
+    n_pad, B = band.shape
+    K = n_pad // B
+    i = jnp.arange(B)[:, None]
+    j = jnp.arange(B)[None, :]
+    k = jnp.arange(K)[:, None, None]
+    diag = band[k * B + jnp.minimum(i, j), jnp.abs(i - j)]
+    # M[(k+1)B + i, kB + j] = band[kB + j, B + i − j], nonzero only when i < j.
+    ks = jnp.arange(K - 1)[:, None, None]
+    sub = jnp.where(i < j, band[ks * B + j, jnp.minimum(B + i - j, B - 1)], 0.0)
+    return diag, sub
 
 
 def block_cholesky(diag: jnp.ndarray, sub: jnp.ndarray):
@@ -61,7 +89,7 @@ def block_cholesky(diag: jnp.ndarray, sub: jnp.ndarray):
     def step(Ld_prev, inputs):
         D_k, E_k = inputs
         Ls_k = solve_triangular(Ld_prev, E_k.T, lower=True).T
-        Ld_k = jnp.linalg.cholesky(D_k - Ls_k @ Ls_k.T)
+        Ld_k = jnp.linalg.cholesky(D_k - _mm(Ls_k, Ls_k.T))
         return Ld_k, (Ld_k, Ls_k)
 
     _, (Ld, Ls_all) = jax.lax.scan(step, jnp.eye(B, dtype=diag.dtype),
@@ -77,14 +105,14 @@ def block_solve(Ld: jnp.ndarray, Ls: jnp.ndarray, rhs: jnp.ndarray) -> jnp.ndarr
     """
     def forward(y_prev, inputs):
         Ld_k, Lprev_k, r_k = inputs
-        y_k = solve_triangular(Ld_k, r_k - Lprev_k @ y_prev, lower=True)
+        y_k = solve_triangular(Ld_k, r_k - _mm(Lprev_k, y_prev), lower=True)
         return y_k, y_k
 
     _, y = jax.lax.scan(forward, jnp.zeros_like(rhs[0]), (Ld, _pad_front(Ls), rhs))
 
     def backward(x_next, inputs):
         Ld_k, Lnext_k, y_k = inputs
-        x_k = solve_triangular(Ld_k, y_k - Lnext_k.T @ x_next, lower=True, trans="T")
+        x_k = solve_triangular(Ld_k, y_k - _mm(Lnext_k.T, x_next), lower=True, trans="T")
         return x_k, x_k
 
     _, x = jax.lax.scan(backward, jnp.zeros_like(rhs[0]), (Ld, _pad_back(Ls), y),
@@ -112,8 +140,8 @@ def block_inverse_diag(Ld: jnp.ndarray, Ls: jnp.ndarray) -> jnp.ndarray:
     def step(S_next, inputs):
         Ld_k, Lnext_k = inputs
         Linv = solve_triangular(Ld_k, eye, lower=True)
-        S_off = -S_next @ Lnext_k @ Linv
-        S_kk = Linv.T @ (Linv - Lnext_k.T @ S_off)
+        S_off = -_mm(_mm(S_next, Lnext_k), Linv)
+        S_kk = _mm(Linv.T, Linv - _mm(Lnext_k.T, S_off))
         return S_kk, jnp.diagonal(S_kk)
 
     _, d = jax.lax.scan(step, jnp.zeros_like(Ld[0]), (Ld, _pad_back(Ls)), reverse=True)
@@ -122,9 +150,10 @@ def block_inverse_diag(Ld: jnp.ndarray, Ls: jnp.ndarray) -> jnp.ndarray:
 
 def block_matvec(diag: jnp.ndarray, sub: jnp.ndarray, x: jnp.ndarray) -> jnp.ndarray:
     """``M x`` for ``x`` of shape ``(K, B)``."""
-    y = jnp.einsum("kij,kj->ki", diag, x)
-    y = y.at[1:].add(jnp.einsum("kij,kj->ki", sub, x[:-1]))
-    y = y.at[:-1].add(jnp.einsum("kji,kj->ki", sub, x[1:]))
+    mv = lambda spec, m, v: jnp.einsum(spec, m, v, precision=MATMUL_PRECISION)
+    y = mv("kij,kj->ki", diag, x)
+    y = y.at[1:].add(mv("kij,kj->ki", sub, x[:-1]))
+    y = y.at[:-1].add(mv("kji,kj->ki", sub, x[1:]))
     return y
 
 
