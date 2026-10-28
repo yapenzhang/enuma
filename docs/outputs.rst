@@ -95,8 +95,9 @@ leading ``(N,)`` axis.
      - log10 offset of each dry species' VMR profile from its reference (MIPAS,
        with CO2, CH4 and N2O at the observation date). A value of 0.05 means the
        column is 10\ :sup:`0.05` ≈ 1.12 times the reference. Its posterior σ is
-       ``result.profile_info.dry_sigma_dex[species]``, marginalised over the T and
-       H2O profiles and the LSF; the fit log lists every offset with its σ. The σ
+       ``result.profile_info.dry_sigma_dex[species]``, marginalised over every other
+       free parameter (the T and H2O profiles, the LSF, the wavelength solution and
+       the continuum); the fit log lists every offset with its σ. The σ
        are statistical: they take the noise model at face value, so when the reduced
        χ² is well above 1, scale them by its square root at least.
    * - ``resolution_coeffs``

@@ -84,9 +84,15 @@ linearised about the starting point:
 The columns ``v_i`` of ``V`` give the profile *modes*, ``S_a^½ v_i``. The spectrum
 measures mode ``i`` ``λ_i²`` times as precisely as the prior knows it: its posterior
 variance is ``1 / (1 + λ_i²)`` of its prior variance, and it carries
-``λ_i² / (1 + λ_i²)`` degrees of freedom for signal (DOFS). Each profile is
-retrieved jointly with the parameters it trades with: the other profile, the
-dry-species columns, and the LSF width.
+``λ_i² / (1 + λ_i²)`` degrees of freedom for signal (DOFS).
+
+Each profile is retrieved jointly with every other free parameter: the other
+profile, the dry-species columns, the LSF, the wavelength solution, the continuum
+and, when fitted, the stellar RV and vsini. Their uncertainty acts on the profile as
+extra noise, correlated across pixels: with ``K_b`` their weighting functions and
+``S_b`` their prior covariance, ``S_ε`` becomes ``S_y = S_ε + K_b S_b K_bᵀ`` and
+``K̃ = S_y^-½ K S_a^½``. This is exactly the profile's block of the retrieval
+covariance ``Ŝ`` of all the free parameters together.
 
 The fit keeps the modes with ``λ_i ≥ profile_min_singular_value`` (1 by default: the
 spectrum measures them at least as well as the prior knows them) and leaves the
@@ -96,7 +102,7 @@ CRIRES+ K-band example (S/N ≈ 600) each profile gets three modes, with about 3
 each. The H2O modes fade out between 12 and 16 km, above almost all of the water
 column. The T modes reach about 20 km through the CO2, CH4, N2O and CO lines. The
 fit log lists the modes with their singular values. The result carries the
-posterior σ of every layer, ``√diag Ŝ`` with ``Ŝ = (Kᵀ S_ε⁻¹ K + S_a⁻¹)⁻¹``
+posterior σ of every layer, ``√diag Ŝ`` with ``Ŝ = (Kᵀ S_y⁻¹ K + S_a⁻¹)⁻¹``
 re-evaluated at the best fit (``FitResult.profile_info``).
 
 This has two effects:
@@ -124,7 +130,7 @@ diagnostic of the model rather than an estimate of the atmosphere.
 **Other species.** Each dry species in ``fit_species`` gets a single scalar
 offset δ (in dex) that scales its whole profile, ``VMR = VMR_ref · 10^δ``. The
 profile shape stays that of the reference. Its posterior σ is its element of the
-same ``Ŝ``, with T, H2O and the LSF retrieved jointly
+same ``Ŝ``, with every other free parameter retrieved jointly
 (``FitResult.profile_info.dry_sigma_dex``).
 
 
