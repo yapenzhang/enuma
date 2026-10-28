@@ -12,7 +12,7 @@ from enuma.model.forward import LSF_PROFILE_CHOICES
 from enuma.model.opacity import get_opacities
 from enuma.model.profile import (
     build_altitude_grid,
-    build_gp_factors,
+    build_profile_priors,
     build_reference_atmosphere,
 )
 from enuma.model.stellar import build_stellar_from_config
@@ -210,7 +210,9 @@ def setup_model(fit_config: FitConfig, obs_wave, *,
         fc, z_centers, z_boundaries, fc.cache_dir,
         obs_mjd=obs_mjd, location=location, pwv_mm=pwv_mm,
         rh_pct=rh_pct, ambient_temp_k=ambient_temp_k)
-    temp_chol_L, h2o_chol_L = build_gp_factors(fc, z_centers)
+    temp_prior_chol, h2o_prior_chol = (
+        jnp.asarray(s, dtype=jnp.float32)
+        for s in build_profile_priors(fc, z_centers, t_ref_centers))
 
     # Model grid velocity step (the opacity grid is uniform in velocity) and the
     # GDAS winds on the layer grid (zeros when winds are unavailable).
@@ -245,8 +247,12 @@ def setup_model(fit_config: FitConfig, obs_wave, *,
         order_ref_wave=jnp.asarray(meta.order_ref_wave),
         model_wave_off=jnp.asarray(meta.model_wave_off),
         obs_wave_off=jnp.asarray(meta.obs_wave_off),
-        temp_chol_L=temp_chol_L,
-        h2o_chol_L=h2o_chol_L,
+        temp_basis=temp_prior_chol,
+        h2o_basis=h2o_prior_chol,
+        temp_latent_sd=jnp.ones(temp_prior_chol.shape[1], dtype=jnp.float32),
+        h2o_latent_sd=jnp.ones(h2o_prior_chol.shape[1], dtype=jnp.float32),
+        temp_prior_chol=temp_prior_chol,
+        h2o_prior_chol=h2o_prior_chol,
         cont_bspline_matrix=jnp.array(cont_bspline_matrix),
         airmass=jnp.asarray(airmass),
         baryrv=jnp.zeros_like(jnp.asarray(airmass)),

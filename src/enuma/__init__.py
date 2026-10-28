@@ -32,6 +32,7 @@ from enuma.inference.fit import (
 from enuma.inference.stellar import mask_order_overlaps
 from enuma.model.forward import forward_model, forward_model_batched
 from enuma.io.results import (
+    apply_saved_profile_bases,
     generate_best_fit_spectrum,
     load_best_fit_params_json,
     save_best_fit_params_json,
@@ -70,6 +71,7 @@ __all__ = [
     "MultiNightResult",
     "save_best_fit_params_json",
     "load_best_fit_params_json",
+    "apply_saved_profile_bases",
     "save_best_fit_spectrum_txt",
     "generate_best_fit_spectrum",
     # Stellar templates

@@ -9,7 +9,8 @@ The ``FitConfig``-driven builders ``setup_model`` consumes also live here: the
 layer grid (``build_altitude_grid``), the reference T/P/VMR on it
 (``build_reference_atmosphere``, with CO2/CH4/N2O brought to the observation date
 and H2O scaled to the target PWV or, failing that, the surface relative
-humidity), and the per-layer GP prior factors (``build_gp_factors``).
+humidity), and the GP priors on the T and H2O deviations
+(``build_profile_priors``).
 """
 
 import datetime as dt
@@ -34,7 +35,7 @@ __all__ = [
     "build_altitude_grid",
     "build_reference_atmosphere",
     "GP_KERNEL_CHOICES",
-    "build_gp_factors",
+    "build_profile_priors",
 ]
 
 logger = logging.getLogger("enuma.model.profile")
@@ -570,69 +571,60 @@ def build_reference_atmosphere(fc: FitConfig, z_centers, z_boundaries, cache_dir
 
 
 # ---------------------------------------------------------------------------
-# Per-layer GP priors on the T and H2O profile deviations
+# GP priors on the T and H2O profile deviations
 # ---------------------------------------------------------------------------
 
 GP_KERNEL_CHOICES = ("matern52", "matern32", "rbf", "rq")
 
+# Diagonal jitter of a prior covariance, relative to each layer's variance: enough to
+# factor the near-singular kernel of the thin bottom layers, too small to act as
+# independent layer-to-layer noise.
+_PRIOR_JITTER = 1e-6
 
-def _kernel_matrix(z_grid_km, kernel_name: str, length_scale) -> jnp.ndarray:
-    """Unit-amplitude covariance ``K[i,j] = k(|z_i - z_j| / length_scale)``.
 
-    ``z_grid_km`` is the 1-D vector of layer-centre altitudes (km). Operation
-    order mirrors tinygp's so the resulting Cholesky factor is bit-for-bit the
-    same as before this kernel was inlined.
+def _kernel_matrix(z_grid_km, kernel_name: str, length_scale) -> np.ndarray:
+    """Unit-amplitude covariance ``K[i,j] = k(|z_i - z_j| / length_scale)`` in float64.
+
+    ``z_grid_km`` is the 1-D vector of layer-centre altitudes (km).
     """
-    z = jnp.asarray(z_grid_km)
+    z = np.asarray(z_grid_km, dtype=np.float64)
     diff = z[:, None] - z[None, :]                          # (n, n)
     if kernel_name == "matern52":
-        r = jnp.abs(diff) / length_scale
-        arg = np.sqrt(5.0) * r
-        return (1.0 + arg + jnp.square(arg) / 3.0) * jnp.exp(-arg)
+        arg = np.sqrt(5.0) * np.abs(diff) / length_scale
+        return (1.0 + arg + arg ** 2 / 3.0) * np.exp(-arg)
     if kernel_name == "matern32":
-        r = jnp.abs(diff) / length_scale
-        arg = np.sqrt(3.0) * r
-        return (1.0 + arg) * jnp.exp(-arg)
+        arg = np.sqrt(3.0) * np.abs(diff) / length_scale
+        return (1.0 + arg) * np.exp(-arg)
     if kernel_name == "rbf":                                # ExpSquared / RBF
-        r2 = jnp.square(diff) / jnp.square(length_scale)
-        return jnp.exp(-0.5 * r2)
+        return np.exp(-0.5 * (diff / length_scale) ** 2)
     if kernel_name == "rq":                                 # RationalQuadratic, alpha = 2
-        r2 = jnp.square(diff) / jnp.square(length_scale)
-        return (1.0 + 0.5 * r2 / 2.0) ** -2.0
+        return (1.0 + 0.25 * (diff / length_scale) ** 2) ** -2.0
     raise ValueError(f"Unknown GP kernel '{kernel_name}'. Choices: {GP_KERNEL_CHOICES}")
 
 
-def _gp_layer_chol(z_grid_km, kernel_name, amplitude, length_scale,
-                   cutoff_z_km, jitter: float = 1e-4) -> jnp.ndarray:
-    """Rectangular non-centered GP factor ``L`` of shape ``(n_layers, n_active)``.
-
-    A high-resolution telluric spectrum has essentially no sensitivity to the
-    upper atmosphere (the absorbing column is exponentially bottom-heavy), so GP
-    latents there are unconstrained. We therefore put a free GP deviation ONLY on
-    the bottom layers (``z <= cutoff_z_km``). ``cutoff_z_km=None`` keeps every
-    layer active (square ``L``).
-    """
+def _prior_chol(z_grid_km, kernel_name: str, sigma, length_scale) -> np.ndarray:
+    """Cholesky factor (float64) of the covariance ``σ_i σ_j k(|z_i − z_j| / ℓ)`` over
+    every layer, with ``sigma`` a scalar or one value per layer."""
     if kernel_name not in GP_KERNEL_CHOICES:
         raise ValueError(f"Unknown GP kernel '{kernel_name}'. Choices: {GP_KERNEL_CHOICES}")
-
-    def _chol(z_active):
-        n_active = z_active.shape[0]
-        K = (amplitude ** 2 * _kernel_matrix(z_active, kernel_name, length_scale)
-             + jitter * jnp.eye(n_active))
-        return jnp.linalg.cholesky(K)
-
-    if cutoff_z_km is None:
-        return _chol(z_grid_km)
-    idx = np.flatnonzero(np.asarray(z_grid_km) <= cutoff_z_km)   # contiguous bottom layers
-    L_active = _chol(z_grid_km[idx])
-    return jnp.zeros((z_grid_km.shape[0], idx.size), dtype=L_active.dtype).at[idx, :].set(L_active)
+    sigma = np.broadcast_to(np.asarray(sigma, dtype=np.float64), np.shape(z_grid_km))
+    cov = sigma[:, None] * _kernel_matrix(z_grid_km, kernel_name, length_scale) * sigma[None, :]
+    return np.linalg.cholesky(cov + np.diag(_PRIOR_JITTER * sigma ** 2))
 
 
-def build_gp_factors(fc: FitConfig, z_centers):
-    """Cholesky factors of the per-layer T and H2O GP priors on the altitude grid."""
-    z_centers_km = jnp.asarray(np.asarray(z_centers) / 1e5)
-    temp_chol_L = _gp_layer_chol(z_centers_km, fc.temp_gp_kernel, fc.temp_gp_amplitude,
-                                 fc.temp_gp_length_scale_km, fc.temp_gp_cutoff_z_km)
-    h2o_chol_L = _gp_layer_chol(z_centers_km, fc.h2o_gp_kernel, fc.h2o_gp_amplitude,
-                                fc.h2o_gp_length_scale_km, fc.h2o_gp_cutoff_z_km)
-    return temp_chol_L, h2o_chol_L
+def build_profile_priors(fc: FitConfig, z_centers, t_ref_centers):
+    """Cholesky factors ``S_a^½`` of the GP prior covariances ``S_a`` of the T and H2O
+    deviations, over every layer, as float64 arrays of shape ``(n_layers, n_layers)``.
+
+    The model perturbs T relatively, ``T = T_ref (1 + δ)``, but the prior is set in
+    kelvin: ``temp_gp_sigma_k`` is about the temperature error of a GDAS analysis,
+    nearly the same at every height, so ``δ`` has σ ``temp_gp_sigma_k / T_ref``. The H2O
+    deviation is in dex with σ ``h2o_gp_sigma_dex``. The fit projects these priors onto
+    the modes the spectrum constrains (:mod:`enuma.inference.profile_modes`).
+    """
+    z_km = np.asarray(z_centers, dtype=np.float64) / 1e5
+    t_ref = np.asarray(t_ref_centers, dtype=np.float64)
+    temp = _prior_chol(z_km, fc.temp_gp_kernel, fc.temp_gp_sigma_k / t_ref,
+                       fc.temp_gp_length_scale_km)
+    h2o = _prior_chol(z_km, fc.h2o_gp_kernel, fc.h2o_gp_sigma_dex, fc.h2o_gp_length_scale_km)
+    return temp, h2o

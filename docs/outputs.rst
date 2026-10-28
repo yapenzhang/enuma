@@ -41,6 +41,14 @@ The fit result
        fitted per exposure).
    * - ``param_history``
      - Parameter traces over the optimisation, used by the convergence plot.
+   * - ``profile_info``
+     - What the spectrum constrains of the atmosphere, a
+       :class:`~enuma.inference.profile_modes.ProfileInfo`: the prior and posterior
+       σ of every layer (``temp_sigma_k``, ``h2o_sigma_dex``), the averaging-kernel
+       diagonals, the singular values λ of the pre-whitened weighting functions
+       (``temp_singular_values``, ``h2o_singular_values``), the DOFS and the number
+       of modes fitted for T and H2O, and the posterior σ of each fitted dry-species column
+       offset (``dry_sigma_dex``, in dex).
 
 To recompute the best-fit model:
 
@@ -75,18 +83,22 @@ leading ``(N,)`` axis.
      - Shape
      - Meaning
    * - ``t_latent``
-     - ``(n_active,)``
-     - Latent variables of the temperature-profile GP, one per layer below
-       ``temp_gp_cutoff_z_km``. Unit-normal and not physical by themselves; expand
-       them as shown below.
+     - ``(n_modes,)``
+     - Amplitudes of the temperature-profile modes the spectrum constrains (see
+       :ref:`method`), with prior σ ``context.temp_latent_sd``. Not physical by
+       themselves; expand them with the fit's context as shown below.
    * - ``h2o_latent``
-     - ``(n_active,)``
-     - Latent variables of the H2O-profile GP (below ``h2o_gp_cutoff_z_km``).
+     - ``(n_modes,)``
+     - Amplitudes of the H2O-profile modes.
    * - ``dry_vmr_scalars``
      - ``{species: (1,)}``
      - log10 offset of each dry species' VMR profile from its reference (MIPAS,
        with CO2, CH4 and N2O at the observation date). A value of 0.05 means the
-       column is 10\ :sup:`0.05` ≈ 1.12 times the reference.
+       column is 10\ :sup:`0.05` ≈ 1.12 times the reference. Its posterior σ is
+       ``result.profile_info.dry_sigma_dex[species]``, marginalised over the T and
+       H2O profiles and the LSF; the fit log lists every offset with its σ. The σ
+       are statistical: they take the noise model at face value, so when the reduced
+       χ² is well above 1, scale them by its square root at least.
    * - ``resolution_coeffs``
      - ``(O, n_resolution_coeffs)``
      - Per-order Legendre series (highest degree first) for the resolving power,
@@ -123,7 +135,9 @@ leading ``(N,)`` axis.
 Physical atmospheric profiles
 -----------------------------
 
-The temperature and water-vapour profiles are encoded as GP latents. To get the
+The temperature and water-vapour profiles are encoded as the amplitudes of their
+modes, whose shapes (``context.temp_basis``, ``context.h2o_basis``) were chosen
+from the data, so the latents expand only with the fit's own context. To get the
 physical profiles on the model's layer grid, use
 :func:`~enuma.model.forward.expand_tp_profiles` and
 :func:`~enuma.model.forward.get_layer_properties`:
@@ -146,6 +160,11 @@ For a time series with per-exposure profiles, select one exposure first, e.g.
 ``p = res.params._replace(t_latent=res.params.t_latent[i],
 h2o_latent=res.params.h2o_latent[i])``.
 
+Their uncertainties are in ``result.profile_info``: ``temp_sigma_k`` and
+``h2o_sigma_dex`` are the posterior σ of every layer (``√diag Ŝ``), to compare with
+the prior σ (``temp_sigma_prior_k``, ``h2o_sigma_prior_dex``, ``√diag S_a``). Where
+the two agree, the spectrum carries no information and the fit keeps the reference.
+
 
 Saved files
 ***********
@@ -154,7 +173,11 @@ Saved files
 ``save_params_json_path`` and ``save_spectrum_txt_path``):
 
 ``best_fit.json``
-    The species list and every field of ``params``, as nested lists:
+    The species list, every field of ``params`` as nested lists, a ``profiles``
+    entry with the T and H2O mode bases and their latents' prior σ, and the fitted
+    deviation of every layer (``delta_t_k`` in K, ``delta_h2o_dex``, at ``z_km``),
+    and a ``posterior`` entry with the posterior σ of the dry-species offsets and of
+    every layer's T and H2O:
 
     .. code-block:: text
 
@@ -166,18 +189,30 @@ Saved files
             "resolution_coeffs": [[...], ...], "wave_coeffs": [[...], ...],
             "continuum_coeffs": [[...], ...],
             "rv_systemic": 0.0, "vsini": 1.0, "lsf_gamma_ratio": 0.01
+          },
+          "profiles": {
+            "z_km": [...], "delta_t_k": [...], "delta_h2o_dex": [...],
+            "temp_basis": [[...], ...], "h2o_basis": [[...], ...],
+            "temp_latent_sd": [...], "h2o_latent_sd": [...]
+          },
+          "posterior": {
+            "dry_vmr_sigma_dex": {"co2": 0.0004, ...},
+            "t_sigma_k": [...], "h2o_sigma_dex": [...]
           }
         }
 
     Load it with :func:`~enuma.io.results.load_best_fit_params_json`. To recompute the model
-    in a new session, rebuild the context from the same data and ``FitConfig``:
+    in a new session, rebuild the context from the same data and ``FitConfig``, and
+    restore the saved mode bases into it:
 
     .. code-block:: python
 
-        from enuma import build_context, forward_model, load_best_fit_params_json
+        from enuma import (apply_saved_profile_bases, build_context, forward_model,
+                           load_best_fit_params_json)
 
         params = load_best_fit_params_json("best_fit.json")
         context, config = build_context(data, fit_config)
+        context = apply_saved_profile_bases(context, "best_fit.json")
         model = forward_model(params, context, config)
 
     The CLI ``plot`` command does this and redraws the diagnostic plots.

@@ -200,13 +200,15 @@ def cmd_plot(args: argparse.Namespace) -> int:
     """Regenerate plots from a saved best-fit JSON + the original FITS."""
     import jax.numpy as jnp
 
-    from enuma import FitResult, build_context, load_best_fit_params_json, load_fits_spectra
+    from enuma import (FitResult, apply_saved_profile_bases, build_context,
+                       load_best_fit_params_json, load_fits_spectra)
     from enuma.inference.sites import dry_species_of
     from enuma.state import params_to_sites
 
     fit_config = _build_fitconfig(args)
     data = load_fits_spectra(args.fits, wave_range=_resolve_wave_range(args.wave_range))
     context, config = build_context(data, fit_config)
+    context = apply_saved_profile_bases(context, args.params)
     optimized = load_best_fit_params_json(args.params, species=fit_config.species)
     dry_species = dry_species_of(context, tuple(fit_config.species))
 

@@ -182,11 +182,12 @@ def lsf_gamma_ratio(params: ModelParameters) -> jnp.ndarray:
 
 def expand_tp_profiles(ctx: ModelContext, params: ModelParameters
                        ) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
-    """Expand the non-centered GP latents into per-layer T and H2O corrections.
+    """Expand the profile-mode latents into per-layer corrections: the relative T
+    deviation, the temperature (K), and the H2O deviation (dex).
     """
-    t_dev = jnp.matmul(ctx.temp_chol_L, params.t_latent, precision=MATMUL_PRECISION)
+    t_dev = jnp.matmul(ctx.temp_basis, params.t_latent, precision=MATMUL_PRECISION)
     t_centers = ctx.t_ref_centers * (1.0 + t_dev)
-    h2o_dex = jnp.matmul(ctx.h2o_chol_L, params.h2o_latent, precision=MATMUL_PRECISION)
+    h2o_dex = jnp.matmul(ctx.h2o_basis, params.h2o_latent, precision=MATMUL_PRECISION)
     return t_dev, t_centers, h2o_dex
 
 

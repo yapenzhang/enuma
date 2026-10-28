@@ -42,8 +42,8 @@ class Layout:
 
 class ModelParameters(NamedTuple):
     """Everything the fit optimises (JAX differentiates through these)."""
-    t_latent: jnp.ndarray                    # (n_active,) active bottom layers, ≤ n_layers-1
-    h2o_latent: jnp.ndarray                  # (n_active,) active bottom layers, ≤ n_layers-1
+    t_latent: jnp.ndarray                    # (n_modes,) amplitudes of the T profile modes
+    h2o_latent: jnp.ndarray                  # (n_modes,) amplitudes of the H2O profile modes
     dry_vmr_scalars: Dict[str, jnp.ndarray]  # per-species scalar log10 offsets
     wave_coeffs: jnp.ndarray                 # (n_orders, n_wave_coeffs)
     resolution_coeffs: jnp.ndarray           # (n_orders, n_resolution_coeffs)
@@ -132,12 +132,18 @@ class ModelContext(NamedTuple):
     model_wave_off: jnp.ndarray     # (n_orders, order_size) model grid − ref
     obs_wave_off: jnp.ndarray       # (n_orders, n_pixels) obs grid − ref
 
-    # Cholesky factors of the per-layer GP priors (built once at setup, with
-    # amplitude/length-scale/kernel baked in). In the non-centered
-    # parametrization these expand the unit-normal latents into smooth physical
-    # deviations: ``deviation = L @ latent`` (``L Lᵀ`` is the GP covariance).
-    temp_chol_L: jnp.ndarray        # (n_layers, n_layers)
-    h2o_chol_L: jnp.ndarray         # (n_layers, n_layers)
+    # T and H2O profile deviations, ``deviation = basis @ latent`` with latents of
+    # prior σ ``*_latent_sd``. ``*_prior_chol`` is the Cholesky factor ``S_a^½`` of the
+    # GP prior covariance ``S_a`` over every layer. ``*_basis`` is that factor
+    # restricted to the profile modes the spectrum constrains, each mode scaled for
+    # the optimiser (:mod:`enuma.inference.profile_modes`); setup leaves the factor
+    # itself, with unit latents.
+    temp_basis: jnp.ndarray         # (n_layers, n_modes) relative T deviation
+    h2o_basis: jnp.ndarray          # (n_layers, n_modes) H2O deviation in dex
+    temp_latent_sd: jnp.ndarray     # (n_modes,) prior σ of each T latent
+    h2o_latent_sd: jnp.ndarray      # (n_modes,) prior σ of each H2O latent
+    temp_prior_chol: jnp.ndarray    # (n_layers, n_layers)
+    h2o_prior_chol: jnp.ndarray     # (n_layers, n_layers)
 
     cont_bspline_matrix: jnp.ndarray  # (n_pixels, n_cont_nodes)
     # Per-exposure observation terms: (N,) for a timeseries, else scalar/(1,).

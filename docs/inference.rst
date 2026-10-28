@@ -22,6 +22,13 @@ Parameter sites
    :no-inheritance-diagram:
 
 
+Profile modes
+-------------
+
+.. automodapi:: enuma.inference.profile_modes
+   :no-inheritance-diagram:
+
+
 SVI optimizer
 -------------
 

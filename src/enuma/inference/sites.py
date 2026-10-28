@@ -48,16 +48,16 @@ def resolve_fit_species(fit_config: FitConfig) -> Tuple[str, ...]:
 
 _T_LATENT = Param(
     "t_latent",
-    init=lambda c, cfg, L: jnp.zeros(L.lead("t_latent") + (c.temp_chol_L.shape[1],)),
-    prior=lambda c, cfg, L: dist.Normal(0.0, 1.0).expand(
-        list(L.lead("t_latent") + (c.temp_chol_L.shape[1],))),
+    init=lambda c, cfg, L: jnp.zeros(L.lead("t_latent") + (c.temp_basis.shape[1],)),
+    prior=lambda c, cfg, L: dist.Normal(0.0, c.temp_latent_sd).expand(
+        list(L.lead("t_latent") + (c.temp_basis.shape[1],))),
     is_free=lambda f: f.fit_temperature,
 )
 _H2O_LATENT = Param(
     "h2o_latent",
-    init=lambda c, cfg, L: jnp.zeros(L.lead("h2o_latent") + (c.h2o_chol_L.shape[1],)),
-    prior=lambda c, cfg, L: dist.Normal(0.0, 1.0).expand(
-        list(L.lead("h2o_latent") + (c.h2o_chol_L.shape[1],))),
+    init=lambda c, cfg, L: jnp.zeros(L.lead("h2o_latent") + (c.h2o_basis.shape[1],)),
+    prior=lambda c, cfg, L: dist.Normal(0.0, c.h2o_latent_sd).expand(
+        list(L.lead("h2o_latent") + (c.h2o_basis.shape[1],))),
     is_free=lambda f: "h2o" in resolve_fit_species(f),
 )
 _RESOLUTION = Param(

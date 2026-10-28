@@ -116,7 +116,7 @@ def plot_timeseries_residuals(result, output_path="timeseries_residuals.pdf",
 def _timeseries_profiles(result) -> dict:
     """Batched per-exposure T and H2O profiles for a time-series :class:`FitResult`.
 
-    Expands each exposure's GP latents with the canonical forward-model formula
+    Expands each exposure's profile latents with the canonical forward-model formula
     (:func:`enuma.model.forward.expand_tp_profiles`) vmapped over the N exposures,
     broadcasting shared (1-D) latents so every exposure shares one profile.
     Returns numpy arrays keyed by name; the per-exposure 2D arrays are
@@ -146,11 +146,12 @@ def _timeseries_profiles(result) -> dict:
     h2o_dex = np.asarray(jax.device_get(h2o_dex_b)).T
     h2o_vmr = vmr_ref_h2o[:, None] * (10.0 ** h2o_dex)               # (n_layers, N)
 
-    # Layers carrying a free GP latent (the rest are pinned at climatology, so
-    # their deviation is identically zero and dilutes column-mean proxies).
-    temp_L = np.asarray(jax.device_get(ctx.temp_chol_L))
-    h2o_L = np.asarray(jax.device_get(ctx.h2o_chol_L))
-    active = np.any(temp_L != 0, axis=1) | np.any(h2o_L != 0, axis=1)
+    # Layers the fitted profile modes move: at least 5 % of a basis's largest layer
+    # amplitude. The rest stay near climatology and would dilute column-mean proxies.
+    def _moved(basis):
+        amp = np.linalg.norm(np.asarray(jax.device_get(basis)), axis=1)
+        return amp >= 0.05 * amp.max()
+    active = _moved(ctx.temp_basis) | _moved(ctx.h2o_basis)
     return dict(z_km=z_km, t_ref=t_ref, vmr_ref_h2o=vmr_ref_h2o, t_dev=t_dev,
                 t_profile=t_profile, h2o_dex=10.0 ** h2o_dex, h2o_vmr=h2o_vmr, active=active)
 
@@ -183,7 +184,7 @@ def plot_timeseries_profiles(result, output_path: str = "timeseries_profiles.pdf
     exposure coloured by time, with the reference climatology (dashed). Bottom row: the
     per-layer *deviation* from the reference (ΔT/T_ref in %, and H2O log10 VMR
     offset) as altitude×time heatmaps, restricted to the sensitivity band
-    ``altitude_band_km`` (above it the layers are pinned at climatology).
+    ``altitude_band_km`` (above it the spectrum barely constrains the profiles).
 
     ``result`` is a :class:`enuma.inference.fit.FitResult` from a time-series fit.
     """
@@ -289,13 +290,20 @@ def plot_timeseries_parameters(result, output_path: str = "timeseries_parameters
 
     fig, axes = plt.subplots(1, 3, figsize=(15, 4), sharex=True, constrained_layout=True)
 
-    # Panel 0: dry-species relative columns + airmass twin.
+    # Panel 0: dry-species relative columns (±1σ posterior bands) + airmass twin.
+    dry_sigma = {} if result.profile_info is None else result.profile_info.dry_sigma_dex
     for i, (s, rel, per_exp) in enumerate(dry_traces):
         c = f"C{i % 10}"
+        band = 10.0 ** dry_sigma.get(s, 0.0)
         if per_exp:
             axes[0].plot(x, rel, ".-", color=c, lw=1.2, label=s)
+            if s in dry_sigma:
+                axes[0].fill_between(x, rel / band, rel * band, color=c, alpha=0.2, lw=0)
         else:
             axes[0].axhline(float(rel[0]), color=c, ls="--", lw=1.2, label=f"{s} (shared)")
+            if s in dry_sigma:
+                axes[0].axhspan(float(rel[0]) / band, float(rel[0]) * band, color=c,
+                                alpha=0.15, lw=0)
     axes[0].set(ylabel=r"Dry column / reference", title="Dry-species relative columns")
     axes[0].legend(fontsize="x-small", ncol=2)
     _airmass_twin(axes[0])

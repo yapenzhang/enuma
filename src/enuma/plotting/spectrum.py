@@ -90,6 +90,7 @@ def plot_fit_results(
     profile_output_path: Optional[str] = None,
     benchmark: bool = True,
     comparison_fits: Optional[str] = None,
+    profile_info=None,
 ):
     """Visualise the telluric fit: a spectrum/residual figure (``output_path``)
     and a VMR + temperature profile figure (``profile_output_path``).
@@ -97,6 +98,9 @@ def plot_fit_results(
     Args:
         comparison_fits: optional 2-column reference spectrum (e.g. molecfit)
             overplotted on the residual panels when ``benchmark=True``.
+        profile_info: the fit's :class:`~enuma.inference.profile_modes.ProfileInfo`;
+            when given, the profile figure shades the ±1σ prior about the reference
+            and the ±1σ posterior about the fit for T and H2O.
     """
     flux_opt = jax.device_get(forward_model(optimized_params, context, config))
     # Telluric transmission (stellar disabled); obs / telluric ≈ telluric-corrected spectrum.
@@ -113,7 +117,8 @@ def plot_fit_results(
 
     if profile_output_path is None:
         profile_output_path = output_path.replace('.png', '_profiles.png')
-    _plot_profile_figure(optimized_params, context, fit_species, profile_output_path)
+    _plot_profile_figure(optimized_params, context, fit_species, profile_output_path,
+                         profile_info)
 
 
 def _plot_spectrum_figure(optimized_params, context, wave_nm, obs_flux_np, flux_opt,
@@ -196,14 +201,18 @@ def _plot_spectrum_figure(optimized_params, context, wave_nm, obs_flux_np, flux_
     plt.close(fig)
 
 
-def _plot_profile_figure(optimized_params, context, fit_species, output_path):
+def _plot_profile_figure(optimized_params, context, fit_species, output_path,
+                         profile_info=None):
     """VMR profiles (left) + temperature profile (right): initial vs converged.
 
-    The initial profile is the reference atmosphere (the GP latents / dex offsets
+    The initial profile is the reference atmosphere (the profile latents / dex offsets
     all start at zero); the converged profile expands the fitted latents with the
     same formula the forward model uses (``enuma.model.forward.expand_tp_profiles``),
     so the plotted T and H2O can never drift from the fitted model. Initial profiles
-    are dashed, converged solid.
+    are dashed, converged solid. With ``profile_info``, light bands show the ±1σ
+    prior about the reference and darker bands the ±1σ posterior about the fit, and
+    each fitted dry species' legend entry gives its column change from the reference
+    with the posterior σ, in percent.
     """
     z_km = jax.device_get(context.z_centers) / 1e5
     colors = [f"C{i}" for i in range(10)]
@@ -224,12 +233,30 @@ def _plot_profile_figure(optimized_params, context, fit_species, output_path):
         keep = set(fit_species)
         plot_species = [(s, v) for s, v in plot_species if s in keep]
 
+    dry_sigma = {} if profile_info is None else profile_info.dry_sigma_dex
     for i, (species, opt_dex) in enumerate(plot_species):
         c = colors[i % len(colors)]
         vmr_ref = context.vmr_ref_centers[species]
+        label = species
+        if species in dry_sigma:
+            # Column relative to the reference, 10^δ, as a change in percent ± σ.
+            ratio = 10.0 ** float(np.ravel(jax.device_get(opt_dex))[0])
+            label = (f"{species} {100.0 * (ratio - 1.0):+.2f} ± "
+                     f"{100.0 * np.log(10.0) * ratio * dry_sigma[species]:.2f}%")
+            fit = np.asarray(jax.device_get(vmr_ref)) * ratio
+            ax_vmr.fill_betweenx(z_km, fit * 10 ** -dry_sigma[species],
+                                 fit * 10 ** dry_sigma[species], color=c, alpha=0.35, linewidth=0)
         ax_vmr.plot(jax.device_get(vmr_ref * (10 ** opt_dex)), z_km,
-                    color=c, linestyle='-', linewidth=1, label=species)
+                    color=c, linestyle='-', linewidth=1, label=label)
         ax_vmr.plot(jax.device_get(vmr_ref), z_km, color=c, linestyle='--', alpha=0.6)
+        if species == 'h2o' and profile_info is not None:
+            ref = np.asarray(jax.device_get(vmr_ref))
+            fit = ref * 10 ** np.asarray(jax.device_get(opt_dex))
+            prior, post = profile_info.h2o_sigma_prior_dex, profile_info.h2o_sigma_dex
+            ax_vmr.fill_betweenx(z_km, ref * 10 ** -prior, ref * 10 ** prior,
+                                 color=c, alpha=0.12, linewidth=0)
+            ax_vmr.fill_betweenx(z_km, fit * 10 ** -post, fit * 10 ** post,
+                                 color=c, alpha=0.35, linewidth=0)
     ax_vmr.plot([], [], color='0.4', linestyle='--', label='initial')
 
     ax_vmr.set(xscale='log', yscale='log', xlim=(8e-9, 1e0), ylim=(2, 70),
@@ -239,11 +266,19 @@ def _plot_profile_figure(optimized_params, context, fit_species, output_path):
     ax_vmr.minorticks_on()
 
     # --- Temperature: reference (initial, dashed) vs fitted (converged, solid),
-    # T_ref * (1 + temp_chol_L @ t_latent), matching the forward model.
+    # T_ref * (1 + temp_basis @ t_latent), matching the forward model.
     ax_t = fig.add_subplot(gs[0, 1], sharey=ax_vmr)
     ax_t.plot(jax.device_get(t_opt), z_km, color='k', linestyle='-', linewidth=1, label='Fitted')
     ax_t.plot(jax.device_get(context.t_ref_centers), z_km, color='k', linestyle='--',
               linewidth=1, alpha=0.6, label='Initial')
+    if profile_info is not None:
+        t_ref = np.asarray(jax.device_get(context.t_ref_centers))
+        t_fit = np.asarray(jax.device_get(t_opt))
+        prior, post = profile_info.temp_sigma_prior_k, profile_info.temp_sigma_k
+        ax_t.fill_betweenx(z_km, t_ref - prior, t_ref + prior, color='k', alpha=0.08,
+                           linewidth=0, label='Prior ±1σ')
+        ax_t.fill_betweenx(z_km, t_fit - post, t_fit + post, color='k', alpha=0.3,
+                           linewidth=0, label='Posterior ±1σ')
     ax_t.set(xlim=(190, 300), yscale='log', xlabel="Temperature (K)", title="Temperature Profile")
     ax_t.legend(loc='upper right', fontsize='small')
     ax_t.grid(True, alpha=0.3, which='both')

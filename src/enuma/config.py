@@ -95,27 +95,28 @@ class FitConfig:
     #: (constant, about ln ``resolution``; slope; …); the last value repeats.
     resolution_prior: Tuple[float, ...] = (0.5, 0.1)
 
-    # ---- GP priors on the per-layer T and H2O dex deviations ----
+    # ---- GP priors on the T and H2O profile deviations ----
     #: GP kernel for the temperature deviation, one of ``"matern52"``,
     #: ``"matern32"``, ``"rbf"`` or ``"rq"`` (rational quadratic).
     temp_gp_kernel: str = "matern52"
     #: GP kernel for the H2O log10-VMR deviation.
     h2o_gp_kernel: str = "matern52"
-    #: GP amplitude of the relative temperature deviation ΔT/T (σ).
-    temp_gp_amplitude: float = 0.02
+    #: Prior σ of the temperature deviation from the reference profile (K), about the
+    #: temperature error of a GDAS analysis in the troposphere.
+    temp_gp_sigma_k: float = 1.5
     #: GP length scale of the temperature deviation (km).
-    temp_gp_length_scale_km: float = 1.0
-    #: GP amplitude of the H2O deviation (σ, in dex).
-    h2o_gp_amplitude: float = 0.5
+    temp_gp_length_scale_km: float = 2.0
+    #: Prior σ of the H2O deviation (dex); 0.2 dex is a factor of 1.6, about the
+    #: humidity error of a GDAS analysis.
+    h2o_gp_sigma_dex: float = 0.2
     #: GP length scale of the H2O deviation (km).
     h2o_gp_length_scale_km: float = 1.0
-    #: Altitude (km above sea level) above which temperature layers carry no free GP
-    #: latent and stay at the reference (the spectrum is barely sensitive there).
-    #: ``None`` frees every layer.
-    temp_gp_cutoff_z_km: Optional[float] = 20.0
-    #: Altitude (km above sea level) above which H2O layers stay at the reference.
-    #: ``None`` frees every layer.
-    h2o_gp_cutoff_z_km: Optional[float] = 20.0
+    #: Fit only the profile modes the spectrum measures: those whose singular value λ
+    #: of the pre-whitened weighting functions ``K̃ = S_ε^-½ K S_a^½`` (Rodgers 2000)
+    #: reaches this value (1: measured at least as well as the prior knows them), and
+    #: at least the best-measured one. The other modes stay at the reference profile.
+    #: ``None`` fits every mode, the full GP.
+    profile_min_singular_value: Optional[float] = 1.0
 
     # ---- Atmosphere structure ----
     #: Number of altitude-grid boundaries; the model has ``n_layers - 1`` layers.
@@ -299,7 +300,11 @@ class FitConfig:
             _set(self, "stellar_reference", self.stellar_reference.lower())
         for name, value in (("stellar_node_kms", self.stellar_node_kms),
                             ("stellar_gp_length_kms", self.stellar_gp_length_kms),
-                            ("stellar_gp_sigma", self.stellar_gp_sigma)):
+                            ("stellar_gp_sigma", self.stellar_gp_sigma),
+                            ("temp_gp_sigma_k", self.temp_gp_sigma_k),
+                            ("temp_gp_length_scale_km", self.temp_gp_length_scale_km),
+                            ("h2o_gp_sigma_dex", self.h2o_gp_sigma_dex),
+                            ("h2o_gp_length_scale_km", self.h2o_gp_length_scale_km)):
             if value <= 0:
                 raise ValueError(f"{name} must be positive; got {value}.")
         for name in ("wave_prior_pix", "resolution_prior"):
@@ -316,5 +321,7 @@ class FitConfig:
                 raise ValueError(f"{name} must be >= {low}; got {value}.")
         if self.lsf_voigt_gamma_ratio < 0:
             raise ValueError("lsf_voigt_gamma_ratio must be non-negative.")
+        if self.profile_min_singular_value is not None and self.profile_min_singular_value < 0:
+            raise ValueError("profile_min_singular_value must be non-negative or None.")
         if self.site_location is not None and len(self.site_location) != 3:
             raise ValueError("site_location must be (lat_deg, lon_deg, alt_m).")

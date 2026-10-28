@@ -28,6 +28,7 @@ from enuma.inference.sites import (
     resolve_fit_species,
 )
 from enuma.inference.optimizer import run_svi
+from enuma.inference.profile_modes import ProfileInfo, fit_profile_modes, profile_posterior
 from enuma.inference.stellar import StellarTemplate, TemplateSolver, mask_order_overlaps
 from enuma.state import (
     Layout,
@@ -91,6 +92,11 @@ class FitResult(NamedTuple):
     #: One dict per round of the template fit (``stellar_model="gp"``); ``None``
     #: otherwise. See :func:`fit_nights`.
     stellar_history: Optional[list] = None
+    #: What the spectrum constrains of the T and H2O profiles about the best fit
+    #: (posterior σ per layer, averaging kernels, DOFS), a
+    #: :class:`~enuma.inference.profile_modes.ProfileInfo`; ``None`` when the result
+    #: is rebuilt from a saved best fit.
+    profile_info: Optional[ProfileInfo] = None
 
     def plot(self, output_dir: str = ".", *,
              comparison_fits: Optional[str] = None) -> None:
@@ -120,6 +126,7 @@ class FitResult(NamedTuple):
             output_path=str(out / "fit_results.png"),
             fit_species=self.fit_config.fit_species,
             comparison_fits=comparison_fits,
+            profile_info=self.profile_info,
         )
         plot_instrument_diagnostics(
             self.params, self.context, self.config,
@@ -168,13 +175,35 @@ class MultiNightResult(NamedTuple):
 
 
 def _log_fit_quality(result: FitResult) -> None:
-    """Log the reduced chi-square of a best fit, and the fitted Voigt LSF width."""
+    """Log the reduced chi-square of a best fit, the fitted Voigt LSF width, and the
+    constraints on the T and H2O profiles."""
     red_chi2, n_pix, n_free = result.reduced_chi2()
     logger.info("Best fit: reduced chi2 = %.3f (%d pixels, %d free parameters).",
                 red_chi2, n_pix, n_free)
     if result.config.lsf_profile == "voigt":
         logger.info("Voigt LSF: Lorentzian HWHM = %.3f x Gaussian sigma.",
                     float(lsf_gamma_ratio(result.params)))
+    info = result.profile_info
+    if info is None:
+        return
+    low = info.z_km < 10.0
+    for label, unit, prefix, suffix in (("T", "K", "temp", "k"), ("H2O", "dex", "h2o", "dex")):
+        modes = getattr(info, f"{prefix}_modes")
+        if not modes:
+            continue
+        post = getattr(info, f"{prefix}_sigma_{suffix}")
+        prior = getattr(info, f"{prefix}_sigma_prior_{suffix}")
+        logger.info("%s profile: %d modes fitted, DOFS %.2f; posterior sigma %.3g %s at the "
+                    "site, median %.3g %s below 10 km (prior %.3g %s).", label, modes,
+                    getattr(info, f"{prefix}_dofs"), post[0], unit, float(np.median(post[low])),
+                    unit, float(np.median(prior[low])), unit)
+    if info.dry_sigma_dex:
+        cols = []
+        for species, sigma in info.dry_sigma_dex.items():
+            value = np.asarray(result.params.dry_vmr_scalars[species]).ravel()
+            cols.append(f"{species} {float(value[0]):+.4f} ± {sigma:.4f}" if value.size == 1
+                        else f"{species} ±{sigma:.4f} per exposure")
+        logger.info("Dry columns, log10 offset from the reference (dex): %s.", ", ".join(cols))
 
 
 def _load_observation(data: dict, fit_config: FitConfig):
@@ -277,18 +306,28 @@ def _scatter_to_full(sub_params: ModelParameters, full_context: ModelContext,
     return sites_to_params(out, dry_species)
 
 
+def _with_bases(ctx: ModelContext, source: ModelContext) -> ModelContext:
+    """``ctx`` with the T and H2O profile bases (and latent priors) of ``source``,
+    which latents fitted in ``source`` expand with."""
+    return ctx._replace(temp_basis=source.temp_basis, h2o_basis=source.h2o_basis,
+                        temp_latent_sd=source.temp_latent_sd, h2o_latent_sd=source.h2o_latent_sd)
+
+
 def _refit_nuisance(seeded_params: ModelParameters, data: dict, rest_idx: np.ndarray,
                     fit_config: FitConfig, dry_species: Tuple[str, ...], layout: Layout,
-                    *, print_freq: int, rng_seed: int, opacities=None) -> ModelParameters:
+                    profile_ctx: ModelContext, *, print_freq: int, rng_seed: int,
+                    opacities=None) -> ModelParameters:
     """Stage 2: fit only the per-order continuum/LSF/wave for the ``rest_idx`` orders
     (the ones stage 1 skipped), holding the seeded atmosphere frozen, and splice the
-    fitted rows back into ``seeded_params``."""
+    fitted rows back into ``seeded_params``. ``profile_ctx`` carries the profile bases
+    the seeded latents expand with."""
     if rest_idx.size == 0:
         return seeded_params
 
     rest_data = _take_orders(data, rest_idx)
     obs_flux, obs_err, obs_mask = _load_observation(rest_data, fit_config)
     rest_ctx, rest_cfg = build_context(rest_data, fit_config, layout, opacities=opacities)
+    rest_ctx = _with_bases(rest_ctx, profile_ctx)
 
     seeded_sites = params_to_sites(seeded_params)
     rest_fixed, rest_free = partition_sites(rest_ctx, rest_cfg, fit_config, dry_species, layout)
@@ -330,8 +369,15 @@ class _Prepared(NamedTuple):
 
 
 def _prepare(data: dict, fit_config: FitConfig, n_exp: int, *,
-             opacities=None, template_rv: Optional[float] = None) -> _Prepared:
-    """Load the observation, build the context and partition the sites.
+             opacities=None, template_rv: Optional[float] = None,
+             profile_ctx: Optional[ModelContext] = None) -> _Prepared:
+    """Load the observation, build the context, choose the profile modes and
+    partition the sites.
+
+    The T and H2O profiles are fitted on the modes the data constrain
+    (:func:`~enuma.inference.profile_modes.fit_profile_modes`), unless
+    ``profile_ctx`` is given: its bases are then used, so latents fitted with it
+    stay valid as a warm start.
 
     With ``template_rv`` the model takes the learned stellar template of
     :func:`fit_nights` in place of NewEra: a spectrum on the model grid in the stellar
@@ -341,13 +387,19 @@ def _prepare(data: dict, fit_config: FitConfig, n_exp: int, *,
     loaded and the RV and vsini stay pinned."""
     obs_flux, obs_err, obs_mask = _load_observation(data, fit_config)
     context, config = build_context(data, fit_config, Layout(n_exp=n_exp), opacities=opacities)
+    dry_species = dry_species_of(context, tuple(fit_config.species))
+    per_exp = per_exposure_sites(fit_config, dry_species) if n_exp else frozenset()
+    layout = Layout(n_exp=n_exp, per_exposure=per_exp)
+    # Before the template mode below, whose template the solver supplies later.
+    if profile_ctx is None:
+        context = fit_profile_modes(context, config, layout, obs_err, obs_mask, fit_config,
+                                    dry_species)
+    else:
+        context = _with_bases(context, profile_ctx)
     if template_rv is not None:
         config = config._replace(stellar_enabled=True, stellar_rot_half_width=0,
                                  stellar_rv_init=float(template_rv), stellar_vsini_init=0.0)
         context = context._replace(stellar_dv_kms=context.model_dv_kms)
-    dry_species = dry_species_of(context, tuple(fit_config.species))
-    per_exp = per_exposure_sites(fit_config, dry_species) if n_exp else frozenset()
-    layout = Layout(n_exp=n_exp, per_exposure=per_exp)
     fixed_values, init_values = partition_sites(context, config, fit_config, dry_species, layout)
     return _Prepared(obs_flux, obs_err, obs_mask, context, config, dry_species, layout,
                      fixed_values, init_values)
@@ -399,6 +451,7 @@ def _fit_windowed(data: dict, fit_config: FitConfig, n_exp: int, *,
     _, _, full_mask = _load_observation(data, fit_config)
     full_context, full_config = build_context(data, fit_config, Layout(n_exp=n_exp),
                                               opacities=opacities)
+    full_context = _with_bases(full_context, sub.context)
     dry_species = dry_species_of(full_context, tuple(fit_config.species))
     seeded = _scatter_to_full(sub.params, full_context, full_config, fit_config,
                               dry_species, sub.layout, order_idx)
@@ -407,8 +460,8 @@ def _fit_windowed(data: dict, fit_config: FitConfig, n_exp: int, *,
     logger.info("Stage 2: fit continuum/LSF/wave for the remaining %d orders, "
                 "atmosphere frozen.", rest_idx.size)
     full_params = _refit_nuisance(seeded, data, rest_idx, fit_config, dry_species,
-                                  sub.layout, print_freq=print_freq, rng_seed=rng_seed,
-                                  opacities=opacities)
+                                  sub.layout, sub.context, print_freq=print_freq,
+                                  rng_seed=rng_seed, opacities=opacities)
 
     return FitResult(
         params=full_params, sites=params_to_sites(full_params), losses=sub.losses,
@@ -425,6 +478,7 @@ def _run_fit(data: dict, fit_config: FitConfig, n_exp: int, *,
                                print_freq=print_freq, rng_seed=rng_seed)
     else:
         result = _fit_full(data, fit_config, n_exp, print_freq=print_freq, rng_seed=rng_seed)
+    result = result._replace(profile_info=profile_posterior(result))
     _log_fit_quality(result)
     return result
 
@@ -465,7 +519,8 @@ def fit_spectrum(
     )
     result = _run_fit(data, fit_config, 0, print_freq=print_freq, rng_seed=rng_seed)
     
-    save_best_fit_params_json(result.params, save_params_json_path, species=fit_config.species)
+    save_best_fit_params_json(result.params, save_params_json_path, species=fit_config.species,
+                              context=result.context, profile_info=result.profile_info)
     save_best_fit_spectrum_txt(result.params, result.context, result.config,
                                    save_spectrum_txt_path)
     return result
@@ -613,7 +668,7 @@ def fit_nights(datasets: Sequence[dict], fit_config: FitConfig = FitConfig(), *,
     preps, sites = [], []
     for data, seed in zip(datasets, initial):
         prep = _prepare(data, fc_gp, int(np.shape(data["flux"])[0]), opacities=opacities,
-                        template_rv=rv)
+                        template_rv=rv, profile_ctx=seed.context)
         start = {k: jnp.asarray(seed.sites[k]) for k, v in prep.init_values.items()
                  if k in seed.sites and np.shape(seed.sites[k]) == np.shape(v)}
         fresh = [k for k in prep.init_values if k not in start]
@@ -667,13 +722,14 @@ def fit_nights(datasets: Sequence[dict], fit_config: FitConfig = FitConfig(), *,
     stellar = solver.result()
     nights = []
     for i, prep in enumerate(preps):
-        nights.append(FitResult(
+        night = FitResult(
             params=sites_to_params(sites[i], prep.dry_species), sites=sites[i],
             losses=losses[i], data=datasets[i], obs_mask=prep.obs_mask,
             context=solver.context(i), config=prep.config, fit_config=fc,
             dry_species=prep.dry_species, layout=prep.layout,
             param_history=None if last[i] is None else last[i].param_history,
-            stellar=stellar, stellar_history=history))
+            stellar=stellar, stellar_history=history)
+        nights.append(night._replace(profile_info=profile_posterior(night)))
         _log_fit_quality(nights[-1])
     return MultiNightResult(nights=tuple(nights), stellar=stellar, history=history,
                             initial=initial)

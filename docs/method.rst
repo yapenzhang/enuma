@@ -60,21 +60,72 @@ relative deviation, ``T = T_ref · (1 + ΔT/T)``.
 **H2O profile.** The H2O VMR is perturbed in log space,
 ``VMR = VMR_ref · 10^Δ``, with Δ in dex per layer.
 
-Both deviations are smooth functions of altitude with Gaussian-process (GP)
-priors. The kernel (``temp_gp_kernel`` / ``h2o_gp_kernel``: Matérn-5/2 by
-default, or Matérn-3/2, RBF, rational quadratic), the amplitude
-(``*_gp_amplitude``) and the length scale (``*_gp_length_scale_km``) are set in
-:class:`~enuma.config.FitConfig`. 
-The GPs use a *non-centred* parametrisation:
-the fit optimises unit-normal latent variables (``t_latent``, ``h2o_latent``),
-which are mapped to the deviations by the Cholesky factor of the GP covariance.
-.. This keeps the optimisation well conditioned. 
-Layers above a certain threshold altitude ``*_gp_cutoff_z_km``
-(20 km by default) carry no latent and stay at the reference, because the spectrum barely has sensitivity there.
+**Prior.** Both deviations are smooth functions of altitude with Gaussian-process
+(GP) priors over every layer (the a priori covariance ``S_a`` below), which say how
+far the true atmosphere may plausibly be from the reference. The kernel
+(``temp_gp_kernel`` / ``h2o_gp_kernel``: Matérn-5/2 by default, or Matérn-3/2, RBF,
+rational quadratic) and the length scales
+(``temp_gp_length_scale_km`` = 2 km, ``h2o_gp_length_scale_km`` = 1 km) set the
+shape. The amplitudes are about the errors of a GDAS analysis:
+``temp_gp_sigma_k`` = 1.5 K at every height, and ``h2o_gp_sigma_dex`` = 0.2 dex,
+a factor of 1.6.
+
+**Profile modes.** A spectrum measures only a few combinations of the layers. In
+the notation of Rodgers (2000, *Inverse Methods for Atmospheric Sounding*),
+linearised about the starting point:
+
+.. code-block:: text
+
+    x    the per-layer deviations, with a priori covariance S_a (the GP prior)
+    y    the spectrum, with noise covariance S_ε (diagonal)
+    K    the weighting functions ∂F/∂x (the Jacobian of the forward model F)
+    K̃    the pre-whitened weighting functions, S_ε^-½ K S_a^½ = U Λ Vᵀ
+
+The columns ``v_i`` of ``V`` give the profile *modes*, ``S_a^½ v_i``. The spectrum
+measures mode ``i`` ``λ_i²`` times as precisely as the prior knows it: its posterior
+variance is ``1 / (1 + λ_i²)`` of its prior variance, and it carries
+``λ_i² / (1 + λ_i²)`` degrees of freedom for signal (DOFS). Each profile is
+retrieved jointly with the parameters it trades with: the other profile, the
+dry-species columns, and the LSF width.
+
+The fit keeps the modes with ``λ_i ≥ profile_min_singular_value`` (1 by default: the
+spectrum measures them at least as well as the prior knows them) and leaves the
+rest at the reference. It optimises their amplitudes (``t_latent``,
+``h2o_latent``), which the basis ``S_a^½ V_k`` maps to the deviations. In the
+CRIRES+ K-band example (S/N ≈ 600) each profile gets three modes, with about 3 DOFS
+each. The H2O modes fade out between 12 and 16 km, above almost all of the water
+column. The T modes reach about 20 km through the CO2, CH4, N2O and CO lines. The
+fit log lists the modes with their singular values. The result carries the
+posterior σ of every layer, ``√diag Ŝ`` with ``Ŝ = (Kᵀ S_ε⁻¹ K + S_a⁻¹)⁻¹``
+re-evaluated at the best fit (``FitResult.profile_info``).
+
+This has two effects:
+
+* A layer the spectrum does not see cannot drift: with every layer free, the
+  upper-tropospheric H2O moved from fit to fit as the noise and the model errors
+  pushed it.
+* The optimiser works on a few well-scaled directions. In these coordinates the
+  profile block of the Hessian is diagonal at the starting point, while in
+  per-layer coordinates its condition number reached 10\ :sup:`8`. Adam moves a
+  parameter by about the learning rate per step, so each mode's amplitude is
+  measured in units where one step moves the mode by its posterior σ, but by at
+  least 1/30 of its prior σ. In the CRIRES+ example the fit reaches the per-layer
+  GP's final loss after about 310 of its 850 steps, and stops after 800 steps with
+  settled profiles and χ² lower by 840.
+
+``profile_min_singular_value=None`` fits every mode, the full GP.
+
+The GP amplitudes and length scales are not fitted. The evidence of a single spectrum,
+:func:`~enuma.inference.profile_modes.profile_evidence`, favours wider priors that
+let T and H2O absorb small errors of the line shapes: 10 K and more for T in the
+CRIRES+ example. That is far beyond the uncertainty of the reference, so it is a
+diagnostic of the model rather than an estimate of the atmosphere.
 
 **Other species.** Each dry species in ``fit_species`` gets a single scalar
 offset δ (in dex) that scales its whole profile, ``VMR = VMR_ref · 10^δ``. The
-profile shape stays that of the reference.
+profile shape stays that of the reference. Its posterior σ is its element of the
+same ``Ŝ``, with T, H2O and the LSF retrieved jointly
+(``FitResult.profile_info.dry_sigma_dex``).
 
 
 Radiative transfer
@@ -226,7 +277,8 @@ The model is written in `NumPyro <https://num.pyro.ai>`_ and fitted with
 stochastic variational inference (SVI) using an **AutoDelta** guide. An AutoDelta
 guide is a point mass, so maximising the ELBO is equivalent to maximising the
 posterior density: the result is the **maximum a posteriori (MAP)** estimate.
-*enuma* does not return posterior samples or parameter uncertainties.
+*enuma* does not return posterior samples; the linearised uncertainties of the T and
+H2O profiles and of the dry-species columns are in ``FitResult.profile_info``.
 
 The optimiser is Adam (``learning_rate``, default 3 × 10\ :sup:`−3`), starting
 from the reference atmosphere and the instrument initial guesses. The fit stops
