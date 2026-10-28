@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from typing import Callable, Dict, Optional, Tuple
 
 import jax.numpy as jnp
+import numpy as np
 import numpyro
 import numpyro.distributions as dist
 
@@ -23,6 +24,7 @@ __all__ = [
     "per_exposure_sites",
     "default_params",
     "partition_sites",
+    "step_scales",
     "draw_sites",
 ]
 
@@ -194,6 +196,50 @@ def partition_sites(
         target = free_init if site.is_free(fit_config) else fixed
         target[site.name] = site.init(context, config, layout)
     return fixed, free_init
+
+
+# Adam moves a parameter by about the learning rate per step, in the parameter's own
+# units, whatever its gradient. These sites move instead by a fixed fraction of their
+# prior σ per step: one prior σ in _STEPS_PER_PRIOR_SIGMA steps. On the CRIRES+
+# example a step is then about 40 posterior σ for a continuum weight and 60 for the
+# CO2 and CH4 columns; at 0.1 in their own units (400 and 1200 posterior σ) they
+# oscillate about the optimum and the loss is jagged. The profile latents are scaled
+# in their own units (``profile_modes.latent_scale``), and the stellar RV and vsini,
+# whose priors are deliberately wide, step by the learning rate.
+_STEPS_PER_PRIOR_SIGMA = 10.0
+_PRIOR_STEPPED = ("resolution_coeffs", "lsf_gamma_ratio", "wave_coeffs", "continuum_coeffs")
+
+
+def step_scales(context: ModelContext, config: ModelConfig, fit_config: FitConfig,
+                dry_species: Tuple[str, ...], layout: Layout = Layout()
+                ) -> Dict[str, np.ndarray]:
+    """Multipliers of the learning rate for the free sites that step by a fraction of
+    their prior σ, ``{site_name: array of the site's shape}``: the dry-species columns,
+    the resolution and wavelength coefficients, the Voigt width and the continuum.
+
+    Adam's step does not depend on the size of the gradient, so scaling a site's step
+    by ``s`` is the same as fitting it in units ``s`` times its own; the learning rate
+    cancels, as it does for the profile latents.
+    """
+    out = {}
+    for site in iter_sites(dry_species):
+        if not site.is_free(fit_config) or not (site.name in _PRIOR_STEPPED
+                                                or site.name.startswith("dry_vmr_")):
+            continue
+        shape = np.shape(site.init(context, config, layout))
+        _, sd = _normal_prior(site, context, config, layout)
+        out[site.name] = (np.broadcast_to(sd, shape)
+                          / (_STEPS_PER_PRIOR_SIGMA * fit_config.learning_rate))
+    return out
+
+
+def _normal_prior(site: Param, context: ModelContext, config: ModelConfig,
+                 layout: Layout = Layout()) -> Tuple[np.ndarray, np.ndarray]:
+    """Mean and σ of a site's (possibly expanded) normal prior, read off its parameters
+    in NumPy: the distribution's ``variance`` would compile JAX ops for every shape."""
+    prior = site.prior(context, config, layout)
+    base = getattr(prior, "base_dist", prior)
+    return np.asarray(base.loc, np.float64), np.asarray(base.scale, np.float64)
 
 
 def draw_sites(layout: Layout, context: ModelContext, config: ModelConfig,

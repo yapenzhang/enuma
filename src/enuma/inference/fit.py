@@ -26,6 +26,8 @@ from enuma.inference.sites import (
     partition_sites,
     per_exposure_sites,
     resolve_fit_species,
+    step_scales,
+    _normal_prior,
 )
 from enuma.inference.optimizer import run_svi
 from enuma.inference.profile_modes import ProfileInfo, fit_profile_modes, profile_posterior
@@ -242,7 +244,8 @@ def telluric_model(*, context: ModelContext, config: ModelConfig,
 
 def _run_svi(model_kwargs: dict, init_values: Dict[str, jnp.ndarray],
              fit_config: FitConfig, *, print_freq: int, rng_seed: int):
-    """``run_svi`` with the optimiser + convergence knobs taken from ``fit_config``."""
+    """``run_svi`` with the optimiser + convergence knobs taken from ``fit_config``,
+    and the per-site steps of :func:`~enuma.inference.sites.step_scales`."""
     return run_svi(
         telluric_model, model_kwargs, init_values=init_values,
         max_steps=fit_config.max_steps, learning_rate=fit_config.learning_rate,
@@ -250,8 +253,43 @@ def _run_svi(model_kwargs: dict, init_values: Dict[str, jnp.ndarray],
         convergence_patience=fit_config.convergence_patience,
         convergence_check_every=fit_config.convergence_check_every,
         convergence_min_steps=fit_config.convergence_min_steps,
+        step_scale=step_scales(model_kwargs["context"], model_kwargs["config"], fit_config,
+                               model_kwargs["dry_species"], model_kwargs["layout"]),
         print_freq=print_freq, rng_seed=rng_seed,
     )
+
+
+def _continuum_start(sites: Dict[str, jnp.ndarray], context: ModelContext, config: ModelConfig,
+                     dry_species: Tuple[str, ...], layout: Layout, obs_flux, obs_err,
+                     obs_mask) -> jnp.ndarray:
+    """The continuum weights that best fit the data given the transmission of
+    ``sites``: the weighted linear least-squares solution with their prior, per order
+    (and exposure).
+
+    ``sites`` must hold the continuum weights at 1: the B-splines sum to 1, so the
+    model is then the transmission. Starting from these weights rather than from 1
+    keeps the residuals of the first steps, and with them Adam's second moments,
+    from being swamped by a continuum many per cent off.
+    """
+    params = sites_to_params(sites, dry_species)
+    model = (forward_model(params, context, config) if not layout.n_exp
+             else forward_model_batched(params, context, config, layout))
+    basis = np.asarray(context.cont_bspline_matrix, np.float64)            # (P, K)
+    model = np.asarray(model, np.float64).reshape(-1, basis.shape[0])
+    flux = np.asarray(obs_flux, np.float64).reshape(model.shape)
+    weight = np.where(np.asarray(obs_mask, bool), 1.0 / np.asarray(obs_err, np.float64) ** 2,
+                      0.0).reshape(model.shape)
+    shape = np.shape(sites["continuum_coeffs"])
+    site = next(s for s in iter_sites(dry_species) if s.name == "continuum_coeffs")
+    mean, sd = _normal_prior(site, context, config, layout)
+    prec = np.broadcast_to(sd ** -2, shape).reshape(model.shape[0], -1)
+    mean = np.broadcast_to(mean, shape).reshape(prec.shape)
+    out = np.empty(prec.shape)
+    for r in range(model.shape[0]):
+        design = model[r][:, None] * basis
+        lhs = design.T @ (weight[r][:, None] * design) + np.diag(prec[r])
+        out[r] = np.linalg.solve(lhs, design.T @ (weight[r] * flux[r]) + prec[r] * mean[r])
+    return jnp.asarray(out.reshape(shape), jnp.float32)
 
 
 _PER_ORDER_SITES = ("resolution_coeffs", "wave_coeffs", "continuum_coeffs")
@@ -342,6 +380,10 @@ def _refit_nuisance(seeded_params: ModelParameters, data: dict, rest_idx: np.nda
             fixed_values[name] = rest_fixed[name]          # pinned nuisance
     if not init_values:
         return seeded_params
+    if "continuum_coeffs" in init_values:
+        init_values["continuum_coeffs"] = _continuum_start(
+            {**fixed_values, **init_values}, rest_ctx, rest_cfg, dry_species, layout,
+            obs_flux, obs_err, obs_mask)
 
     opt_sites, _, _ = _run_svi(
         dict(context=rest_ctx, config=rest_cfg, obs_flux=obs_flux, obs_err=obs_err,
@@ -401,6 +443,11 @@ def _prepare(data: dict, fit_config: FitConfig, n_exp: int, *,
                                  stellar_rv_init=float(template_rv), stellar_vsini_init=0.0)
         context = context._replace(stellar_dv_kms=context.model_dv_kms)
     fixed_values, init_values = partition_sites(context, config, fit_config, dry_species, layout)
+    # Not with the learned template, which the solver puts in the context later.
+    if template_rv is None and "continuum_coeffs" in init_values:
+        init_values["continuum_coeffs"] = _continuum_start(
+            {**fixed_values, **init_values}, context, config, dry_species, layout,
+            obs_flux, obs_err, obs_mask)
     return _Prepared(obs_flux, obs_err, obs_mask, context, config, dry_species, layout,
                      fixed_values, init_values)
 

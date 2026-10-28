@@ -171,11 +171,16 @@ class FitConfig:
     # ---- Optimiser ----
     #: Hard cap on Adam steps (adaptive stopping usually ends the fit earlier).
     max_steps: int = 2000
-    #: Adam learning rate.
+    #: Adam learning rate: Adam moves a parameter by about this much per step, in the
+    #: parameter's own units. It sets the steps of the stellar RV and vsini only; the
+    #: profile modes, the dry-species columns, the instrument and the continuum are
+    #: fitted in units in which a step is a fixed fraction of their prior or
+    #: posterior σ, so their steps do not depend on it.
     learning_rate: float = 3e-3
     #: Adaptive stopping tolerance. The fit stops when the relative improvement of
     #: the windowed mean loss stays below this for ``convergence_patience``
-    #: checks. ``0`` disables it.
+    #: checks. ``0`` disables it. Each such check also divides every step by 3, down
+    #: to a tenth of its starting size.
     convergence_ftol: float = 2e-4
     #: Consecutive below-``convergence_ftol`` checks required before stopping.
     convergence_patience: int = 5

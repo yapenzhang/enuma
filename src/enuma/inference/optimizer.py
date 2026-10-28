@@ -8,7 +8,7 @@ tuple, so the same runner serves the single-exposure and time-series fits.
 
 import logging
 import sys
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Tuple
 
 import jax
 import jax.numpy as jnp
@@ -25,6 +25,12 @@ __all__ = [
 ]
 
 logger = logging.getLogger("enuma.inference.optimizer")
+
+# Every convergence stall divides all steps by this, down to _MIN_STEP_FACTOR of
+# their starting size. Once Adam's second moments forget the large early gradients,
+# a fixed step leaves the parameters oscillating about the optimum.
+_STALL_STEP_CUT = 3.0
+_MIN_STEP_FACTOR = 0.1
 
 
 def _strip_auto_loc(sites: Dict[str, jnp.ndarray]) -> Dict[str, jnp.ndarray]:
@@ -67,6 +73,31 @@ def _svi_step(svi: SVI, model_kwargs: dict):
     return step, inputs
 
 
+class _StepFactor(NamedTuple):
+    """Optimiser state: the factor every step is multiplied by."""
+    factor: jnp.ndarray
+
+
+def _scale_steps(scales: Dict[str, jnp.ndarray]) -> optax.GradientTransformation:
+    """Multiply each guide site's update by its entry of ``scales`` (1 for the others)
+    and all of them by the factor in the state, which the run cuts on stalls."""
+    def init(params):
+        return _StepFactor(jnp.ones((), jnp.float32))
+
+    def update(updates, state, params=None):
+        return {k: u * state.factor * scales.get(k, 1.0) for k, u in updates.items()}, state
+
+    return optax.GradientTransformation(init, update)
+
+
+def _with_step_factor(svi_state, factor: float):
+    """``svi_state`` with the step factor of :func:`_scale_steps` set to ``factor``, on
+    the device of the old one: an uncommitted array would recompile the SVI step."""
+    i, (params, (adam_state, old)) = svi_state.optim_state
+    new = jax.device_put(np.float32(factor), old.factor.sharding)
+    return svi_state._replace(optim_state=(i, (params, (adam_state, _StepFactor(new)))))
+
+
 class _ConvergenceTracker:
     """Windowed-loss plateau detector for SVI early stopping.
 
@@ -76,6 +107,9 @@ class _ConvergenceTracker:
     :meth:`should_stop` returns True. ``ftol <= 0`` disables it (it never stops).
     The knobs come straight from the ``convergence_*`` fields of
     :class:`enuma.config.FitConfig`.
+
+    ``stalled`` tells whether the window just checked was such a stall; with
+    ``ftol <= 0``, whether its mean loss failed to improve at all.
     """
 
     def __init__(self, ftol: float, patience: int, check_every: int, min_steps: int):
@@ -84,20 +118,22 @@ class _ConvergenceTracker:
         self.patience = patience
         self.check_every = check_every
         self.min_steps = min_steps
+        self.stalled = False
         self._prev_window: Optional[float] = None
         self._stall = 0
 
     def should_stop(self, step: int, losses: List[float]) -> bool:
         """Call once per (0-based) step; True when the plateau criterion is met."""
-        if (not self.enabled or step + 1 < self.min_steps
-                or (step + 1) % self.check_every != 0):
+        self.stalled = False
+        if step + 1 < self.min_steps or (step + 1) % self.check_every != 0:
             return False
         window = float(np.mean(losses[-self.check_every:]))
         stop = False
         if self._prev_window is not None:
             rel = (self._prev_window - window) / (abs(window) + 1e-12)
-            self._stall = self._stall + 1 if rel < self.ftol else 0
-            stop = self._stall >= self.patience
+            self.stalled = rel < self.ftol if self.enabled else rel <= 0.0
+            self._stall = self._stall + 1 if self.stalled else 0
+            stop = self.enabled and self._stall >= self.patience
         self._prev_window = window
         return stop
 
@@ -112,6 +148,7 @@ def run_svi(model,
             convergence_patience: int = 5,
             convergence_check_every: int = 50,
             convergence_min_steps: int = 200,
+            step_scale: Optional[Dict[str, jnp.ndarray]] = None,
             print_freq: int = 50,
             rng_seed: int = 42) -> Tuple[Dict[str, jnp.ndarray], List[float],
                                          Tuple[np.ndarray, Dict[str, np.ndarray]]]:
@@ -123,7 +160,12 @@ def run_svi(model,
     ``max_steps`` is the maximum number of Adam steps. When ``convergence_ftol > 0``
     optimisation stops early once the windowed-loss plateau criterion is met (the
     ``convergence_*`` knobs; see :class:`enuma.config.FitConfig`); otherwise it
-    always runs the full ``max_steps``.
+    always runs the full ``max_steps``. Each stall of that criterion also divides
+    every step by ``_STALL_STEP_CUT``, down to ``_MIN_STEP_FACTOR`` of its starting
+    size; with ``convergence_ftol <= 0`` a window that does not improve counts as one.
+
+    ``step_scale`` multiplies the learning rate per site, ``{site_name: array
+    broadcastable to the site}`` (:func:`enuma.inference.sites.step_scales`).
 
     The param history is ``(recorded_steps, {site_name: trace})`` where each
     trace has shape ``(n_recorded, *param_shape)``; it feeds the convergence plot.
@@ -131,10 +173,16 @@ def run_svi(model,
     init_values = init_values or {}
 
     guide = AutoDelta(model, init_loc_fn=init_to_value(values=init_values))
-    optimizer = numpyro.optim.optax_to_numpyro(optax.adam(learning_rate))
+    scales = {f"{k}_auto_loc": jnp.asarray(v, jnp.float32) for k, v in (step_scale or {}).items()}
+    optimizer = numpyro.optim.optax_to_numpyro(
+        optax.chain(optax.adam(learning_rate), _scale_steps(scales)))
     svi = SVI(model, guide, optimizer, loss=Trace_ELBO())
 
-    svi_state = svi.init(jax.random.PRNGKey(rng_seed), **model_kwargs)
+    # Committed to the device like the data (``fit._load_observation``), so that the
+    # state the first step returns matches the one it was called with: otherwise the
+    # second step compiles the SVI step again.
+    svi_state = jax.device_put(svi.init(jax.random.PRNGKey(rng_seed), **model_kwargs),
+                               jax.devices()[0])
     step, inputs = _svi_step(svi, model_kwargs)
 
     losses: List[float] = []
@@ -152,6 +200,7 @@ def run_svi(model,
 
     tracker = _ConvergenceTracker(convergence_ftol, convergence_patience,
                                   convergence_check_every, convergence_min_steps)
+    step_factor = 1.0
 
     logger.info("NumPyro SVI optimisation (max %d steps%s)...", max_steps,
                 ", adaptive stop" if tracker.enabled else "")
@@ -173,6 +222,9 @@ def run_svi(model,
                 if rec_steps[-1] != i:
                     snapshot(i)
                 break
+            if tracker.stalled and step_factor > _MIN_STEP_FACTOR:
+                step_factor = max(step_factor / _STALL_STEP_CUT, _MIN_STEP_FACTOR)
+                svi_state = _with_step_factor(svi_state, step_factor)
     logger.info("SVI finished after %d steps, final ELBO loss %.2f.",
                 len(losses), losses[-1])
 

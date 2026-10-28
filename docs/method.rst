@@ -280,13 +280,35 @@ posterior density: the result is the **maximum a posteriori (MAP)** estimate.
 *enuma* does not return posterior samples; the linearised uncertainties of the T and
 H2O profiles and of the dry-species columns are in ``FitResult.profile_info``.
 
-The optimiser is Adam (``learning_rate``, default 3 × 10\ :sup:`−3`), starting
-from the reference atmosphere and the instrument initial guesses. The fit stops
-at ``max_steps`` or earlier, when converged. Every ``convergence_check_every``
-steps the mean loss of the latest window is compared with that of the previous
-window; when the relative improvement stays below ``convergence_ftol`` for
-``convergence_patience`` consecutive checks (and at least
-``convergence_min_steps`` steps have run), the fit stops.
+The optimiser is Adam, starting from the reference atmosphere and the instrument
+initial guesses, with the continuum at its linear least-squares fit to the data
+given that starting transmission. The fit stops at ``max_steps`` or earlier, when
+converged. Every ``convergence_check_every`` steps the mean loss of the latest
+window is compared with that of the previous window; when the relative improvement
+stays below ``convergence_ftol`` for ``convergence_patience`` consecutive checks
+(and at least ``convergence_min_steps`` steps have run), the fit stops.
+
+Adam moves every parameter by about the learning rate per step, in that
+parameter's own units, whatever the size of its gradient. One learning rate cannot
+suit parameters in units as different as a continuum weight, a log10 column and a
+wavelength shift in pixels: a step that settles one oscillates another about its
+optimum. *enuma* therefore sets each parameter's step from its own scale:
+
+* the profile modes step by their posterior σ, but by at least 1/30 of their prior σ;
+* the dry-species columns, the resolution and wavelength coefficients, the Voigt
+  width and the continuum step by 1/10 of their prior σ;
+* only the stellar RV and vsini step by ``learning_rate`` (default 3 × 10\ :sup:`−3`).
+
+Every check that fails the ``convergence_ftol`` test also divides all steps by 3,
+down to a tenth of their starting size, so that the parameters settle instead of
+oscillating once Adam's second moments have forgotten the large early gradients.
+
+The continuum start matters as much as the steps. Started at 1, a continuum several
+per cent off makes the first residuals, and with them Adam's second moments, large
+for every parameter; for the rest of the fit Adam's steps are then a small fraction
+of their nominal size. In the CRIRES+ example the fit reaches the loss at which it
+stopped without these three changes (after 800 steps) in 165 steps, and stops after
+600 steps with χ² lower by about 190.
 
 The forward model runs in single precision (float32) for speed and memory efficiency.
 
