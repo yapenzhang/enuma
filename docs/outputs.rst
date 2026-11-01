@@ -25,7 +25,7 @@ The fit result
      - The same values as a flat dict, e.g. ``{"t_latent": ..., "dry_vmr_co2":
        ..., "wave_coeffs": ...}``. Convenient for saving with ``np.savez``.
    * - ``losses``
-     - Loss (negative ELBO) at every optimiser step.
+     - Loss (−ln posterior up to a constant) at the start and after every iteration.
    * - ``data``, ``obs_mask``
      - The input data dict, and the pixel mask actually used (loader mask minus
        saturated pixels).
@@ -85,8 +85,8 @@ leading ``(N,)`` axis.
    * - ``t_latent``
      - ``(n_modes,)``
      - Amplitudes of the temperature-profile modes the spectrum constrains (see
-       :ref:`method`), with prior σ ``context.temp_latent_sd``. Not physical by
-       themselves; expand them with the fit's context as shown below.
+       :ref:`method`), in units of their prior σ. Not physical by themselves;
+       expand them with the fit's context as shown below.
    * - ``h2o_latent``
      - ``(n_modes,)``
      - Amplitudes of the H2O-profile modes.
@@ -208,11 +208,11 @@ Saved files
 
     .. code-block:: python
 
-        from enuma import (apply_saved_profile_bases, build_context, forward_model,
-                           load_best_fit_params_json)
+        from enuma import (apply_saved_profile_bases, forward_model,
+                           load_best_fit_params_json, setup_model)
 
         params = load_best_fit_params_json("best_fit.json")
-        context, config = build_context(data, fit_config)
+        context, config = setup_model(fit_config, data["wave"], data["observation"])
         context = apply_saved_profile_bases(context, "best_fit.json")
         model = forward_model(params, context, config)
 
@@ -275,13 +275,13 @@ as the black curve.
    :width: 50%
    :alt: Residual RMS versus model flux.
 
-**fit_loss_history.png**: the loss over the second half of the optimisation.
-It should flatten out; if it is still falling at ``max_steps``, increase
-``max_steps``.
+**fit_loss_history.png**: the loss above its final value at every iteration, on a
+log scale. It falls at every iteration; the fit log says whether the fit
+converged or stopped at ``max_iterations``.
 
 .. figure:: _static/plots/fit_loss_history.png
    :width: 60%
-   :alt: Loss versus optimiser step.
+   :alt: Loss versus iteration.
 
 **fit_param_convergence.png**: one panel per fitted parameter group, one line
 per component. Converged components have flat tails. A component that keeps
@@ -290,7 +290,7 @@ constrained; consider pinning it or reducing the polynomial degree.
 
 .. figure:: _static/plots/fit_param_convergence.png
    :width: 100%
-   :alt: Parameter traces versus optimiser step.
+   :alt: Parameter traces versus iteration.
 
 Time series fit
 ---------------

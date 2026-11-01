@@ -11,7 +11,8 @@ class FitConfig:
     """Configuration for a telluric fit: the single entry point for every user knob.
 
     ``FitConfig`` is a frozen dataclass; build one with keyword arguments and derive
-    variants with ``dataclasses.replace(fc, max_steps=500)``. The fields fall into these groups:
+    variants with ``dataclasses.replace(fc, fit_continuum=False)``. The fields fall into
+    these groups:
 
     * **Species and free parameters**: ``species``, ``fit_species``, and the
       ``fit_*`` toggles that make each parameter group free or pinned.
@@ -21,13 +22,11 @@ class FitConfig:
     * **Model sizes**: polynomial degrees and continuum B-spline nodes.
     * **Instrument priors**: widths of the wavelength-shift and resolution
       coefficients, which also set their bounds.
-    * **Atmosphere**: layer grid, GP priors on the T / H2O profiles, observatory
-      location, and the reference-profile source (``mipas`` / ``gdas``).
-    * **Observation overrides**: ``airmass`` and ``pwv_mm`` when headers are missing
-      or wrong.
+    * **Atmosphere**: layer grid, GP priors on the T / H2O profiles, and the
+      reference-profile source (``mipas`` / ``gdas``).
     * **Instrument LSF**: resolution seed, profile shape, and an optional empirical
       kernel file.
-    * **Optimiser**: Adam step cap, learning rate, adaptive stopping, saturation mask.
+    * **Optimiser**: iteration cap, convergence tolerance, saturation mask.
     * **Data locations**: opacity directory and download cache.
     * **Stellar template**: PHOENIX-NewEra template selection and the stellar RV /
       rotation.
@@ -36,6 +35,10 @@ class FitConfig:
 
     Names are case-insensitive (canonicalised to lower case), and sequences are
     converted to tuples on construction.
+
+    What was observed (the observatory, the target, the time, the airmass and the
+    conditions at the site) is not configuration: it travels with the data as its
+    :class:`~enuma.observation.Observation`.
     """
 
     # ---- Species and free parameters ----
@@ -126,24 +129,6 @@ class FitConfig:
     #: Power-law exponent of the altitude sampling; > 1 packs layers near the
     #: surface, where most of the absorbing mass sits.
     z_sampling_exponent: float = 2.0
-    #: Observatory, as an astropy site name (see ``EarthLocation.get_site_names()``,
-    #: e.g. ``"keck"``, ``"paranal"``) or an ``EarthLocation``. Required (or use
-    #: ``site_location``), since it sets the surface altitude, the barycentric RV, and
-    #: the location of the ``gdas`` profile.
-    observatory: Optional[object] = None
-    #: Explicit ``(lat_deg, lon_deg, alt_m)`` fallback when astropy cannot resolve
-    #: ``observatory`` (unknown site name / offline).
-    site_location: Optional[Tuple[float, float, float]] = None
-
-    # ---- Observation overrides ----
-    #: Airmass override for single-exposure fits. If ``None``, the airmass comes
-    #: from ``data["airmass"]`` (the header), else 1.0 with a warning.
-    airmass: Optional[float] = None
-    #: Precipitable water vapour (mm) used to rescale the reference H2O profile at
-    #: setup. Falls back to the header PWV / IWV. Without either, the header
-    #: relative humidity at the site (``data["rh_pct"]``) sets the scaling, and
-    #: with none of them the reference H2O is used unscaled.
-    pwv_mm: Optional[float] = None
 
     # ---- Instrument LSF ----
     #: Initial guess and prior mean of the resolving power, in units of 1e5
@@ -169,36 +154,22 @@ class FitConfig:
     lsf_kernel_file: Optional[str] = None
 
     # ---- Optimiser ----
-    #: Hard cap on Adam steps (adaptive stopping usually ends the fit earlier).
-    max_steps: int = 2000
-    #: Adam learning rate: Adam moves a parameter by about this much per step, in the
-    #: parameter's own units. It sets the steps of the stellar RV and vsini only; the
-    #: profile modes, the dry-species columns, the instrument and the continuum are
-    #: fitted in units in which a step is a fixed fraction of their prior or
-    #: posterior σ, so their steps do not depend on it.
-    learning_rate: float = 3e-3
-    #: Adaptive stopping tolerance. The fit stops when the relative improvement of
-    #: the windowed mean loss stays below this for ``convergence_patience``
-    #: checks. ``0`` disables it. Each such check also divides every step by 3, down
-    #: to a tenth of its starting size.
-    convergence_ftol: float = 2e-4
-    #: Consecutive below-``convergence_ftol`` checks required before stopping.
-    convergence_patience: int = 5
-    #: Evaluate the stopping criterion every this many steps.
-    convergence_check_every: int = 50
-    #: Never stop before this many steps.
-    convergence_min_steps: int = 200
+    #: Cap on Levenberg-Marquardt iterations; a fit usually converges in 5-20.
+    max_iterations: int = 100
+    #: The fit stops once a full Gauss-Newton step would lower the loss (−ln
+    #: posterior) by less than this, i.e. χ² by less than twice it.
+    convergence_tol: float = 0.1
     #: Pixels whose normalised flux is below this value (saturated line cores) are
     #: masked out of the likelihood.
-    saturation_mask_threshold: float = 0.15
+    saturation_mask_threshold: float = 0.05
 
     # ---- Reference atmosphere (T, P, H2O source; dry species always MIPAS) ----
     #: Source of the reference T, P and H2O (and O3) profiles. ``"mipas"`` (default)
     #: uses the bundled MIPAS ``.atm`` file. ``"gdas"`` uses the NOAA GDAS
     #: analysis column for the observing date and site, read from
-    #: ``reference_profile_nc_path`` or auto-fetched from the observation MJD and
-    #: ``observatory``. Dry species always come from MIPAS.
-    reference_profile_source: str = "mipas"
+    #: ``reference_profile_nc_path`` or auto-fetched for the observation's MJD and
+    #: observatory. Dry species always come from MIPAS.
+    reference_profile_source: str = "gdas"
     #: Path to a pre-fetched GDAS column NetCDF; ``None`` auto-fetches it.
     reference_profile_nc_path: Optional[str] = None
 
@@ -267,8 +238,6 @@ class FitConfig:
     stellar_gp_sigma: float = 0.05
     #: Rounds of (star step, telluric step) after the initial NewEra fit.
     stellar_em_iterations: int = 5
-    #: SVI steps of each telluric step (warm-started from the previous round).
-    stellar_mstep_steps: int = 300
     #: Stop early when the relative change of −2 ln(evidence) between rounds falls
     #: below this; ``0`` always runs ``stellar_em_iterations`` rounds.
     stellar_em_tol: float = 0.0
@@ -321,12 +290,13 @@ class FitConfig:
         for name, value, low in (("n_layers", self.n_layers, 4),
                                  ("continuum_n_nodes", self.continuum_n_nodes, 4),
                                  ("n_wave_coeffs", self.n_wave_coeffs, 1),
-                                 ("n_resolution_coeffs", self.n_resolution_coeffs, 1)):
+                                 ("n_resolution_coeffs", self.n_resolution_coeffs, 1),
+                                 ("max_iterations", self.max_iterations, 0)):
             if value < low:
                 raise ValueError(f"{name} must be >= {low}; got {value}.")
         if self.lsf_voigt_gamma_ratio < 0:
             raise ValueError("lsf_voigt_gamma_ratio must be non-negative.")
+        if self.convergence_tol <= 0:
+            raise ValueError(f"convergence_tol must be positive; got {self.convergence_tol}.")
         if self.profile_min_singular_value is not None and self.profile_min_singular_value < 0:
             raise ValueError("profile_min_singular_value must be non-negative or None.")
-        if self.site_location is not None and len(self.site_location) != 3:
-            raise ValueError("site_location must be (lat_deg, lon_deg, alt_m).")

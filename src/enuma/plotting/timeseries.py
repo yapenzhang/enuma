@@ -25,6 +25,7 @@ from enuma.plotting.spectrum import (
     plot_loss_history,
     plot_param_convergence,
 )
+from enuma.state import DRY_PREFIX
 
 __all__ = [
     "plot_timeseries_residuals",
@@ -160,7 +161,7 @@ def _timeseries_time_axis(result):
     """``(x (N,), x_label)`` — hours since the first exposure (MJD), else index."""
     # Derive N from airmass (always per-exposure); t_latent may be shared (1-D).
     n_exp = int(np.asarray(jax.device_get(result.context.airmass)).reshape(-1).shape[0])
-    mjd = result.data.get("mjd")
+    mjd = result.data["observation"].mjd
     if mjd is not None and np.asarray(mjd).size == n_exp:
         mjd = np.asarray(mjd, dtype=float)
         return (mjd - mjd[0]) * 24.0, "Time since first exp. [hr]"
@@ -276,7 +277,7 @@ def plot_timeseries_parameters(result, output_path: str = "timeseries_parameters
     for s in result.dry_species:
         if keep is not None and s not in keep:
             continue
-        val = np.asarray(jax.device_get(result.sites[f"dry_vmr_{s}"])).reshape(-1)
+        val = np.asarray(jax.device_get(result.sites[f"{DRY_PREFIX}{s}"])).reshape(-1)
         per_exp = val.size == n_exp
         rel = 10.0 ** (val if per_exp else np.full(n_exp, val[0]))
         dry_traces.append((s, rel, per_exp))
@@ -338,7 +339,7 @@ def plot_timeseries_diagnostics(result, output_dir: str) -> None:
 
     Mirrors the single-exposure :meth:`enuma.inference.fit.FitResult.plot`: residual
     disentangle image, atmospheric profiles, parameter timelines, instrument
-    R(λ)/wave-shift, loss history, and SVI parameter-convergence traces.
+    R(λ)/wave-shift, loss history, and parameter-convergence traces.
 
     ``result`` is a :class:`enuma.inference.fit.FitResult` from a time-series fit.
     """

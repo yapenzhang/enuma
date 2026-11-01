@@ -8,7 +8,6 @@ __all__ = [
     "MMW_DRY_AIR",
     "MMW_H2O",
     "C_KMS",
-    "OPACITY_GRID_R",
     "LSF_FWHM_TO_SIGMA",
     "MATMUL_PRECISION",
 ]
@@ -35,14 +34,10 @@ MMW_H2O = M_H2O * AMU           # water-vapour molecular mass (g/molecule)
 # Speed of light in km/s for Doppler shifts and velocity grids.
 C_KMS = 299792.458
 
-# Resolution of the precomputed opacity grids. Its intrinsic convolution width
-# is removed from the LSF sigma to avoid double counting; see ``forward.process_order``.
-OPACITY_GRID_R = 5e5
-
 # Gaussian FWHM -> sigma factor: 2*sqrt(2*ln2).
 LSF_FWHM_TO_SIGMA = 2.35482
 
-# Precision of every matmul/convolution in the forward model. JAX's GPU default
+# Precision of every matmul in the forward model. JAX's GPU default
 # (TF32 on Ampere, ~3 significant digits) is coarse enough to roughen the loss
-# surface and stall SVI; "highest" is full float32 (a no-op on CPU).
+# surface and stall the fit; "highest" is full float32 (a no-op on CPU).
 MATMUL_PRECISION = "highest"

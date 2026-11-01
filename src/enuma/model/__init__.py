@@ -25,13 +25,7 @@ from enuma.model.profile import (
     fetch_gdas_profile,
     get_standard_atmosphere,
 )
-from enuma.model.setup import (
-    baryrv_kms,
-    build_context,
-    get_observatory,
-    setup_model,
-    wind_los_kms,
-)
+from enuma.model.setup import setup_model
 from enuma.model.stellar import (
     STELLAR_GRID_CHOICES,
     apply_stellar,
@@ -58,11 +52,7 @@ __all__ = [
     "fetch_gdas_profile",
     "get_standard_atmosphere",
     "GP_KERNEL_CHOICES",
-    "baryrv_kms",
-    "build_context",
-    "get_observatory",
     "setup_model",
-    "wind_los_kms",
     "STELLAR_GRID_CHOICES",
     "apply_stellar",
     "build_stellar_template",

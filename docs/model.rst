@@ -4,8 +4,8 @@ Forward model & setup
 =====================
 
 The differentiable forward model and its construction: radiative transfer, the
-instrument LSF and resampling, observatory resolution, and the reference data the
-setup consumes (opacities, atmosphere, stellar templates).
+instrument LSF and resampling, and the reference data the setup consumes
+(opacities, atmosphere, stellar templates).
 
 
 Forward model

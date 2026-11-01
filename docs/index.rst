@@ -7,7 +7,8 @@ Documentation for *enuma*
 high-resolution spectra. The forward model computes the line-by-line transmission
 through a layered atmosphere whose temperature and water-vapour profiles are
 flexible and informed by meteorological data. The model is end-to-end
-differentiable; fitting runs in NumPyro via SVI (Stochastic Variational Inference).
+differentiable; it is written in NumPyro and fitted to the maximum a posteriori by
+the Levenberg–Marquardt iteration of optimal estimation.
 
 
 .. toctree::

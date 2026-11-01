@@ -1,7 +1,7 @@
 """Diagnostic plots for fits.
 
 ``spectrum`` holds the single-exposure spectrum/residual/instrument plots plus
-the shared SVI loss/convergence diagnostics; ``timeseries`` holds the
+the shared loss/convergence diagnostics; ``timeseries`` holds the
 multi-exposure (night) diagnostics; ``stellar`` the learned stellar template.
 """
 

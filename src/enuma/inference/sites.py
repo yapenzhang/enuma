@@ -9,6 +9,7 @@ import numpyro.distributions as dist
 from enuma.config import FitConfig
 from enuma.model.forward import resolution_loc
 from enuma.state import (
+    DRY_PREFIX,
     Layout,
     ModelConfig,
     ModelContext,
@@ -18,13 +19,14 @@ from enuma.state import (
 
 __all__ = [
     "Param",
+    "PER_ORDER_SITES",
     "resolve_fit_species",
     "dry_species_of",
     "iter_sites",
+    "registry",
     "per_exposure_sites",
     "default_params",
     "partition_sites",
-    "step_scales",
     "draw_sites",
 ]
 
@@ -37,6 +39,22 @@ class Param:
     init: Callable[[ModelContext, ModelConfig, Layout], jnp.ndarray]      # default guess
     prior: Callable[[ModelContext, ModelConfig, Layout], dist.Distribution]
     is_free: Callable[[FitConfig], bool]                                 # FitConfig toggle
+    # Shape (orders, coefficients), the element (o, k) acting on order o alone.
+    per_order: bool = False
+
+    def normal(self, context: ModelContext, config: ModelConfig,
+               layout: Layout = Layout()) -> Tuple[np.ndarray, np.ndarray]:
+        """Mean and σ of the (possibly expanded) normal prior, read off its parameters
+        in NumPy: the distribution's ``variance`` would compile JAX ops for every shape."""
+        prior = self.prior(context, config, layout)
+        base = getattr(prior, "base_dist", prior)
+        return np.asarray(base.loc, np.float64), np.asarray(base.scale, np.float64)
+
+
+def _filled(value, shape) -> jnp.ndarray:
+    """A float32 array of ``shape`` filled with ``value`` (broadcast), built by NumPy and
+    moved to the device: ``jnp.zeros`` and the like compile an op for every new shape."""
+    return jnp.asarray(np.broadcast_to(np.asarray(value, np.float32), shape))
 
 
 def resolve_fit_species(fit_config: FitConfig) -> Tuple[str, ...]:
@@ -50,33 +68,34 @@ def resolve_fit_species(fit_config: FitConfig) -> Tuple[str, ...]:
 
 _T_LATENT = Param(
     "t_latent",
-    init=lambda c, cfg, L: jnp.zeros(L.lead("t_latent") + (c.temp_basis.shape[1],)),
+    init=lambda c, cfg, L: _filled(0.0, L.lead("t_latent") + (c.temp_basis.shape[1],)),
     prior=lambda c, cfg, L: dist.Normal(0.0, c.temp_latent_sd).expand(
         list(L.lead("t_latent") + (c.temp_basis.shape[1],))),
     is_free=lambda f: f.fit_temperature,
 )
 _H2O_LATENT = Param(
     "h2o_latent",
-    init=lambda c, cfg, L: jnp.zeros(L.lead("h2o_latent") + (c.h2o_basis.shape[1],)),
+    init=lambda c, cfg, L: _filled(0.0, L.lead("h2o_latent") + (c.h2o_basis.shape[1],)),
     prior=lambda c, cfg, L: dist.Normal(0.0, c.h2o_latent_sd).expand(
         list(L.lead("h2o_latent") + (c.h2o_basis.shape[1],))),
     is_free=lambda f: "h2o" in resolve_fit_species(f),
 )
 _RESOLUTION = Param(
     "resolution_coeffs",
-    init=lambda c, cfg, L: jnp.broadcast_to(
-        jnp.tile(resolution_loc(cfg), (c.obs_wave.shape[0], 1)),
+    init=lambda c, cfg, L: _filled(
+        resolution_loc(cfg),
         L.lead("resolution_coeffs") + (c.obs_wave.shape[0], cfg.n_resolution_coeffs)),
     prior=lambda c, cfg, L: dist.Normal(
-        resolution_loc(cfg), jnp.asarray(cfg.resolution_prior)).expand(
+        resolution_loc(cfg), np.asarray(cfg.resolution_prior, np.float32)).expand(
         list(L.lead("resolution_coeffs") + (c.obs_wave.shape[0], cfg.n_resolution_coeffs))),
     is_free=lambda f: f.fit_resolution,
+    per_order=True,
 )
 # Lorentzian HWHM of the Voigt LSF over its Gaussian sigma: one instrument-wide
 # value, fitted with the resolution. The site is unconstrained and the model uses
 # its absolute value (``forward.lsf_gamma_ratio``): a positive-support prior would
-# make AutoDelta optimise its log, and Adam would need ~1000 steps to climb from
-# the small seed to the 0.1-0.5 the CRIRES+ data prefer.
+# make the fit optimise its log, which is far from linear between the small seed
+# and the 0.1-0.5 the CRIRES+ data prefer.
 _LSF_GAMMA_PRIOR_SIGMA = 0.5
 _LSF_GAMMA = Param(
     "lsf_gamma_ratio",
@@ -86,18 +105,20 @@ _LSF_GAMMA = Param(
 )
 _WAVE = Param(
     "wave_coeffs",
-    init=lambda c, cfg, L: jnp.zeros(L.lead("wave_coeffs") + (c.obs_wave.shape[0], cfg.n_wave_coeffs)),
-    prior=lambda c, cfg, L: dist.Normal(0.0, jnp.asarray(cfg.wave_prior_pix)).expand(
+    init=lambda c, cfg, L: _filled(0.0, L.lead("wave_coeffs") + (c.obs_wave.shape[0], cfg.n_wave_coeffs)),
+    prior=lambda c, cfg, L: dist.Normal(0.0, np.asarray(cfg.wave_prior_pix, np.float32)).expand(
         list(L.lead("wave_coeffs") + (c.obs_wave.shape[0], cfg.n_wave_coeffs))),
     is_free=lambda f: f.fit_wave_solution,
+    per_order=True,
 )
 _CONTINUUM = Param(
     "continuum_coeffs",
-    init=lambda c, cfg, L: jnp.ones(
-        L.lead("continuum_coeffs") + (c.obs_wave.shape[0], c.cont_bspline_matrix.shape[1])),
+    init=lambda c, cfg, L: _filled(
+        1.0, L.lead("continuum_coeffs") + (c.obs_wave.shape[0], c.cont_bspline_matrix.shape[1])),
     prior=lambda c, cfg, L: dist.Normal(1.0, 0.1).expand(
         list(L.lead("continuum_coeffs") + (c.obs_wave.shape[0], c.cont_bspline_matrix.shape[1]))),
     is_free=lambda f: f.fit_continuum,
+    per_order=True,
 )
 
 # Stellar Doppler shift + rotation. Free only when the stellar template is on
@@ -127,10 +148,10 @@ _VSINI = Param(
 def _dry_site(species: str) -> Param:
     """A dry-species scalar log10 column-offset site (``(1,)``, or ``(N, 1)`` when
     fit per exposure)."""
-    name = f"dry_vmr_{species}"
+    name = f"{DRY_PREFIX}{species}"
     return Param(
         name,
-        init=lambda c, cfg, L: jnp.zeros(L.lead(name) + (1,)),
+        init=lambda c, cfg, L: _filled(0.0, L.lead(name) + (1,)),
         prior=lambda c, cfg, L: dist.Normal(0.0, 0.05).expand(list(L.lead(name) + (1,))),
         is_free=lambda f, s=species: s in resolve_fit_species(f),
     )
@@ -149,6 +170,15 @@ def iter_sites(dry_species: Tuple[str, ...]) -> Tuple[Param, ...]:
             _RESOLUTION, _LSF_GAMMA, _WAVE, _CONTINUUM, _RV_SYSTEMIC, _VSINI)
 
 
+def registry(dry_species: Tuple[str, ...]) -> Dict[str, Param]:
+    """The sites of :func:`iter_sites` by name."""
+    return {site.name: site for site in iter_sites(dry_species)}
+
+
+#: The sites of shape (orders, coefficients) whose element (o, k) acts on order o alone.
+PER_ORDER_SITES = frozenset(site.name for site in iter_sites(()) if site.per_order)
+
+
 def per_exposure_sites(fit_config: FitConfig, dry_species: Tuple[str, ...]) -> frozenset:
     """Site names that carry a leading per-exposure ``(N,)`` axis in a night fit.
 
@@ -165,7 +195,7 @@ def per_exposure_sites(fit_config: FitConfig, dry_species: Tuple[str, ...]) -> f
     if fit_config.h2o_per_exposure:
         names.add("h2o_latent")
     if fit_config.dry_vmr_per_exposure:
-        names |= {f"dry_vmr_{s}" for s in dry_species}
+        names |= {f"{DRY_PREFIX}{s}" for s in dry_species}
     if fit_config.resolution_per_exposure:
         names.add("resolution_coeffs")
     if fit_config.wave_per_exposure:
@@ -198,63 +228,16 @@ def partition_sites(
     return fixed, free_init
 
 
-# Adam moves a parameter by about the learning rate per step, in the parameter's own
-# units, whatever its gradient. These sites move instead by a fixed fraction of their
-# prior σ per step: one prior σ in _STEPS_PER_PRIOR_SIGMA steps. On the CRIRES+
-# example a step is then about 40 posterior σ for a continuum weight and 60 for the
-# CO2 and CH4 columns; at 0.1 in their own units (400 and 1200 posterior σ) they
-# oscillate about the optimum and the loss is jagged. The profile latents are scaled
-# in their own units (``profile_modes.latent_scale``), and the stellar RV and vsini,
-# whose priors are deliberately wide, step by the learning rate.
-_STEPS_PER_PRIOR_SIGMA = 10.0
-_PRIOR_STEPPED = ("resolution_coeffs", "lsf_gamma_ratio", "wave_coeffs", "continuum_coeffs")
-
-
-def step_scales(context: ModelContext, config: ModelConfig, fit_config: FitConfig,
-                dry_species: Tuple[str, ...], layout: Layout = Layout()
-                ) -> Dict[str, np.ndarray]:
-    """Multipliers of the learning rate for the free sites that step by a fraction of
-    their prior σ, ``{site_name: array of the site's shape}``: the dry-species columns,
-    the resolution and wavelength coefficients, the Voigt width and the continuum.
-
-    Adam's step does not depend on the size of the gradient, so scaling a site's step
-    by ``s`` is the same as fitting it in units ``s`` times its own; the learning rate
-    cancels, as it does for the profile latents.
-    """
-    out = {}
-    for site in iter_sites(dry_species):
-        if not site.is_free(fit_config) or not (site.name in _PRIOR_STEPPED
-                                                or site.name.startswith("dry_vmr_")):
-            continue
-        shape = np.shape(site.init(context, config, layout))
-        _, sd = _normal_prior(site, context, config, layout)
-        out[site.name] = (np.broadcast_to(sd, shape)
-                          / (_STEPS_PER_PRIOR_SIGMA * fit_config.learning_rate))
-    return out
-
-
-def _normal_prior(site: Param, context: ModelContext, config: ModelConfig,
-                 layout: Layout = Layout()) -> Tuple[np.ndarray, np.ndarray]:
-    """Mean and σ of a site's (possibly expanded) normal prior, read off its parameters
-    in NumPy: the distribution's ``variance`` would compile JAX ops for every shape."""
-    prior = site.prior(context, config, layout)
-    base = getattr(prior, "base_dist", prior)
-    return np.asarray(base.loc, np.float64), np.asarray(base.scale, np.float64)
-
-
 def draw_sites(layout: Layout, context: ModelContext, config: ModelConfig,
                dry_species: Tuple[str, ...],
                fixed_values: Dict[str, jnp.ndarray]) -> Dict[str, jnp.ndarray]:
     """Sample (or pin) every registry site for one ``layout``.
 
     A site in ``fixed_values`` is pinned to its constant (so FitConfig toggles map
-    to constants AutoDelta never sees); otherwise it is sampled from its prior. The
+    to constants the fit never sees); otherwise it is sampled from its prior. The
     ``layout`` decides per-site shape, so the single-exposure and time-series
     models share this one drawing loop. Returns ``{site_name: value}``.
     """
-    def draw(site: Param):
-        if site.name in fixed_values:
-            return fixed_values[site.name]
-        return numpyro.sample(site.name, site.prior(context, config, layout))
-
-    return {s.name: draw(s) for s in iter_sites(dry_species)}
+    return {s.name: (fixed_values[s.name] if s.name in fixed_values
+                     else numpyro.sample(s.name, s.prior(context, config, layout)))
+            for s in iter_sites(dry_species)}

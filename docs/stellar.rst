@@ -19,7 +19,7 @@ Quick start
 
     fc = FitConfig(
         fit_species=("h2o", "co2", "n2o", "ch4", "co"),
-        observatory="paranal", reference_profile_source="gdas",
+        reference_profile_source="gdas",
         dry_vmr_per_exposure=False,       # share over the night (see below)
         temperature_per_exposure=False,
         stellar_enabled=True, stellar_teff=3200, stellar_logg=5.0, rv_kms=20.91,
@@ -364,8 +364,8 @@ The loop
 2. **Star step**: build ``A_n`` at θ, refit the hyperparameters, and solve for
    the template. Then refit the continuum for the new template; it is linear
    once the template is fixed.
-3. **Telluric step**: refit θ with the template fixed. This is the usual SVI,
-   warm-started from that continuum, with ``stellar_mstep_steps`` steps.
+3. **Telluric step**: refit θ with the template fixed. This is the usual fit
+   (:ref:`method-inference`), warm-started from that continuum.
 4. Repeat ``stellar_em_iterations`` times, then finish with a star step at the
    final θ, which also gives the error bars.
 
@@ -479,17 +479,13 @@ Options
    * - ``stellar_em_iterations``
      - 5
      - rounds of (star step, telluric step)
-   * - ``stellar_mstep_steps``
-     - 300
-     - SVI steps per telluric step
    * - ``stellar_em_tol``
      - 0
      - stop early when −2 ln Z changes by less than this fraction
 
 All numerical code is JAX (jit-compiled, differentiable, GPU-ready). A star step
-costs about as much as 25 SVI steps of the telluric fit: about a minute for 38
-exposures × 18 orders on a laptop CPU, most of it spent choosing the
-hyperparameters. The telluric steps dominate the total time.
+takes about a minute for 38 exposures × 18 orders on a laptop CPU, most of it
+spent choosing the hyperparameters.
 
 
 Outputs

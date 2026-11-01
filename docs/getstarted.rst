@@ -19,16 +19,15 @@ Quick start
 
     from enuma import FitConfig, fit_spectrum, load_fits_spectra
 
-    data = load_fits_spectra("zetCMa.fits", wave_range=(2050, 2500))
+    data = load_fits_spectra("zetCMa.fits", wave_range=(2050, 2500),
+                             observatory="paranal")   # required: an astropy site name
 
     result = fit_spectrum(
         data,
         FitConfig(
             species=("h2o", "co2", "ch4", "co", "n2o"),
             fit_species=("h2o", "co2", "ch4", "co"),  # fit columns of these only
-            observatory="paranal",                   # required: an astropy site name
             reference_profile_source="gdas",   # auto-fetched from MJD-OBS + site
-            max_steps=850,
         ),
         save_params_json_path="best_fit.json",
         save_spectrum_txt_path="best_fit.txt",
@@ -47,10 +46,10 @@ what the fitted parameters, saved files and diagnostic plots contain.
 Input data
 **********
 
-Every fit takes a plain ``dict`` of NumPy arrays. A single exposure and a time
-series dataset differ only in the shapes: ``O`` is the
-number of spectral orders, ``P`` the number of pixels per order, and ``N`` the number of
-exposures.
+Every fit takes a plain ``dict``: the spectra as NumPy arrays, and their
+``observation``. A single exposure and a time series dataset differ only in the
+shapes: ``O`` is the number of spectral orders, ``P`` the number of pixels per
+order, and ``N`` the number of exposures.
 The wavelengths are in nanometers throughout.
 
 .. list-table::
@@ -77,6 +76,27 @@ The wavelengths are in nanometers throughout.
      - ``(O, P)``, bool
      - ``(N, O, P)``, bool
      - ``True`` for valid pixels.
+   * - ``observation``
+     - :class:`~enuma.observation.Observation`
+     - :class:`~enuma.observation.Observation`
+     - Where, when and what was observed, and the conditions at the site (below).
+
+The :class:`~enuma.observation.Observation` holds every observation parameter of
+the spectra; ``None`` marks what is unknown:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 14 22 26 38
+
+   * - Field
+     - Single exposure
+     - Time series
+     - Meaning
+   * - ``observatory``
+     - required
+     - required
+     - Astropy site name, ``EarthLocation`` or ``(lat_deg, lon_deg, alt_m)``
+       (see :ref:`observatory`).
    * - ``airmass``
      - scalar
      - ``(N,)``
@@ -87,19 +107,32 @@ The wavelengths are in nanometers throughout.
      - Observation time (MJD, UTC). Needed for the GDAS profile, the barycentric
        velocity, and the date of the CO2, CH4 and N2O abundances.
    * - ``baryrv``
-     - n/a
+     - scalar, optional
      - ``(N,)``, optional
-     - Barycentric RV term (km/s). Derived from ``target_ra``/``target_dec``,
-       ``mjd`` and the observatory if absent.
-   * - ``target_ra``, ``target_dec``, ``pwv_mm``
+     - Barycentric RV term (km/s). Derived from ``ra``/``dec``, ``mjd`` and the
+       observatory if absent.
+   * - ``ra``, ``dec``
      - optional
      - optional
-     - Target ICRS coordinates (deg) and onsite precipitable water vapour (mm).
+     - Target ICRS coordinates (deg).
+   * - ``pwv_mm``
+     - scalar, optional
+     - ``(N,)``, optional
+     - Onsite precipitable water vapour (mm).
    * - ``rh_pct``, ``ambient_temp_k``
-     - optional
-     - optional
+     - scalar, optional
+     - ``(N,)``, optional
      - Onsite relative humidity (%) and air temperature (K). They scale the
        reference H2O when ``pwv_mm`` is absent.
+   * - ``phase``
+     - optional
+     - ``(N,)``, optional
+     - Orbital phase, carried through (unused).
+
+:meth:`Observation.exposure(i) <enuma.observation.Observation.exposure>` gives the
+observation of one exposure of a night, to fit that exposure on its own. A night
+has one reference atmosphere, built for its median time and conditions
+(:meth:`Observation.median() <enuma.observation.Observation.median>`).
 
 Loading spectra
 ---------------
@@ -114,13 +147,18 @@ Two loaders produce this dict:
   ``TEL AIRM START/END`` cards), ``MJD-OBS``, ``RA``/``DEC``, PWV (the ESO
   ``TEL AMBI IWV START/END`` cards, or ``PWV``/``IWV``), and the onsite relative
   humidity and air temperature (the ESO ``TEL AMBI RHUM`` and ``TEL AMBI TEMP``
-  cards).
+  cards). For a time series, the header's PWV, humidity and temperature hold for
+  every exposure.
 * :func:`~enuma.io.data_loader.load_h5_spectra` reads one night from an HDF5 file with datasets
   ``flux`` ``(N, O, P)``, ``err`` (optional), ``wave`` ``(O, P)``, ``airmass``
-  ``(N,)`` and the optional ``baryrv``, ``mjd`` and ``phase`` ``(N,)``.
+  ``(N,)`` and the optional ``baryrv``, ``mjd``, ``pwv_mm``, ``rh_pct``,
+  ``ambient_temp_k`` and ``phase`` ``(N,)``.
 
 Both loaders:
 
+* take the ``observatory``, which no file names, and any other
+  :class:`~enuma.observation.Observation` field as a keyword, which overrides what
+  the file records (e.g. ``airmass=1.4`` for a missing or wrong header value);
 * keep only the orders lying fully inside ``wave_range=(min_nm, max_nm)``;
 * mask NaNs, non-positive errors, any ``wave_mask=[(min_nm, max_nm), ...]``
   intervals, and the 10 pixels at each order edge;
@@ -139,6 +177,7 @@ NaNs, which the mask then excludes.
 .. code-block:: python
 
     import numpy as np
+    from enuma import Observation
     from enuma.io.data_loader import validate_timeseries_shapes
 
     norm = np.nanpercentile(flux, 95, axis=-1, keepdims=True)
@@ -147,10 +186,29 @@ NaNs, which the mask then excludes.
         "flux": np.nan_to_num(flux / norm),               # (N, O, P)
         "err": np.nan_to_num(err / norm, nan=np.inf),     # (N, O, P)
         "mask": np.isfinite(flux) & np.isfinite(err) & (err > 0),
-        "airmass": airmass,                               # (N,)
-        "mjd": mjd,                                       # (N,)
+        "observation": Observation(
+            observatory="paranal",
+            airmass=airmass,                              # (N,)
+            mjd=mjd,                                      # (N,)
+            ra=ra_deg, dec=dec_deg,
+        ),
     }
     validate_timeseries_shapes(data)
+
+
+.. _observatory:
+
+Observatory
+-----------
+
+The observatory of the observation is required. It sets the surface altitude of
+the model atmosphere, the barycentric correction, and the location of the GDAS
+profile. Pass any astropy site name
+(``astropy.coordinates.EarthLocation.get_site_names()``, e.g. ``"paranal"``,
+``"keck"``, ``"gemini_south"``) or an ``EarthLocation`` to the loader
+(``load_fits_spectra(..., observatory="paranal")``) or to the
+:class:`~enuma.observation.Observation`. When astropy can't resolve the site (e.g.
+offline), pass its coordinates instead: ``observatory=(lat_deg, lon_deg, alt_m)``.
 
 
 
@@ -163,17 +221,6 @@ Configuring the fit
 See API reference :class:`~enuma.config.FitConfig` for details on each configuration field.
 Some notes on the important ones follow.
 
-
-Observatory
------------
-
-:attr:`FitConfig.observatory <enuma.config.FitConfig.observatory>` is required.
-It sets the surface altitude of the model atmosphere, the barycentric correction,
-and the location of the GDAS profile. Pass any astropy site name
-(``astropy.coordinates.EarthLocation.get_site_names()``, e.g. ``"paranal"``,
-``"keck"``, ``"gemini_south"``) or an ``EarthLocation``. When astropy can't resolve
-the site (e.g. offline), set
-:attr:`~enuma.config.FitConfig.site_location` ``= (lat_deg, lon_deg, alt_m)``.
 
 Reference atmosphere profile source
 -----------------------------------
@@ -210,12 +257,14 @@ With the GDAS source you can also set
 Each layer's absorption is then Doppler-shifted by the line-of-sight GDAS wind.
 
 
-If the header or :attr:`~enuma.config.FitConfig.pwv_mm` provides the precipitable
-water vapour, the reference H2O profile is rescaled to match it before the fit.
+If the observation provides the precipitable water vapour
+(:attr:`~enuma.observation.Observation.pwv_mm`, from the header or passed to the
+loader), the reference H2O profile is rescaled to match it before the fit.
 Without a PWV, the relative humidity measured at the site is used instead: 
 the profile is rescaled so its water vapour pressure at the
 site altitude matches that humidity at the measured air temperature (or at the
-reference temperature, if the header has none). 
+reference temperature, if the header has none). For a time series, the median PWV
+(or the median humidity and temperature) of the night is used. 
 
 
 .. _fit-windows:
@@ -233,7 +282,6 @@ orders.
 
     fc = FitConfig(
         species=("h2o", "o2"),
-        observatory="keck",
         # O2, H2O bands
         fit_windows=((688, 690), (720, 725), (755, 770), (815, 820)),
     )
@@ -267,7 +315,6 @@ Doppler-shifted and rotationally broadened:
 
     fc = FitConfig(
         fit_species=("h2o", "co2", "n2o", "ch4", "co"),
-        observatory="paranal",
         reference_profile_source="gdas",
         stellar_enabled=True,
         stellar_teff=3200,     # K
@@ -330,15 +377,14 @@ CH4, O2, …) lets the change in airmass over the night constrain them.
 
     from enuma import FitConfig, fit_timeseries, load_h5_spectra
 
-    data = load_h5_spectra("KELT9_2024-08-08_raw.h5", wave_range=(685.0, 773.0))
+    data = load_h5_spectra("KELT9_2024-08-08_raw.h5", wave_range=(685.0, 773.0),
+                           observatory="keck")
 
     fc = FitConfig(
         species=("h2o", "o2"), fit_species=("h2o", "o2"),
-        observatory="keck",
         reference_profile_source="gdas",
         dry_vmr_per_exposure=False,      # one O2 column for the night (airmass lever)
         temperature_per_exposure=False,  # one temperature profile for the night
-        max_steps=1000,
     )
     res = fit_timeseries(data, fc)
     res.plot("kelt9_fit_out")            # time-series diagnostic PDFs
@@ -386,7 +432,7 @@ independently except for the stellar parameters. A sensible starting point is:
   **resolution** and **wavelength solution**, to reduce the number of free
   parameters.
 
-The barycentric velocity of each exposure is read from ``data["baryrv"]`` when
+The barycentric velocity of each exposure is the observation's ``baryrv`` when
 present (the HDF5 loader reads it). Otherwise it is computed from the target
 coordinates in the header, the per-exposure MJDs and the observatory. It only
 matters when a stellar template is fitted.
@@ -448,13 +494,12 @@ from a FITS file without writing Python.
 
 .. code-block:: console
 
-    # Run an SVI fit and write best_fit.json + best_fit.txt + the diagnostic PDFs.
+    # Run a fit and write best_fit.json + best_fit.txt + the diagnostic PDFs.
     $ python -m enuma fit zetCMa.fits \
         --observatory paranal \
         --species h2o,co2,ch4,co \
         --fit-species h2o,co2,ch4 \
         --wave-range 2050,2500 \
-        --steps 900 \
         --out-dir ./fit_out
 
     # Time the forward model on the input spectrum (warmup + N iters).
@@ -472,8 +517,9 @@ Add ``--device gpu`` to force GPU.
 Run ``python -m enuma fit --help`` for the full list.
 
 
-A YAML config mirrors :class:`~enuma.config.FitConfig` field-for-field; CLI flags
-override the YAML:
+A YAML config mirrors :class:`~enuma.config.FitConfig` field-for-field, plus the
+:class:`~enuma.observation.Observation` fields (``observatory``, ``airmass``, …),
+which add to or override the FITS header; CLI flags override the YAML:
 
 .. code-block:: yaml
 
@@ -482,8 +528,7 @@ override the YAML:
     fit_species: ["h2o", "co2"]
     observatory: paranal
     reference_profile_source: gdas
-    max_steps: 800
-    learning_rate: 0.001
+    max_iterations: 50
     airmass: 1.4              # override a missing/wrong header value
 
 .. code-block:: console

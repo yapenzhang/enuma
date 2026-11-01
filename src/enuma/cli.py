@@ -1,14 +1,16 @@
 """Command-line interface for enuma.
 
 Subcommands:
-    fit    Run a multi-order SVI fit on a FITS spectrum.
+    fit    Run a multi-order fit on a FITS spectrum.
     plot   Regenerate diagnostic plots from a saved best-fit JSON.
     bench  Time forward_model on the input spectrum.
 
 Configuration: command-line flags override values from an optional YAML file
-whose keys mirror `FitConfig` fields exactly. Example invocation:
+whose keys mirror `FitConfig` fields, plus the `Observation` fields (e.g.
+`observatory`, `airmass`) that add to or override the FITS header. Example
+invocation:
 
-    python -m enuma fit spectrum.fits --species h2o,co2 --steps 200
+    python -m enuma fit spectrum.fits --observatory paranal --species h2o,co2
 """
 
 from __future__ import annotations
@@ -20,8 +22,6 @@ import sys
 import time
 from pathlib import Path
 from typing import Optional, Sequence
-
-import numpy as np
 
 __all__ = [
     "cmd_fit",
@@ -46,34 +46,34 @@ def _setup_logging(verbose: int) -> None:
                         datefmt="%H:%M:%S")
 
 
-def _load_yaml(path: str) -> dict:
-    try:
-        import yaml
-    except ImportError as exc:
-        raise SystemExit("PyYAML is required for --config; install with `pip install pyyaml`.") from exc
-    with open(path, "r", encoding="utf-8") as f:
-        return yaml.safe_load(f) or {}
+def _build_inputs(args: argparse.Namespace):
+    """Compose ``(FitConfig, observation)`` from an optional YAML file + explicit CLI
+    overrides; ``observation`` holds the Observation fields for the loader."""
+    from enuma import FitConfig, Observation
 
+    base: dict = {}
+    if args.config:
+        try:
+            import yaml
+        except ImportError as exc:
+            raise SystemExit("PyYAML is required for --config; install with `pip install pyyaml`.") from exc
+        with open(args.config, "r", encoding="utf-8") as f:
+            base = yaml.safe_load(f) or {}
+    observation_fields = {f.name for f in dataclasses.fields(Observation)}
+    observation = {k: base.pop(k) for k in list(base) if k in observation_fields}
+    if args.airmass is not None:
+        observation["airmass"] = float(args.airmass)
+    if getattr(args, "observatory", None):
+        observation["observatory"] = args.observatory
 
-def _build_fitconfig(args: argparse.Namespace):
-    """Compose FitConfig from an optional YAML file + explicit CLI overrides."""
-    from enuma import FitConfig
-
-    base: dict = _load_yaml(args.config) if args.config else {}
     if args.species:
         base["species"] = tuple(args.species.split(","))
     if args.fit_species:
         base["fit_species"] = tuple(args.fit_species.split(","))
-    if args.steps is not None:
-        base["max_steps"] = int(args.steps)
-    if args.lr is not None:
-        base["learning_rate"] = float(args.lr)
-    if args.airmass is not None:
-        base["airmass"] = float(args.airmass)
+    if args.iterations is not None:
+        base["max_iterations"] = int(args.iterations)
     if getattr(args, "lsf_kernel_file", None):
         base["lsf_kernel_file"] = args.lsf_kernel_file
-    if getattr(args, "observatory", None):
-        base["observatory"] = args.observatory
     if getattr(args, "fit_windows", None):
         base["fit_windows"] = _resolve_fit_windows(args.fit_windows)
 
@@ -108,18 +108,34 @@ def _build_fitconfig(args: argparse.Namespace):
     valid = {f.name for f in dataclasses.fields(FitConfig)}
     unknown = set(base) - valid
     if unknown:
-        raise SystemExit(f"Unknown FitConfig field(s): {sorted(unknown)}. Valid: {sorted(valid)}")
-    return FitConfig(**base)
+        raise SystemExit(f"Unknown config key(s): {sorted(unknown)}. Valid: the FitConfig "
+                         f"fields {sorted(valid)} and the Observation fields "
+                         f"{sorted(observation_fields)}")
+    return FitConfig(**base), observation
+
+
+def _load_spectrum(args: argparse.Namespace, observation: dict) -> dict:
+    """The input FITS spectrum, with the ``observation`` overrides applied."""
+    from enuma import load_fits_spectra
+
+    wave_range = None
+    if args.wave_range:
+        parts = args.wave_range.split(",")
+        if len(parts) != 2:
+            raise SystemExit(f"--wave-range expects MIN,MAX nm; got '{args.wave_range}'.")
+        wave_range = float(parts[0]), float(parts[1])
+    return load_fits_spectra(args.fits, wave_range=wave_range, **observation)
 
 
 def _add_common_fit_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("fits", help="Input FITS file (multi-order spectrum).")
-    p.add_argument("--config", help="Optional YAML config file mirroring FitConfig.")
+    p.add_argument("--config", help="Optional YAML config file mirroring FitConfig, plus "
+                                    "Observation fields (e.g. observatory, airmass).")
     p.add_argument("--species", help="Comma-separated species list (overrides --config).")
     p.add_argument("--fit-species", dest="fit_species",
                    help="Comma-separated species columns to FIT (subset of --species).")
-    p.add_argument("--steps", type=int, help="SVI steps (overrides --config).")
-    p.add_argument("--lr", type=float, help="Adam learning rate.")
+    p.add_argument("--iterations", type=int,
+                   help="Cap on Levenberg-Marquardt iterations (overrides --config).")
     p.add_argument("--airmass", type=float,
                    help="Override airmass (default: FITS header, fall back to 1.0).")
     p.add_argument("--lsf-kernel", dest="lsf_kernel_file",
@@ -131,7 +147,7 @@ def _add_common_fit_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--wave-range", dest="wave_range",
                    help="Wavelength range MIN,MAX in nm (e.g. 2050,2500).")
     p.add_argument("--fit-windows", dest="fit_windows",
-                   help="Restrict the SVI fit to the orders overlapping these "
+                   help="Restrict the fit to the orders overlapping these "
                         "wavelength windows (the correction still spans the full "
                         "range). Semicolon-separated MIN,MAX pairs in nm "
                         "(e.g. '2050,2080;2150,2180').")
@@ -148,15 +164,6 @@ def _add_common_fit_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--rv", type=float, help="Systemic RV (km/s, barycentric frame).")
     p.add_argument("--no-fit-rv", dest="no_fit_rv", action="store_true", help="Fix rv (don't fit).")
     p.add_argument("--no-fit-vsini", dest="no_fit_vsini", action="store_true", help="Fix vsini (don't fit).")
-
-
-def _resolve_wave_range(arg: Optional[str]):
-    if not arg:
-        return None
-    parts = arg.split(",")
-    if len(parts) != 2:
-        raise SystemExit(f"--wave-range expects MIN,MAX nm; got '{arg}'.")
-    return float(parts[0]), float(parts[1])
 
 
 def _resolve_fit_windows(arg: Optional[str]):
@@ -178,10 +185,10 @@ def cmd_fit(args: argparse.Namespace) -> int:
         from enuma import set_device
         set_device(args.device)
 
-    from enuma import fit_spectrum, load_fits_spectra
+    from enuma import fit_spectrum
 
-    fit_config = _build_fitconfig(args)
-    data = load_fits_spectra(args.fits, wave_range=_resolve_wave_range(args.wave_range))
+    fit_config, observation = _build_inputs(args)
+    data = _load_spectrum(args, observation)
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -200,19 +207,19 @@ def cmd_plot(args: argparse.Namespace) -> int:
     """Regenerate plots from a saved best-fit JSON + the original FITS."""
     import jax.numpy as jnp
 
-    from enuma import (FitResult, apply_saved_profile_bases, build_context,
-                       load_best_fit_params_json, load_fits_spectra)
+    from enuma import FitResult, apply_saved_profile_bases, load_best_fit_params_json, setup_model
+    from enuma.inference.fit import likelihood_mask
     from enuma.inference.sites import dry_species_of
     from enuma.state import params_to_sites
 
-    fit_config = _build_fitconfig(args)
-    data = load_fits_spectra(args.fits, wave_range=_resolve_wave_range(args.wave_range))
-    context, config = build_context(data, fit_config)
+    fit_config, observation = _build_inputs(args)
+    data = _load_spectrum(args, observation)
+    context, config = setup_model(fit_config, data["wave"], data["observation"])
     context = apply_saved_profile_bases(context, args.params)
     optimized = load_best_fit_params_json(args.params, species=fit_config.species)
     dry_species = dry_species_of(context, tuple(fit_config.species))
 
-    obs_mask = jnp.asarray(np.asarray(data["mask"]) & (data["flux"] >= fit_config.saturation_mask_threshold))
+    obs_mask = jnp.asarray(likelihood_mask(data, fit_config))
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     result = FitResult(
@@ -230,13 +237,13 @@ def cmd_bench(args: argparse.Namespace) -> int:
         from enuma import set_device
         set_device(args.device)
 
-    from enuma import build_context, load_fits_spectra
+    from enuma import setup_model
     from enuma.model.forward import forward_model
     from enuma.inference.sites import default_params, dry_species_of
 
-    fit_config = _build_fitconfig(args)
-    data = load_fits_spectra(args.fits, wave_range=_resolve_wave_range(args.wave_range))
-    context, config = build_context(data, fit_config)
+    fit_config, observation = _build_inputs(args)
+    data = _load_spectrum(args, observation)
+    context, config = setup_model(fit_config, data["wave"], data["observation"])
     dry_species = dry_species_of(context, tuple(fit_config.species))
     params = default_params(context, config, dry_species)
 
@@ -261,7 +268,7 @@ def build_parser() -> argparse.ArgumentParser:
                              "or set ENUMA_NUM_THREADS).")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    fit_p = sub.add_parser("fit", help="Run a multi-order SVI fit.")
+    fit_p = sub.add_parser("fit", help="Run a multi-order fit.")
     _add_common_fit_flags(fit_p)
     fit_p.set_defaults(func=cmd_fit)
 
@@ -281,6 +288,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     _setup_logging(args.verbose)
+    from enuma import enable_compilation_cache
+    enable_compilation_cache()            # later runs load the compiled programs
     if args.threads:
         from enuma import set_num_threads
         set_num_threads(args.threads)

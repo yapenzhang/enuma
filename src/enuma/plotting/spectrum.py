@@ -1,4 +1,4 @@
-"""Single-exposure diagnostic plots + shared SVI diagnostics.
+"""Single-exposure diagnostic plots + shared fit diagnostics.
 
 `plot_fit_results` writes the spectrum/residual panels plus a VMR + temperature
 profile figure. `plot_residuals_diagnostic` bins residuals by model line depth
@@ -16,8 +16,6 @@ import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
 from astropy.io import fits
-from scipy.interpolate import interp1d
-from scipy.ndimage import gaussian_filter
 
 from enuma.model.forward import (
     expand_tp_profiles,
@@ -67,17 +65,6 @@ def _set_plot_style(size=13):
         "savefig.dpi": 300,   
         })
         
-def _load_comparison_model(comparison_fits: Optional[str]):
-    """Read a 2-column wave/flux comparison spectrum, or return None."""
-    if comparison_fits is None:
-        return None
-    try:
-        data = fits.getdata(comparison_fits)
-    except (FileNotFoundError, OSError) as exc:
-        logger.warning("Could not read comparison FITS '%s': %s", comparison_fits, exc)
-        return None
-    return interp1d(data[:, 0], data[:, 1], kind='cubic', fill_value='extrapolate')
-
 
 def plot_fit_results(
     optimized_params: ModelParameters,
@@ -108,12 +95,11 @@ def plot_fit_results(
     wave_nm = jax.device_get(context.obs_wave)
     obs_flux_np = jax.device_get(obs_flux)
     obs_mask_np = jax.device_get(obs_mask).astype(bool) if obs_mask is not None else None
-    model_m = _load_comparison_model(comparison_fits) if benchmark else None
 
     _set_plot_style()
 
     _plot_spectrum_figure(optimized_params, context, wave_nm, obs_flux_np, flux_opt,
-                          flux_tell, obs_mask_np, model_m, output_path)
+                          flux_tell, obs_mask_np, output_path)
 
     if profile_output_path is None:
         profile_output_path = output_path.replace('.png', '_profiles.png')
@@ -122,7 +108,7 @@ def plot_fit_results(
 
 
 def _plot_spectrum_figure(optimized_params, context, wave_nm, obs_flux_np, flux_opt,
-                          flux_telluric, obs_mask_np, model_m, output_path):
+                          flux_telluric, obs_mask_np, output_path):
     """Multi-row spectrum + residual panels (3 orders per row).
 
     Each flux panel overlays the observation, the full model, the fitted
@@ -172,13 +158,6 @@ def _plot_spectrum_figure(optimized_params, context, wave_nm, obs_flux_np, flux_
 
             continuum = jnp.dot(context.cont_bspline_matrix, optimized_params.continuum_coeffs[i])
             fx.plot(wave_nm[i], continuum, 'C2:', label=lab_cont, alpha=0.8, linewidth=1)
-
-            if model_m is not None:
-                res_cmp = obs_flux_np[i] / continuum - model_m(wave_nm[i])
-                res_cmp -= gaussian_filter(res_cmp, sigma=30)
-                if obs_mask_np is not None:
-                    res_cmp = np.where(obs_mask_np[i], res_cmp, np.nan)
-                rx.plot(wave_nm[i], res_cmp, 'k-', alpha=0.8, linewidth=1, zorder=0)
 
             x_min = wave_nm[i][0] if x_min is None else min(x_min, wave_nm[i][0])
             x_max = wave_nm[i][-1] if x_max is None else max(x_max, wave_nm[i][-1])
@@ -297,7 +276,6 @@ def plot_residuals_diagnostic(
     obs_mask: jnp.ndarray = None,
     n_bins: int = 20,
     output_path: str = "residuals_diagnostic.png",
-    comparison_fits: Optional[str] = None,
 ):
     """Bin residuals by model line depth to diagnose dominant error mode.
 
@@ -310,23 +288,12 @@ def plot_residuals_diagnostic(
         comparison_fits: optional path to a 2-column reference spectrum
             (e.g. molecfit) — overlaid for benchmarking. None disables.
     """
-    model_m = _load_comparison_model(comparison_fits)
-    flux_cmp = model_m(jax.device_get(context.obs_wave)) if model_m is not None else None
 
     model_flux = jax.device_get(forward_model(optimized_params, context, config))
     obs_np = jax.device_get(obs_flux)
     # Zero-model pixels divide to inf/nan; the np.isfinite keep-filter below drops them.
     with np.errstate(divide="ignore", invalid="ignore"):
         residuals = obs_np / model_flux - 1.0
-    if flux_cmp is not None:
-        continuum = jnp.stack([
-            jnp.dot(context.cont_bspline_matrix, optimized_params.continuum_coeffs[i])
-            for i in range(obs_np.shape[0])
-        ])
-        residuals_cmp = obs_np / flux_cmp / continuum - 1.0
-        residuals_cmp -= np.nanmedian(residuals_cmp, axis=1, keepdims=True)
-    else:
-        residuals_cmp = None
 
     if obs_mask is not None:
         mask = jax.device_get(obs_mask).astype(bool)
@@ -335,12 +302,9 @@ def plot_residuals_diagnostic(
 
     flat_model = model_flux.flatten()
     flat_resid = residuals.flatten()
-    flat_resid_cmp = residuals_cmp.flatten() if residuals_cmp is not None else None
     keep = mask.flatten() & np.isfinite(flat_model) & np.isfinite(flat_resid)
     flat_model = flat_model[keep]
     flat_resid = flat_resid[keep]
-    if flat_resid_cmp is not None:
-        flat_resid_cmp = flat_resid_cmp[keep]
 
     # Bin by model_flux. Restrict to [0, 1.05] to avoid wild points.
     lo, hi = 0.0, min(float(np.nanmax(flat_model)) * 1.05, 1.2)
@@ -348,25 +312,18 @@ def plot_residuals_diagnostic(
     bin_idx = np.clip(np.digitize(flat_model, bin_edges) - 1, 0, n_bins - 1)
 
     rms = np.full(n_bins, np.nan)
-    rms_cmp = np.full(n_bins, np.nan) if flat_resid_cmp is not None else None
     for b in range(n_bins):
         sel = bin_idx == b
         if sel.sum() > 5:
             rms[b] = np.sqrt(np.mean(flat_resid[sel] ** 2))
-            if flat_resid_cmp is not None:
-                rms_cmp[b] = np.sqrt(np.mean(flat_resid_cmp[sel] ** 2))
     bin_centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
     valid = np.isfinite(rms) & (bin_centers < 1)
     bin_centers, rms = bin_centers[valid], rms[valid]
-    if rms_cmp is not None:
-        rms_cmp = rms_cmp[valid]
     ref_d1 = 1.0 / np.sqrt(bin_centers) * rms[-1]
 
     # RMS vs depth, log-log, with a reference power law.
     fig, ax = plt.subplots(figsize=(5, 4))
     ax.loglog(bin_centers, rms, 'ro-', markersize=5, label='RMS')
-    if rms_cmp is not None:
-        ax.loglog(bin_centers, rms_cmp, 'ko-', markersize=5, label='RMS (comparison)')
     ax.loglog(bin_centers, ref_d1, 'C0--', alpha=0.7, label=r'$\propto F^{-1/2}$')
     ax.set_xlabel("Model flux")
     ax.set_ylabel("Residual RMS")
@@ -378,7 +335,7 @@ def plot_residuals_diagnostic(
     fig.tight_layout()
     fig.savefig(output_path)
     plt.close(fig)
-    logger.info("Saved residual decomposition → %s", output_path)
+    # logger.info("Saved residual → %s", output_path)
 
 
 def plot_instrument_diagnostics(
@@ -441,13 +398,13 @@ def plot_instrument_diagnostics(
 
 
 def plot_param_convergence(param_history, output_path: str = "fit_param_convergence.png") -> None:
-    """Write the per-parameter SVI convergence-trace PDF.
+    """Write the per-parameter convergence-trace PDF.
 
     One panel per fitted site; each thin line is one scalar component's value vs
-    SVI step. A converged fit shows flat tails; a component that keeps drifting
+    iteration. A converged fit shows flat tails; a component that keeps drifting
     (e.g. a wave zero-point in a line-poor order) shows a trace that never
-    settles. ``param_history`` is the ``(recorded_steps, {name: trace})`` tuple
-    returned by :func:`enuma.inference.optimizer.run_svi` (``None`` => skipped).
+    settles. ``param_history`` is the ``(iterations, {name: trace})`` tuple
+    returned by :func:`enuma.inference.optimizer.run_map` (``None`` => skipped).
     """
     if param_history is None:
         logger.info("No parameter history — skipping %s.", output_path)
@@ -469,9 +426,9 @@ def plot_param_convergence(param_history, output_path: str = "fit_param_converge
         ax.set_visible(True)
         flat = np.asarray(traces[name]).reshape(rec_steps.size, -1)
         for j in range(flat.shape[1]):
-            ax.plot(rec_steps, flat[:, j], lw=0.7, alpha=0.7)
-        ax.set_title(f"{name.replace('_auto_loc', '')}  (n={flat.shape[1]})", fontsize=9)
-        ax.set_xlabel("SVI step")
+            ax.plot(rec_steps, flat[:, j], lw=0.7, alpha=0.7, marker=".", ms=3)
+        ax.set_title(f"{name}  (n={flat.shape[1]})", fontsize=9)
+        ax.set_xlabel("iteration")
         ax.grid(True, alpha=0.3)
     fig.suptitle("Parameter convergence traces", fontsize=11)
     fig.tight_layout()
@@ -480,11 +437,8 @@ def plot_param_convergence(param_history, output_path: str = "fit_param_converge
 
 
 def plot_loss_history(losses, output_path: str = "fit_loss_history.png") -> None:
-    """Write the SVI loss-history PDF.
-
-    Y-axis is log-scaled when every loss is positive, else linear. Only the
-    second half of the trajectory is plotted so the late descent isn't squashed
-    by the early-iteration tail.
+    """Write the loss-history PDF: the loss above its final value at every
+    iteration, on a log scale, so the early drop does not squash the convergence.
     """
     arr = np.asarray(losses, dtype=float)
     if arr.size == 0:
@@ -492,16 +446,18 @@ def plot_loss_history(losses, output_path: str = "fit_loss_history.png") -> None
         return
 
     fig, ax = plt.subplots(figsize=(7.0, 3.0))
-    ax.plot(np.arange(len(arr))[len(arr) // 2:], arr[len(arr) // 2:], color="tab:blue", lw=1.2)
-    if np.all(arr > 0):
-        ax.set_yscale("log")
-    ax.set_xlabel("SVI step")
-    ax.set_ylabel("ELBO loss")
-    ax.set_title(f"final = {arr[-1]:.3g}  (n = {len(arr)})")
+    above = arr - arr[-1]
+    shown = above > 0
+    ax.plot(np.arange(arr.size)[shown], above[shown], color="tab:blue", lw=1.2,
+            marker="o", ms=3)
+    ax.set_yscale("log")
+    ax.set_xlabel("iteration")
+    ax.set_ylabel("loss − final loss")
+    ax.set_title(f"final loss = {arr[-1]:.7g}  ({arr.size - 1} iterations)")
     ax.grid(True, alpha=0.3, which="both")
     ax.minorticks_on()
 
     fig.tight_layout()
     fig.savefig(output_path)
     plt.close(fig)
-    logger.info("Saved loss history → %s", output_path)
+    # logger.info("Saved loss history → %s", output_path)

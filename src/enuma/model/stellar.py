@@ -13,8 +13,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from enuma.config import FitConfig
-from enuma.constants import C_KMS, MATMUL_PRECISION
-from enuma.model._paths import cache_root
+from enuma.constants import C_KMS
+from enuma._paths import cache_root
 
 __all__ = [
     "STELLAR_GRID_CHOICES",
@@ -30,8 +30,9 @@ logger = logging.getLogger("enuma.model.stellar")
 
 STELLAR_GRID_CHOICES = ("phoenix-newera",)
 
-# Hamburg FDR records hosting the PHOENIX-NewEra HSR HDF5 files. ``_newera_url``
-# picks the V3 record for Teff >= 5000 K and falls back to the "additional" record.
+# Hamburg FDR records hosting the PHOENIX-NewEra HSR HDF5 files. ``fetch_phoenix_spectrum``
+# tries the V3 record for Teff >= 5000 K (the first record otherwise), then the
+# "additional" record.
 _NEWERA_FDR = "https://www.fdr.uni-hamburg.de/record/16738/files/"
 _NEWERA_FDR_V3 = "https://www.fdr.uni-hamburg.de/record/17670/files/"
 _NEWERA_FDR_ADD = "https://www.fdr.uni-hamburg.de/record/17936/files/"
@@ -51,19 +52,6 @@ _FEH_STEP = 0.5
 def _snap(value: float, step: float) -> float:
     """The (teff, logg, feh, alpha) request is snapped to the nearest grid node."""
     return round(value / step) * step
-
-
-def _newera_filename(teff: float, logg: float, zscale: float, alpha: float) -> str:
-    job = f"lte{teff:0=5.0f}{-logg:3.2f}"
-    job += f"{zscale:0=+4.1f}" if zscale != 0.0 else "-" + f"{zscale:0=3.1f}"
-    if alpha != 0.0:
-        job += ".alpha=" + f"{alpha:0=+3.1f}"
-    return job + _NEWERA_SUFFIX
-
-
-def _newera_urls(teff: float, filename: str):
-    primary = _NEWERA_FDR_V3 if teff >= 5000.0 else _NEWERA_FDR
-    return [primary + filename + "?download=1", _NEWERA_FDR_ADD + filename + "?download=1"]
 
 
 def _download(url: str, dest: pathlib.Path) -> bool:
@@ -94,11 +82,16 @@ def fetch_phoenix_spectrum(teff: float, logg: float, feh: float = 0.0,
         logger.info("Snapped stellar params to NewEra grid node: "
                     "Teff %.0f→%.0f, logg %.2f→%.2f, [M/H] %.2f→%.2f.",
                     teff, t, logg, g, feh, z)
-    filename = _newera_filename(t, g, z, a)
+    filename = f"lte{t:0=5.0f}{-g:3.2f}"
+    filename += f"{z:0=+4.1f}" if z != 0.0 else "-" + f"{z:0=3.1f}"
+    if a != 0.0:
+        filename += ".alpha=" + f"{a:0=+3.1f}"
+    filename += _NEWERA_SUFFIX
     dest = cache_root(cache_dir, subdir="phoenix-newera") / filename
 
     if not dest.exists() or force_refresh:
-        urls = _newera_urls(t, filename)
+        primary = _NEWERA_FDR_V3 if t >= 5000.0 else _NEWERA_FDR
+        urls = [primary + filename + "?download=1", _NEWERA_FDR_ADD + filename + "?download=1"]
         logger.info("Fetching PHOENIX-NewEra %s ...", filename)
         if not any(_download(url, dest) for url in urls):
             raise FileNotFoundError(
@@ -170,7 +163,7 @@ def build_stellar_from_config(fc: FitConfig, model_wave, cache_dir: str = None):
     ``model_wave``. Returns ``(template, dv_kms)``; a no-op pair when stellar is off.
     """
     if not fc.stellar_enabled:
-        return jnp.zeros(1), jnp.asarray(0.0)
+        return np.zeros(1, np.float32), 0.0
     if fc.stellar_grid not in STELLAR_GRID_CHOICES:
         raise ValueError(f"Unknown stellar_grid '{fc.stellar_grid}'. Choices: {STELLAR_GRID_CHOICES}")
     if fc.stellar_teff is None or fc.stellar_logg is None:
@@ -185,7 +178,7 @@ def build_stellar_from_config(fc: FitConfig, model_wave, cache_dir: str = None):
     stellar_template, stellar_dv_kms = build_stellar_template(s_wave, s_flux, model_wave)
     logger.info("Stellar template: PHOENIX NewEra Teff=%.0f logg=%.2f [M/H]=%.2f",
                 fc.stellar_teff, fc.stellar_logg, fc.stellar_feh)
-    return stellar_template, jnp.asarray(stellar_dv_kms)
+    return stellar_template, float(stellar_dv_kms)
 
 
 # ---------------------------------------------------------------------------
@@ -217,11 +210,17 @@ def apply_stellar(template, dv_kms, rv_kms, vsini_kms,
     in ``ln λ`` with a fixed step ``dv_kms / C_KMS`` per pixel, so the Doppler
     shift is a single fractional-pixel shift shared by every pixel
     """
-    kernel = rotational_kernel(vsini_kms, dv_kms, half_width, epsilon)
-    broadened = 1.0 + jnp.convolve(template - 1.0, kernel, mode="same",
-                                   precision=MATMUL_PRECISION)
+    n = template.shape[0]
+    if half_width == 0:           # a one-tap kernel: the template as it is
+        broadened = template
+    else:
+        # mode="same" convolution of the depth below the continuum, by FFT: at the
+        # default width as fast as XLA's convolution, and fast in float64 as well.
+        kernel = rotational_kernel(vsini_kms, dv_kms, half_width, epsilon)
+        size = 1 << (n + kernel.shape[0] - 2).bit_length()     # power of two >= the full length
+        full = jnp.fft.irfft(jnp.fft.rfft(template - 1.0, size) * jnp.fft.rfft(kernel, size), size)
+        broadened = 1.0 + full[half_width:half_width + n]
 
-    n = broadened.shape[0]
     # Net pixel shift on the log-uniform grid. Positive rv ⇒ redshift ⇒ each
     # observed pixel samples a bluer (lower-index) source pixel.
     s = C_KMS * jnp.log1p(rv_kms / C_KMS) / dv_kms

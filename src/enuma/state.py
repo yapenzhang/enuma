@@ -11,11 +11,11 @@ import jax.numpy as jnp
 import numpy as np
 
 __all__ = [
+    "DRY_PREFIX",
     "Layout",
     "ModelParameters",
     "params_to_sites",
     "sites_to_params",
-    "SiteLocation",
     "ModelContext",
     "ModelConfig",
 ]
@@ -61,7 +61,7 @@ class ModelParameters(NamedTuple):
 # The structured leaf that fans out to per-species flat sites, and the flat-key
 # prefix it uses: ``dry_vmr_scalars={"co2": ...}`` <-> ``{"dry_vmr_co2": ...}``.
 _DRY_FIELD = "dry_vmr_scalars"
-_DRY_PREFIX = "dry_vmr_"
+DRY_PREFIX = "dry_vmr_"
 
 
 def params_to_sites(params: ModelParameters) -> Dict[str, jnp.ndarray]:
@@ -76,7 +76,7 @@ def params_to_sites(params: ModelParameters) -> Dict[str, jnp.ndarray]:
     for field, value in params._asdict().items():
         if field == _DRY_FIELD:
             for species, v in value.items():
-                sites[f"{_DRY_PREFIX}{species}"] = v
+                sites[f"{DRY_PREFIX}{species}"] = v
         else:
             sites[field] = value
     return sites
@@ -90,19 +90,11 @@ def sites_to_params(sites: Dict[str, jnp.ndarray],
     kwargs: Dict[str, jnp.ndarray] = {}
     for field in ModelParameters._fields:
         if field == _DRY_FIELD:
-            kwargs[field] = {s: sites[f"{_DRY_PREFIX}{s}"]
+            kwargs[field] = {s: sites[f"{DRY_PREFIX}{s}"]
                              for s in dry_species if s != "h2o"}
         elif field in sites:
             kwargs[field] = sites[field]
     return ModelParameters(**kwargs)
-
-
-class SiteLocation(NamedTuple):
-    """Observatory geodetic location resolved at setup (an astropy site or the
-    ``FitConfig.site_location`` override), carried on the context for downstream use."""
-    lat_deg: float
-    lon_deg: float
-    alt_m: float
 
 
 class ModelContext(NamedTuple):
@@ -147,7 +139,7 @@ class ModelContext(NamedTuple):
 
     cont_bspline_matrix: jnp.ndarray  # (n_pixels, n_cont_nodes)
     # Per-exposure observation terms: (N,) for a timeseries, else scalar/(1,).
-    airmass: jnp.ndarray              # airmass, from FITS header
+    airmass: jnp.ndarray              # airmass of the Observation
     baryrv: jnp.ndarray               # barycentric RV term (km/s)
 
     # Normalized Stellar template on the opacity grid
@@ -193,8 +185,8 @@ class ModelConfig(NamedTuple):
     stellar_enabled: bool = False
     stellar_rot_half_width: int = 151  # rotation-kernel half-width in model pixels
     stellar_epsilon: float = 0.6       # linear limb-darkening coeff for vsini
-    stellar_rv_init: float = 0.0       # rv prior mean + SVI seed (km/s; barycentric+systemic)
-    stellar_vsini_init: float = 2.0    # vsini prior mean + SVI seed (km/s)
+    stellar_rv_init: float = 0.0       # rv prior mean + fit seed (km/s; barycentric+systemic)
+    stellar_vsini_init: float = 2.0    # vsini prior mean + fit seed (km/s)
     # Per-layer atmospheric wind Doppler shift (first-order). Static so it gates
     # the forward-model branch at trace time; off => bit-identical to no-wind.
     wind_enabled: bool = False

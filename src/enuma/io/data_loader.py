@@ -5,6 +5,8 @@ import h5py
 import numpy as np
 from astropy.io import fits
 
+from enuma.observation import PER_EXPOSURE_FIELDS, Observation
+
 __all__ = [
     "load_fits_spectra",
     "load_h5_spectra",
@@ -40,23 +42,6 @@ def _header_pair_mean(header, start_key, end_key) -> Optional[float]:
     return 0.5 * (start + end) if start is not None and end is not None else None
 
 
-def _read_header_airmass(header) -> Optional[float]:
-    """Airmass from the standard ``AIRMASS`` card, else the ESO START/END mean."""
-    direct = _header_float(header, "AIRMASS")
-    if direct is not None:
-        return direct
-    return _header_pair_mean(header, "HIERARCH ESO TEL AIRM START", "HIERARCH ESO TEL AIRM END")
-
-
-def _read_header_pwv_mm(header) -> Optional[float]:
-    """Zenith PWV in mm: ESO AMBI IWV START/END mean, else PWV/IWV.
-    """
-    pair = _header_pair_mean(header, "HIERARCH ESO TEL AMBI IWV START", "HIERARCH ESO TEL AMBI IWV END")
-    if pair is not None:
-        return pair
-    return _header_float(header, "PWV", "IWV")
-
-
 def _read_header_ambient(header) -> Tuple[Optional[float], Optional[float]]:
     """(relative humidity in %, air temperature in K) at the site from the ESO
     ``TEL AMBI RHUM`` and ``TEL AMBI TEMP`` (deg C) cards; None where absent."""
@@ -65,8 +50,8 @@ def _read_header_ambient(header) -> Tuple[Optional[float], Optional[float]]:
     return rh_pct, (temp_c + 273.15 if temp_c is not None else None)
 
 
-def _read_header_target_radec(header) -> Tuple[Optional[float], Optional[float]]:
-    """(target_ra_deg, target_dec_deg) in ICRS degrees from the ``RA``/``DEC``
+def _read_header_radec(header) -> Tuple[Optional[float], Optional[float]]:
+    """(ra_deg, dec_deg) of the target in ICRS degrees from the ``RA``/``DEC``
     cards, or ``(None, None)``.
 
     Numeric cards are decimal degrees (e.g. ESO ``RA = 95.077239``). String cards
@@ -97,14 +82,16 @@ def _read_header_target_radec(header) -> Tuple[Optional[float], Optional[float]]
         return None, None
 
 
-def _read_header_mjd(header) -> Optional[float]:
-    """Observation time as MJD (UTC) from ``MJD-OBS``, or ``None`` (with a warning).
-    """
-    mjd = _header_float(header, "MJD-OBS")
-    if mjd is None:
-        logger.warning("No MJD-OBS in header; observation time unavailable "
-                       "(barycentric RV seed / reanalysis profile will degrade).")
-    return mjd
+def _observation(recorded: dict, overrides: dict, n_exp: Optional[int] = None) -> Observation:
+    """The Observation of what a file records, with the caller's non-None
+    ``overrides`` taking precedence. For a night of ``n_exp`` exposures, a single
+    value of a per-exposure field (a header card, or an override) holds for every
+    exposure."""
+    values = {**recorded, **{k: v for k, v in overrides.items() if v is not None}}
+    if n_exp is not None:
+        values.update({k: np.full(n_exp, v, dtype=np.float64) for k, v in values.items()
+                       if k in PER_EXPOSURE_FIELDS and v is not None and np.ndim(v) == 0})
+    return Observation(**values)
 
 
 def _mask_and_normalize(raw_flux, raw_wave_b, raw_err, *, wave_mask=None):
@@ -133,6 +120,7 @@ def load_fits_spectra(
         ext_wave: str = "WAVE",
         ext_mjd: str = "MJD",
         ext_airmass: str = "AIRMASS",
+        **observation,
     ) -> Dict[str, np.ndarray]:
     """Load multi-order spectra from a FITS file — one exposure or timeseries.
 
@@ -142,12 +130,20 @@ def load_fits_spectra(
         wave_mask: Optional list of (min, max) nm intervals to mask out.
         ext_flux / ext_err / ext_wave: FLUX/ERR/WAVE extensions (index or name).
         ext_mjd / ext_airmass: per-exposure MJD/AIRMASS extensions (night only).
+        **observation: :class:`~enuma.observation.Observation` fields that add to or
+            override what the file records: ``observatory``, which no header
+            names, or e.g. ``airmass`` / ``pwv_mm`` when the header lacks or
+            misstates them. ``None`` values are ignored; for a night, a single value
+            holds for every exposure.
 
     Returns:
         Dict of sanitised arrays — ``wave`` ``(O, P)``, ``flux``/``err``/``mask``
-        ``(O, P)`` for one exposure or ``(N, O, P)`` for a night — plus observation
-        metadata (``airmass``/``mjd`` scalar or ``(N,)``, ``pwv_mm``, ``rh_pct``,
-        ``ambient_temp_k``, ``target_ra``, ``target_dec``; None when absent).
+        ``(O, P)`` for one exposure or ``(N, O, P)`` for a night — and
+        ``observation``, the :class:`~enuma.observation.Observation` with the
+        header's airmass, MJD, target coordinates, PWV, and relative humidity and
+        air temperature at the site. For a night, the airmass and MJD are those of
+        the ``ext_airmass`` / ``ext_mjd`` extensions, and the header's PWV, relative
+        humidity and air temperature hold for every exposure.
     """
     with fits.open(file_path) as hdul:
         header = hdul[0].header
@@ -157,18 +153,30 @@ def load_fits_spectra(
             raw_err = np.asarray(hdul[ext_err].data, dtype=np.float64)
         except (IndexError, KeyError):
             raw_err = np.ones_like(raw_flux)                           # uniform noise
-        target_ra, target_dec = _read_header_target_radec(header)
+        # What the PRIMARY header records (None where absent): the target, the zenith
+        # PWV (the ESO AMBI IWV START/END mean, else PWV/IWV), and the relative
+        # humidity and air temperature at the site.
+        ra, dec = _read_header_radec(header)
         rh_pct, ambient_temp_k = _read_header_ambient(header)
-        extra = {"target_ra": target_ra, "target_dec": target_dec,
-                 "pwv_mm": _read_header_pwv_mm(header),
-                 "rh_pct": rh_pct, "ambient_temp_k": ambient_temp_k}
+        pwv_mm = _header_pair_mean(header, "HIERARCH ESO TEL AMBI IWV START",
+                                   "HIERARCH ESO TEL AMBI IWV END")
+        if pwv_mm is None:
+            pwv_mm = _header_float(header, "PWV", "IWV")
+        recorded = {"ra": ra, "dec": dec, "pwv_mm": pwv_mm, "rh_pct": rh_pct,
+                    "ambient_temp_k": ambient_temp_k}
         series = raw_flux.ndim == 3
         if series:    # per-exposure airmass/MJD live in their own extensions
-            airmass = np.asarray(hdul[ext_airmass].data, dtype=np.float64)   # (N,)
-            mjd = np.asarray(hdul[ext_mjd].data, dtype=np.float64)           # (N,)
-        else:         # one exposure: scalar airmass/MJD from the PRIMARY header
-            airmass = _read_header_airmass(header)
-            mjd = _read_header_mjd(header)
+            recorded["airmass"] = np.asarray(hdul[ext_airmass].data, dtype=np.float64)  # (N,)
+            recorded["mjd"] = np.asarray(hdul[ext_mjd].data, dtype=np.float64)          # (N,)
+        else:         # one exposure: AIRMASS (else the ESO START/END mean) and MJD-OBS
+            recorded["airmass"] = _header_float(header, "AIRMASS")
+            if recorded["airmass"] is None:
+                recorded["airmass"] = _header_pair_mean(header, "HIERARCH ESO TEL AIRM START",
+                                                        "HIERARCH ESO TEL AIRM END")
+            recorded["mjd"] = _header_float(header, "MJD-OBS")
+            if recorded["mjd"] is None:
+                logger.warning("No MJD-OBS in header; observation time unavailable "
+                               "(barycentric RV seed / reanalysis profile will degrade).")
 
     # Order axis is -2 in both the (O, P) single and (N, O, P) night layouts.
     if wave_range is not None:
@@ -189,7 +197,8 @@ def load_fits_spectra(
                 scope, masked, total, masked / total * 100)
 
     data = {"wave": raw_wave, "flux": clean_flux, "err": clean_err, "mask": valid_mask,
-            "airmass": airmass, "mjd": mjd, **extra}
+            "observation": _observation(recorded, observation,
+                                        raw_flux.shape[0] if series else None)}
     (validate_timeseries_shapes if series else validate_spectrum_shapes)(data)
     return data
 
@@ -198,6 +207,7 @@ def load_h5_spectra(
     file_path: str,
     wave_range: Tuple[float, float] = None,
     wave_mask: List[Tuple[float, float]] = None,
+    **observation,
 ) -> Dict[str, np.ndarray]:
     """Load one night of multi-exposure spectra from an HDF5 file.
 
@@ -205,21 +215,24 @@ def load_h5_spectra(
       * ``flux`` (N_exp, N_orders, N_pixels), ``err`` same shape,
       * ``wave`` (N_orders, N_pixels) — a single grid SHARED by all exposures,
       * ``airmass`` (N_exp,)  — the time-series leverage,
-      * ``baryrv``  (N_exp,)  — per-exposure barycentric RV (km/s),
+      * ``baryrv``  (N_exp,)  — optional per-exposure barycentric RV (km/s),
       * ``mjd``     (N_exp,)  — optional per-exposure MJD (UTC); its median is the
         representative time for the date/site reanalysis-profile fetch (gdas),
+      * ``pwv_mm``, ``rh_pct``, ``ambient_temp_k`` (N_exp,) — optional PWV (mm),
+        relative humidity (%) and air temperature (K) at the site,
       * ``phase``   (N_exp,)  — optional orbital phase (carried through, unused).
+
+    The per-exposure datasets go into the ``observation`` of the returned dict, with
+    ``**observation`` (e.g. the ``observatory``) as for :func:`load_fits_spectra`.
     """
     with h5py.File(file_path, "r") as f:
         raw_flux = np.asarray(f["flux"][:], dtype=np.float64)      # (N, O, P)
         raw_wave = np.asarray(f["wave"][:], dtype=np.float64)      # (O, P), shared
         raw_err = (np.asarray(f["err"][:], dtype=np.float64)
                    if "err" in f else np.ones_like(raw_flux))
-        airmass = np.asarray(f["airmass"][:], dtype=np.float64)    # (N,)
-        baryrv = (np.asarray(f["baryrv"][:], dtype=np.float64)
-                  if "baryrv" in f else None)
-        mjd = np.asarray(f["mjd"][:], dtype=np.float64) if "mjd" in f else None  # (N,)
-        phase = np.asarray(f["phase"][:], dtype=np.float64) if "phase" in f else None
+        recorded = {"airmass": np.asarray(f["airmass"][:], dtype=np.float64)}   # (N,)
+        recorded.update({name: np.asarray(f[name][:], dtype=np.float64)        # (N,)
+                         for name in PER_EXPOSURE_FIELDS if name != "airmass" and name in f})
 
     if wave_range is not None:
         keep = np.where((raw_wave[:, 0] >= wave_range[0]) & (raw_wave[:, -1] <= wave_range[1]))[0]
@@ -235,13 +248,7 @@ def load_h5_spectra(
                 raw_flux.shape[0], raw_wave.shape[0], masked, total, masked / total * 100)
 
     out = {"wave": raw_wave, "flux": clean_flux, "err": clean_err, "mask": valid_mask,
-           "airmass": airmass}
-    if baryrv is not None:
-        out["baryrv"] = baryrv                                 # (N,) km/s
-    if mjd is not None:
-        out["mjd"] = mjd                                       # (N,) per-exposure MJD (UTC)
-    if phase is not None:
-        out["phase"] = phase
+           "observation": _observation(recorded, observation, raw_flux.shape[0])}
     validate_timeseries_shapes(out)
     return out
 
@@ -250,18 +257,39 @@ def _shape(data: dict, key: str) -> tuple:
     return np.asarray(data[key]).shape
 
 
+def _validate_observation(data: dict, n_exp: Optional[int]) -> None:
+    """Assert the per-exposure fields of ``data["observation"]`` hold one value per
+    exposure: ``(N,)`` for a night of ``n_exp``, a single value for one exposure
+    (``n_exp=None``)."""
+    observation = data.get("observation")
+    if observation is None:
+        return
+    for name in PER_EXPOSURE_FIELDS:
+        value = getattr(observation, name)
+        if value is None:
+            continue
+        if n_exp is None and np.size(value) != 1:
+            raise ValueError(f"Single-exposure observation '{name}' must be one value; "
+                             f"got shape {np.shape(value)}.")
+        if n_exp is not None and np.shape(value) != (n_exp,):
+            raise ValueError(f"Observation '{name}' {np.shape(value)} must be (N,)=({n_exp},).")
+
+
 def validate_spectrum_shapes(data: dict) -> None:
-    """Assert a single-exposure dict has wave/flux/err/mask all ``(O, P)``."""
+    """Assert a single-exposure dict has wave/flux/err/mask all ``(O, P)`` and one
+    value per per-exposure observation field."""
     wave_shape = _shape(data, "wave")
     if len(wave_shape) != 2:
         raise ValueError(f"Single-exposure 'wave' must be (O, P); got {wave_shape}.")
     for key in ("flux", "err", "mask"):
         if key in data and _shape(data, key) != wave_shape:
             raise ValueError(f"'{key}' {_shape(data, key)} must match 'wave' {wave_shape} (O, P).")
+    _validate_observation(data, None)
 
 
 def validate_timeseries_shapes(data: dict) -> None:
-    """Assert a night dict has wave ``(O, P)`` and flux/err/mask ``(N, O, P)``."""
+    """Assert a night dict has wave ``(O, P)``, flux/err/mask ``(N, O, P)`` and
+    ``(N,)`` per-exposure observation fields."""
     wave_shape = _shape(data, "wave")
     if len(wave_shape) != 2:
         raise ValueError(f"Time-series 'wave' must be (O, P) shared grid; got {wave_shape}.")
@@ -272,5 +300,4 @@ def validate_timeseries_shapes(data: dict) -> None:
     for key in ("err", "mask"):
         if key in data and _shape(data, key) != flux_shape:
             raise ValueError(f"'{key}' {_shape(data, key)} must be (N, O, P)={flux_shape}.")
-    if "airmass" in data and _shape(data, "airmass") != (flux_shape[0],):
-        raise ValueError(f"'airmass' {_shape(data, 'airmass')} must be (N,)=({flux_shape[0]},).")
+    _validate_observation(data, flux_shape[0])

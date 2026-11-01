@@ -1,5 +1,5 @@
 from functools import partial
-from typing import Dict, Tuple
+from typing import Dict, Iterator, Optional, Sequence, Tuple
 
 import jax
 import jax.numpy as jnp
@@ -9,11 +9,10 @@ from enuma.constants import (G_EARTH, LSF_FWHM_TO_SIGMA, MATMUL_PRECISION, MMW_D
                              MMW_H2O)
 from enuma.model.stellar import apply_stellar
 from enuma.model.voigt import voigt_profile
-from enuma.state import Layout, ModelConfig, ModelContext, ModelParameters
+from enuma.state import DRY_PREFIX, Layout, ModelConfig, ModelContext, ModelParameters
 
 __all__ = [
     "LSF_PROFILE_CHOICES",
-    "OPACITY_GRID_R",
     "apply_variable_lsf",
     "apply_custom_lsf",
     "legendre_polyval",
@@ -26,7 +25,11 @@ __all__ = [
     "get_layer_properties",
     "forward_model",
     "telluric_only",
+    "exposure_inputs",
+    "exposure_slice",
+    "exposures",
     "forward_model_batched",
+    "model_flux",
 ]
 
 # ---------------------------------------------------------------------------
@@ -34,10 +37,23 @@ __all__ = [
 # or a fixed user-supplied empirical kernel ("custom"; see ``apply_custom_lsf``).
 # ---------------------------------------------------------------------------
 LSF_PROFILE_CHOICES = ("gaussian", "voigt", "custom")
-OPACITY_GRID_R = 1e6
+# OPACITY_GRID_R = 1e6
 
-@partial(jax.jit, static_argnums=(2, 3, 4),
-         static_argnames=("n_chunks", "kernel_width", "profile"))
+
+def _convolve_valid(x: jnp.ndarray, kernel: jnp.ndarray) -> jnp.ndarray:
+    """``jnp.convolve(x, kernel, mode='valid')`` as a running sum of shifted copies of
+    ``x``, one per tap: faster on CPU than XLA's batched convolution, which in float64
+    has no fast kernel at all."""
+    k = kernel.shape[0]
+    n = x.shape[0] - k + 1
+
+    def tap(j, acc):
+        return acc + kernel[k - 1 - j] * jax.lax.dynamic_slice(x, (j,), (n,))
+
+    return jax.lax.fori_loop(0, k, tap, jnp.zeros(n, jnp.result_type(x, kernel)))
+
+
+@partial(jax.jit, static_argnames=("n_chunks", "kernel_width", "profile"))
 def apply_variable_lsf(model_flux: jnp.ndarray,
                        sigma_pix: jnp.ndarray,
                        n_chunks: int = 20,
@@ -100,8 +116,7 @@ def apply_variable_lsf(model_flux: jnp.ndarray,
 
     def conv(start, kernel):
         cp = jax.lax.dynamic_slice(flux_p, (start,), (chunk + 2 * pad_k,))
-        return jnp.convolve(cp, kernel, mode='valid',   # output size = chunk
-                            precision=MATMUL_PRECISION)
+        return _convolve_valid(cp, kernel)          # output size = chunk
 
     out = jax.vmap(conv)(starts, kernels)        # (n_chunks, chunk)
     return out.flatten()[:n]
@@ -126,7 +141,7 @@ def apply_custom_lsf(model_flux: jnp.ndarray, kernel: jnp.ndarray) -> jnp.ndarra
     """
     pad = kernel.shape[0] // 2
     flux_p = jnp.pad(model_flux, (pad, pad), mode='edge')
-    return jnp.convolve(flux_p, kernel, mode='valid', precision=MATMUL_PRECISION)
+    return _convolve_valid(flux_p, kernel)
 
 
 # ---------------------------------------------------------------------------
@@ -157,10 +172,13 @@ def bounded(u: jnp.ndarray, loc, bound) -> jnp.ndarray:
     return loc + bound * jnp.tanh((u - loc) / bound)
 
 
-def resolution_loc(config: ModelConfig) -> jnp.ndarray:
+def resolution_loc(config: ModelConfig) -> np.ndarray:
     """Prior mean of the log-resolution coefficients: ``log(resolution_init)`` for
-    the constant term, 0 for the λ-dependent terms."""
-    return jnp.zeros(config.n_resolution_coeffs).at[-1].set(float(np.log(config.resolution_init)))
+    the constant term, 0 for the λ-dependent terms. A float32 NumPy constant, so that
+    building it compiles nothing."""
+    loc = np.zeros(config.n_resolution_coeffs, np.float32)
+    loc[-1] = np.log(config.resolution_init)
+    return loc
 
 
 def instrument_coeffs(params: ModelParameters,
@@ -227,10 +245,9 @@ def _optical_depth(ctx: ModelContext, params: ModelParameters,
     When ``config.wind_enabled`` the per-layer GDAS line-of-sight wind Doppler-
     shifts each layer's opacity before the column is summed, applied to first
     order as ``tau ≈ A − (1/Δv)·dB/ds`` (see ``enuma.model.profile`` /
-    ``setup.wind_los_kms`` for the wind profile and projection).
+    ``Observation.wind_los_kms`` for the wind profile and projection).
     """
-    _, t_centers, n_col_air, gas_mixing = get_layer_properties(ctx, params)
-    p_centers = ctx.p_ref_centers
+    p_centers, t_centers, n_col_air, gas_mixing = get_layer_properties(ctx, params)
 
     first_species = next(iter(ctx.opacity_grids))
     grid0, grid_info = ctx.opacity_grids[first_species]
@@ -265,7 +282,8 @@ def _optical_depth(ctx: ModelContext, params: ModelParameters,
     ])  # (4, n_layers)
 
     total_tau = jnp.zeros_like(ctx.model_wave)
-    total_tau_wind = jnp.zeros_like(ctx.model_wave)            # velocity-weighted column (B)
+    if config.wind_enabled:
+        total_tau_wind = jnp.zeros_like(ctx.model_wave)            # velocity-weighted column (B)
     for species, (grid_values, _) in ctx.opacity_grids.items():
         col_density = gas_mixing[species] * n_col_air                       # (n_layers,)
         grid_flat = grid_values.reshape(n_PT, -1)
@@ -325,19 +343,22 @@ def _process_order(wave_coeffs, res_coeffs, order_dwave, pixel_dwave,
     ])
 
     dm = jnp.diff(m_off)
-    resid = conv_flux - 1.0
+    # The running integral is taken about the order's mean level, so it stays small
+    # and differencing it at the edges keeps float32's precision. The level adds back
+    # exactly, so no gradient flows through it.
+    level = jax.lax.stop_gradient(jnp.mean(conv_flux))
+    resid = conv_flux - level
     cum = jnp.concatenate(
         [jnp.zeros(1), jnp.cumsum(0.5 * (resid[1:] + resid[:-1]) * dm)]
     )
 
-    def cumulative_at(e):
-        k = jnp.clip(jnp.searchsorted(m_off, e) - 1, 0, m_off.shape[0] - 2)
-        t = e - m_off[k]
-        slope = (resid[k + 1] - resid[k]) / dm[k]
-        return cum[k] + resid[k] * t + 0.5 * slope * t * t
-
-    cum_edges = cumulative_at(edges)          # one searchsorted over shared edges
-    res_flux = 1.0 + jnp.diff(cum_edges) / jnp.diff(edges)
+    # The integral at each edge: from the model sample below it, along the linear
+    # interpolation of resid (one searchsorted over the shared edges).
+    k = jnp.clip(jnp.searchsorted(m_off, edges) - 1, 0, m_off.shape[0] - 2)
+    t = edges - m_off[k]
+    slope = (resid[k + 1] - resid[k]) / dm[k]
+    cum_edges = cum[k] + resid[k] * t + 0.5 * slope * t * t
+    res_flux = level + jnp.diff(cum_edges) / jnp.diff(edges)
     return res_flux
 
 
@@ -370,19 +391,14 @@ def _transmission(params: ModelParameters, ctx: ModelContext,
     )
 
 
-def _continuum(params: ModelParameters, ctx: ModelContext) -> jnp.ndarray:
-    """Per-order continuum on the observed grid: the B-spline basis times the fitted
-    per-order weights, ``(n_orders, n_pixels)``."""
-    return jax.vmap(lambda w: jnp.matmul(ctx.cont_bspline_matrix, w,
-                                         precision=MATMUL_PRECISION))(params.continuum_coeffs)
-
-
 @partial(jax.jit, static_argnums=(2,))
 def forward_model(params: ModelParameters, ctx: ModelContext,
                   config: ModelConfig) -> jnp.ndarray:
     """Full modelled flux on the observed grid: the telluric (x stellar) transmission
-    times the per-order continuum."""
-    return _transmission(params, ctx, config) * _continuum(params, ctx)
+    times the per-order continuum, the B-spline basis times each order's weights."""
+    continuum = jax.vmap(lambda w: jnp.matmul(ctx.cont_bspline_matrix, w,
+                                              precision=MATMUL_PRECISION))(params.continuum_coeffs)
+    return _transmission(params, ctx, config) * continuum
 
 
 @partial(jax.jit, static_argnums=(2,))
@@ -394,44 +410,47 @@ def telluric_only(params: ModelParameters, ctx: ModelContext,
     return _transmission(params, ctx, config._replace(stellar_enabled=False))
 
 
-def _exposure_inputs(params: ModelParameters, ctx: ModelContext,
-                     config: ModelConfig, layout: Layout) -> dict:
-    """The per-exposure leaves of a night, each with a leading ``(N,)`` axis, for
-    :func:`jax.lax.map` / :func:`jax.lax.scan` over exposures."""
-    N = layout.n_exp
+# The fields of a night that differ between exposures: the parameters it may fit per
+# exposure (rv_systemic / vsini are always shared), and the context's per-exposure
+# geometry (wind_v_los only with winds).
+_EXPOSURE_PARAMS = ("t_latent", "h2o_latent", "continuum_coeffs", "wave_coeffs",
+                    "resolution_coeffs", "dry_vmr_scalars")
+_EXPOSURE_CTX = ("airmass", "baryrv", "wind_v_los")
 
+
+def exposure_inputs(params: ModelParameters, ctx: ModelContext,
+                    config: ModelConfig, layout: Layout) -> dict:
+    """The per-exposure fields of a night by name, each with a leading ``(N,)`` axis,
+    for :func:`jax.lax.map` / :func:`jax.lax.scan` over exposures."""
     def stack(value, site_name):
         """Pass a per-exposure leaf through; broadcast a shared leaf to ``(N, …)``."""
         v = jnp.asarray(value)
-        return v if site_name in layout.per_exposure else jnp.broadcast_to(v, (N,) + v.shape)
+        return v if site_name in layout.per_exposure else jnp.broadcast_to(v, (layout.n_exp,) + v.shape)
 
-    mapped = dict(
-        t_latent=stack(params.t_latent, "t_latent"),
-        h2o_latent=stack(params.h2o_latent, "h2o_latent"),
-        continuum_coeffs=stack(params.continuum_coeffs, "continuum_coeffs"),
-        wave_coeffs=stack(params.wave_coeffs, "wave_coeffs"),
-        resolution_coeffs=stack(params.resolution_coeffs, "resolution_coeffs"),
-        dry={s: stack(v, f"dry_vmr_{s}") for s, v in params.dry_vmr_scalars.items()},
-        airmass=ctx.airmass,
-        baryrv=ctx.baryrv,
-    )
+    mapped = {name: stack(getattr(params, name), name) for name in _EXPOSURE_PARAMS[:-1]}
+    mapped["dry_vmr_scalars"] = {s: stack(v, f"{DRY_PREFIX}{s}") for s, v in params.dry_vmr_scalars.items()}
+    mapped.update(airmass=ctx.airmass, baryrv=ctx.baryrv)
     if config.wind_enabled:
         mapped["wind_v_los"] = ctx.wind_v_los                  # (N, n_layers)
     return mapped
 
 
-def _exposure_slice(params: ModelParameters, ctx: ModelContext, config: ModelConfig,
-                    ex: dict) -> Tuple[ModelParameters, ModelContext]:
-    """Single-exposure ``(params, ctx)`` from one slice of :func:`_exposure_inputs`."""
-    params_i = params._replace(
-        t_latent=ex["t_latent"], h2o_latent=ex["h2o_latent"],
-        continuum_coeffs=ex["continuum_coeffs"], wave_coeffs=ex["wave_coeffs"],
-        resolution_coeffs=ex["resolution_coeffs"], dry_vmr_scalars=ex["dry"],
-    )  # rv_systemic / vsini stay the shared scalars closed over in ``params``
-    ctx_i = ctx._replace(airmass=ex["airmass"], baryrv=ex["baryrv"])
-    if config.wind_enabled:
-        ctx_i = ctx_i._replace(wind_v_los=ex["wind_v_los"])
-    return params_i, ctx_i
+def exposure_slice(params: ModelParameters, ctx: ModelContext,
+                   ex: dict) -> Tuple[ModelParameters, ModelContext]:
+    """Single-exposure ``(params, ctx)`` from one slice of :func:`exposure_inputs`
+    (other keys of ``ex`` are ignored)."""
+    return (params._replace(**{name: ex[name] for name in _EXPOSURE_PARAMS}),
+            ctx._replace(**{name: ex[name] for name in _EXPOSURE_CTX if name in ex}))
+
+
+def exposures(params: ModelParameters, ctx: ModelContext, config: ModelConfig, layout: Layout,
+              indices: Optional[Sequence[int]] = None
+              ) -> Iterator[Tuple[ModelParameters, ModelContext]]:
+    """Single-exposure ``(params, ctx)`` of every exposure of a night, or of those at
+    ``indices``, one after the other: for loops on the host."""
+    mapped = exposure_inputs(params, ctx, config, layout)
+    for i in range(layout.n_exp) if indices is None else indices:
+        yield exposure_slice(params, ctx, jax.tree_util.tree_map(lambda a: a[i], mapped))
 
 
 def forward_model_batched(params: ModelParameters, ctx: ModelContext,
@@ -442,6 +461,15 @@ def forward_model_batched(params: ModelParameters, ctx: ModelContext,
     exposures with :func:`jax.lax.map` so peak memory stays at one exposure's worth.
     """
     def one(ex):
-        return forward_model(*_exposure_slice(params, ctx, config, ex), config)
+        return forward_model(*exposure_slice(params, ctx, ex), config)
 
-    return jax.lax.map(one, _exposure_inputs(params, ctx, config, layout))
+    return jax.lax.map(one, exposure_inputs(params, ctx, config, layout))
+
+
+def model_flux(params: ModelParameters, ctx: ModelContext, config: ModelConfig,
+               layout: Layout = Layout()) -> jnp.ndarray:
+    """Modelled flux of a single exposure (``layout.n_exp == 0``: :func:`forward_model`)
+    or of a night (:func:`forward_model_batched`)."""
+    if layout.n_exp:
+        return forward_model_batched(params, ctx, config, layout)
+    return forward_model(params, ctx, config)

@@ -1,6 +1,3 @@
-"""Resolution of filesystem paths: the bundled ``data/`` dir + the writable cache.
-"""
-
 import os
 from pathlib import Path
 
@@ -12,7 +9,7 @@ def data_root() -> Path:
     env = os.environ.get(ENV_VAR)
     if env:
         return Path(env).expanduser()
-    return Path(__file__).resolve().parents[3] / "data"
+    return Path(__file__).resolve().parents[2] / "data"
 
 
 CACHE_ENV_VAR = "ENUMA_CACHE"

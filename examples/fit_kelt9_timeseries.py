@@ -7,7 +7,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 import dataclasses
 import numpy as np
 
-from enuma import FitConfig, fit_timeseries
+from enuma import FitConfig, enable_compilation_cache, fit_timeseries
 from enuma.io.data_loader import load_h5_spectra
 from enuma.model.forward import forward_model_batched
 
@@ -15,7 +15,6 @@ from enuma.model.forward import forward_model_batched
 DATA = "KELT9_2024-08-08_raw.h5"     # input multi-exposure .h5
 WAVE_RANGE = (685.0, 773.0)          # nm; keeps orders fully inside  (685,773, 695)
 SPECIES = ("h2o", "o2")              # h2o is per-exposure; the rest share a column
-MAX_STEPS = 1000                      # max SVI steps (adaptive stop)
 STELLAR_TEFF = None                  # stellar template Teff (K); None disables it
 STELLAR_LOGG = 4.5                   # stellar log g (cgs)
 VSINI = 111.0                        # stellar vsini (km/s)
@@ -27,25 +26,27 @@ LOG_LEVEL = logging.INFO
 #     if stride <= 1:
 #         return data
 #     sl = slice(None, None, stride)
-#     out = dict(data)
-#     for k in ("flux", "err", "mask", "airmass", "baryrv", "mjd", "phase"):
-#         if k in data:
-#             out[k] = data[k][sl]
-#     return out
+#     obs = data["observation"]
+#     per_exposure = {k: getattr(obs, k)[sl] for k in ("mjd", "airmass", "baryrv", "phase")
+#                     if getattr(obs, k) is not None}
+#     return {**data, **{k: data[k][sl] for k in ("flux", "err", "mask")},
+#             "observation": dataclasses.replace(obs, **per_exposure)}
 
 
 def main() -> int:
+    enable_compilation_cache()      # later runs load the compiled programs instead of compiling them
     logging.basicConfig(level=LOG_LEVEL, format="%(levelname)s %(name)s %(message)s")
     out = pathlib.Path(OUT_DIR)
     out.mkdir(parents=True, exist_ok=True)
     wmin, wmax = WAVE_RANGE
 
     # --- load one night, restrict to the window, optionally thin exposures ---
-    data = load_h5_spectra(DATA, wave_range=(wmin, wmax))
+    data = load_h5_spectra(DATA, wave_range=(wmin, wmax), observatory="keck")
     N, O, _ = data["flux"].shape
+    obs = data["observation"]
     print(f"{N} exposures x {O} orders in {wmin:.0f}-{wmax:.0f} nm; "
-          f"airmass {data['airmass'].min():.2f}-{data['airmass'].max():.2f}, "
-          f"baryrv {data['baryrv'].min():.2f}-{data['baryrv'].max():.2f} km/s")
+          f"airmass {obs.airmass.min():.2f}-{obs.airmass.max():.2f}, "
+          f"baryrv {obs.baryrv.min():.2f}-{obs.baryrv.max():.2f} km/s")
     if O == 0:
         raise SystemExit("No orders fully inside the window — widen WAVE_RANGE.")
 
@@ -58,10 +59,8 @@ def main() -> int:
         fit_wave_solution=True,                   # shared wave solution
         dry_vmr_per_exposure=False,        # else shared (airmass lever)
         temperature_per_exposure=False,
-        max_steps=MAX_STEPS,
         fit_windows=((688,690), (720,725), (755, 770), (815,820),),
-        reference_profile_source="gdas",   # uses obs_date_utc (above) + site (below)
-        observatory="keck",
+        reference_profile_source="gdas",   # uses the observation's MJDs + observatory
     )
     if STELLAR_TEFF is not None:
         # Hot fast rotator: widen the rotation kernel to cover vsini; fix rv/vsini
@@ -77,13 +76,13 @@ def main() -> int:
     # --- save best-fit sites + model/telluric cubes + diagnostic ---
     np.savez(out / "sites.npz",
              **{k: np.asarray(v) for k, v in res.sites.items()},
-             airmass=data["airmass"], baryrv=data["baryrv"])
+             airmass=obs.airmass, baryrv=obs.baryrv)
     full = np.asarray(forward_model_batched(res.params, res.context, res.config, res.layout))
     tell = np.asarray(forward_model_batched(
         res.params, res.context, res.config._replace(stellar_enabled=False), res.layout))
     np.savez(out / "model.npz", wave=data["wave"], obs=np.asarray(data["flux"]),
              full=full, telluric=tell, mask=np.asarray(res.obs_mask),
-             airmass=data["airmass"])
+             airmass=obs.airmass)
     res.plot(out)   # full diagnostic suite (disentangle, profiles, parameters, LSF, losses)
 
     # The shared dry-species columns are the airmass-leveraged quantities.

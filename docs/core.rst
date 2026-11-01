@@ -3,8 +3,8 @@
 Core state, config & CLI
 ========================
 
-The top-level data structures, the fit configuration, physical constants, the
-JAX device backend, and the command-line interface.
+The top-level data structures, the fit configuration, the observation, physical
+constants, the JAX device backend, and the command-line interface.
 
 
 State
@@ -18,6 +18,13 @@ Configuration
 -------------
 
 .. automodapi:: enuma.config
+   :no-inheritance-diagram:
+
+
+Observation
+-----------
+
+.. automodapi:: enuma.observation
    :no-inheritance-diagram:
 
 

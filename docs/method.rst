@@ -110,14 +110,9 @@ This has two effects:
 * A layer the spectrum does not see cannot drift: with every layer free, the
   upper-tropospheric H2O moved from fit to fit as the noise and the model errors
   pushed it.
-* The optimiser works on a few well-scaled directions. In these coordinates the
+* The fit works on a few well-conditioned directions: in these coordinates the
   profile block of the Hessian is diagonal at the starting point, while in
-  per-layer coordinates its condition number reached 10\ :sup:`8`. Adam moves a
-  parameter by about the learning rate per step, so each mode's amplitude is
-  measured in units where one step moves the mode by its posterior σ, but by at
-  least 1/30 of its prior σ. In the CRIRES+ example the fit reaches the per-layer
-  GP's final loss after about 310 of its 850 steps, and stops after 800 steps with
-  settled profiles and χ² lower by 840.
+  per-layer coordinates its condition number reached 10\ :sup:`8`.
 
 ``profile_min_singular_value=None`` fits every mode, the full GP.
 
@@ -279,42 +274,47 @@ from the data; see :ref:`stellar-learned`.
 Inference
 *********
 
-The model is written in `NumPyro <https://num.pyro.ai>`_ and fitted with
-stochastic variational inference (SVI) using an **AutoDelta** guide. An AutoDelta
-guide is a point mass, so maximising the ELBO is equivalent to maximising the
-posterior density: the result is the **maximum a posteriori (MAP)** estimate.
-*enuma* does not return posterior samples; the linearised uncertainties of the T and
-H2O profiles and of the dry-species columns are in ``FitResult.profile_info``.
+The model is written in `NumPyro <https://num.pyro.ai>`_. The fit minimises the
+negative log posterior density, ``L = −ln p(y, x)`` up to a constant, as NumPyro
+evaluates it from the model: the result is the **maximum a posteriori (MAP)**
+estimate. A parameter with a bounded prior, vsini ≥ 0, is fitted in the unconstrained
+coordinate of that bound, ln vsini. *enuma* does not return posterior samples; the linearised uncertainties of
+the T and H2O profiles and of the dry-species columns are in
+``FitResult.profile_info``.
 
-The optimiser is Adam, starting from the reference atmosphere and the instrument
-initial guesses, with the continuum at its linear least-squares fit to the data
-given that starting transmission. The fit stops at ``max_steps`` or earlier, when
-converged. Every ``convergence_check_every`` steps the mean loss of the latest
-window is compared with that of the previous window; when the relative improvement
-stays below ``convergence_ftol`` for ``convergence_patience`` consecutive checks
-(and at least ``convergence_min_steps`` steps have run), the fit stops.
+The fit starts from the reference atmosphere and the instrument initial guesses,
+with the continuum at its linear least-squares fit to the data given that starting
+transmission, and takes the Levenberg–Marquardt steps of optimal estimation (Rodgers
+2000, eq. 5.36)::
 
-Adam moves every parameter by about the learning rate per step, in that
-parameter's own units, whatever the size of its gradient. One learning rate cannot
-suit parameters in units as different as a continuum weight, a log10 column and a
-wavelength shift in pixels: a step that settles one oscillates another about its
-optimum. *enuma* therefore sets each parameter's step from its own scale:
+    (Kᵢᵀ S_ε⁻¹ Kᵢ + (1 + γᵢ) S_a⁻¹) δᵢ = −∇L(xᵢ),     xᵢ₊₁ = xᵢ + δᵢ
 
-* the profile modes step by their posterior σ, but by at least 1/30 of their prior σ;
-* the dry-species columns, the resolution and wavelength coefficients, the Voigt
-  width and the continuum step by 1/10 of their prior σ;
-* only the stellar RV and vsini step by ``learning_rate`` (default 3 × 10\ :sup:`−3`).
+``K`` is recomputed after every step along the fit's own coordinates: the profile
+mode amplitudes, the columns, the LSF, the wavelength solution, the continuum and the
+stellar RV and vsini. For a night it has one block per exposure, coupled only through
+the parameters the exposures share, and the normal equations are solved by
+eliminating each exposure's own parameters. ``∇L`` comes from autodiff.
 
-Every check that fails the ``convergence_ftol`` test also divides all steps by 3,
-down to a tenth of their starting size, so that the parameters settle instead of
-oscillating once Adam's second moments have forgotten the large early gradients.
+The damping ``γ`` starts at 10, which holds the first steps to a fraction of each
+parameter's prior width. Undamped, the first Gauss–Newton step from the reference
+atmosphere lands in a worse local minimum: on the CRIRES+ example it moves H2O by 4
+prior σ and the continuum by 7. A step is kept only if it lowers the loss, so the loss
+falls at every iteration, and ``γ`` follows Nielsen's rule: it shrinks when the
+quadratic model predicted the decrease well and grows after a rejected step.
 
-The continuum start matters as much as the steps. Started at 1, a continuum several
-per cent off makes the first residuals, and with them Adam's second moments, large
-for every parameter; for the rest of the fit Adam's steps are then a small fraction
-of their nominal size. In the CRIRES+ example the fit reaches the loss at which it
-stopped without these three changes (after 800 steps) in 165 steps, and stops after
-600 steps with χ² lower by about 190.
+The fit stops once a full Gauss–Newton step would lower the loss by less than
+``convergence_tol`` (default 1, χ² by 2), i.e. when the Newton decrement
+``½ ∇Lᵀ H⁻¹ ∇L``, with ``H = Kᵀ S_ε⁻¹ K + S_a⁻¹``, falls below it; or when a step
+predicted to gain less than that fails to lower the loss at all, at its float32 noise
+floor. ``max_iterations`` caps the iterations. The CRIRES+ K-band example converges
+in 12–13 iterations, a 10-exposure CRIRES+ night in about 25.
+
+A first-order optimiser does not suit this problem. Adam moves every parameter by
+about a fixed step: steps large enough to cross the prior widths quickly oscillate
+about the optimum in the best-measured parameters, the continuum weights and the CO2
+and CH4 columns, whose posterior σ are 250–400 times below their prior σ; steps small
+enough to settle there take hundreds of iterations. On the CRIRES+ example Adam
+stopped after 320 steps with χ² still 530 above the minimum's.
 
 The forward model runs in single precision (float32) for speed and memory efficiency.
 

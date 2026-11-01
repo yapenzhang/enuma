@@ -4,23 +4,26 @@ Public API (typical user workflow):
 
     from enuma import load_fits_spectra, FitConfig, fit_spectrum
 
-    data = load_fits_spectra("path/to/spectrum.fits", wave_range=(2050, 2500))
+    data = load_fits_spectra("path/to/spectrum.fits", observatory="paranal",
+                             wave_range=(2050, 2500))
     result = fit_spectrum(data, FitConfig(fit_species=("h2o", "co2")))
     result.plot()
 
 Lower-level building blocks live in role-based subpackages and can be imported
 directly: ``enuma.model`` (forward model + setup, opacities, atmosphere),
-``enuma.inference`` (sites, NumPyro model, SVI runner, fits, learned stellar
+``enuma.inference`` (sites, NumPyro model, MAP optimiser, fits, learned stellar
 template), ``enuma.io`` (loading + persistence), plus the top-level
-``enuma.state``, ``enuma.config``, ``enuma.constants``, and ``enuma.plotting``.
+``enuma.state``, ``enuma.config``, ``enuma.observation``, ``enuma.constants``, and
+``enuma.plotting``.
 """
 
-from enuma.backend import set_device, set_num_threads
+from enuma.backend import enable_compilation_cache, set_device, set_num_threads
 from enuma.io.data_loader import (
     load_fits_spectra,
     load_h5_spectra,
 )
-from enuma.model.setup import build_context, get_observatory, setup_model
+from enuma.model.setup import setup_model
+from enuma.observation import Observation, get_observatory
 from enuma.config import FitConfig
 from enuma.inference.fit import (
     FitResult,
@@ -38,17 +41,6 @@ from enuma.io.results import (
     save_best_fit_params_json,
     save_best_fit_spectrum_txt,
 )
-from enuma.plotting import (
-    plot_fit_results,
-    plot_instrument_diagnostics,
-    plot_loss_history,
-    plot_residuals_diagnostic,
-    plot_stellar_diagnostics,
-    plot_timeseries_diagnostics,
-    plot_timeseries_residuals,
-    plot_timeseries_parameters,
-    plot_timeseries_profiles,
-)
 from enuma.state import Layout, ModelConfig, ModelContext, ModelParameters
 from enuma.model.stellar import (
     build_stellar_template,
@@ -58,10 +50,12 @@ from enuma.model.stellar import (
 
 __all__ = [
     # High-level
+    "enable_compilation_cache",
     "set_device",
     "set_num_threads",
     "load_fits_spectra",
     "load_h5_spectra",
+    "Observation",
     "FitConfig",
     "FitResult",
     "fit_spectrum",
@@ -82,7 +76,6 @@ __all__ = [
     "get_observatory",
     # Lower-level
     "setup_model",
-    "build_context",
     "forward_model",
     "forward_model_batched",
     "Layout",
@@ -99,3 +92,13 @@ __all__ = [
     "plot_timeseries_diagnostics",
     "plot_stellar_diagnostics",
 ]
+
+# The plotting functions import matplotlib, slow to import: on first use only.
+_PLOTTING = frozenset(name for name in __all__ if name.startswith("plot_"))
+
+
+def __getattr__(name):
+    if name in _PLOTTING:
+        import enuma.plotting
+        return getattr(enuma.plotting, name)
+    raise AttributeError(f"module 'enuma' has no attribute {name!r}")

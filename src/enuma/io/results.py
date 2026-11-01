@@ -6,7 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from enuma.model.forward import expand_tp_profiles, forward_model, telluric_only
-from enuma.state import ModelConfig, ModelContext, ModelParameters, sites_to_params
+from enuma.state import DRY_PREFIX, ModelConfig, ModelContext, ModelParameters, sites_to_params
 
 __all__ = [
     "save_best_fit_params_json",
@@ -88,7 +88,7 @@ def load_best_fit_params_json(
     raw = payload["params"]
     sites = {k: jnp.asarray(v) for k, v in raw.items() if k != "dry_vmr_scalars"}
     for s, v in raw.get("dry_vmr_scalars", {}).items():
-        sites[f"dry_vmr_{s}"] = jnp.asarray(v)
+        sites[f"{DRY_PREFIX}{s}"] = jnp.asarray(v)
     return sites_to_params(sites, tuple(species))
 
 

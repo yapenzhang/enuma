@@ -4,8 +4,8 @@ Inference & fitting
 ===================
 
 The fitting layer: the parameter registry and free/fixed partitioning, the
-AutoDelta SVI runner, the user-facing fit orchestrators, and the learned stellar
-template (:ref:`stellar-learned`).
+Levenberg–Marquardt MAP optimiser, the user-facing fit orchestrators, and the
+learned stellar template (:ref:`stellar-learned`).
 
 
 Fit orchestrators
@@ -29,7 +29,7 @@ Profile modes
    :no-inheritance-diagram:
 
 
-SVI optimizer
+MAP optimiser
 -------------
 
 .. automodapi:: enuma.inference.optimizer

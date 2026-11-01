@@ -3,7 +3,7 @@
 *enuma* is a JAX-based forward model and fitter for telluric transmission in
 high-resolution spectra. The forward model compute the line-by-line transmission spectrum 
 through a layered atmosphere with flexible temperature and mixing ratio profiles informed by meterological data. 
-The model is end-to-end differentiable, allowing fast fitting with NumPyro via Stochastic Variational Inference (SVI).
+The model is end-to-end differentiable; it is fitted to the maximum a posteriori by a Levenberg-Marquardt iteration.
 
 The package contains mostly AI-generated code.
 
@@ -32,12 +32,12 @@ pip install -U "jax[cuda13]"
 ```python
 from enuma import FitConfig, fit_spectrum, load_fits_spectra
 
-data = load_fits_spectra("zetCMa.fits", wave_range=(2050, 2500))
+data = load_fits_spectra("zetCMa.fits", wave_range=(2050, 2500),
+                         observatory="paranal")   # required: an astropy site name
 
 fc = FitConfig(
     species=("h2o", "co2", "ch4", "co", "n2o"),
     fit_species=("h2o", "co2", "ch4", "co"),  # fit columns of these only
-    observatory="paranal",                   # required: an astropy site name
 )
 
 result = fit_spectrum(
@@ -70,7 +70,7 @@ documentation.
 The package ships a small `argparse`-based CLI for running.
 
 ```bash
-# Run an SVI fit and write best_fit.json + best_fit.txt + the diagnostic PDFs.
+# Run a fit and write best_fit.json + best_fit.txt + the diagnostic PDFs.
 python -m enuma fit zetCMa.fits \
     --observatory paranal \
     --species h2o,co2,ch4,co \
@@ -81,7 +81,9 @@ python -m enuma fit zetCMa.fits \
 python -m enuma plot zetCMa.fits --observatory paranal --params fit_out/best_fit.json --out-dir ./fit_out
 ```
 
-A YAML config mirrors `FitConfig` field-for-field; CLI flags override the YAML:
+A YAML config mirrors `FitConfig` field-for-field, plus the `Observation` fields
+(`observatory`, `airmass`, ...), which add to or override the FITS header; CLI flags
+override the YAML:
 
 ```yaml
 # config.yaml
@@ -109,8 +111,8 @@ to force GPU. The package follows JAX's float32 default for speed. -->
 | `continuum_n_nodes` | Number of B-spline nodes per order. |
 | `lsf_profile` / `lsf_voigt_gamma_ratio` | Instrument profile: `"gaussian"` or `"voigt"`; Voigt Lorentzian HWHM is `ratio × sigma_pix`. |
 | `n_layers`, `*_gp_*`, `obs_alt_m`, … | Atmosphere / GP-prior hyperparameters. |
-| `max_steps`, `learning_rate`, `saturation_mask_threshold` | Optimiser / data-prep settings. |
+| `max_iterations`, `convergence_tol`, `saturation_mask_threshold` | Optimiser / data-prep settings. |
 
 Pinned parameters are substituted as constants inside the NumPyro model, so they
-neither appear in the AutoDelta latent space nor drift during SVI. -->
+neither appear in the AutoDelta latent space nor drift during the fit. -->
 

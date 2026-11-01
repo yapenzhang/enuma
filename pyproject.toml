@@ -18,11 +18,9 @@ dependencies = [
     "optax",
     "h5py",
     "numpy",
-    "scipy",
     "matplotlib",
     "astropy",
     "tqdm",
-    # Reanalysis (GDAS) reference-profile fetch + NetCDF profile I/O / plot overlays.
     "s3fs",      # download GDAS GRIB2 from the public AWS mirror
     "xarray",    # GRIB/NetCDF column handling (standard_profile, plot)
     "cfgrib",    # GRIB2 backend for xarray (pulls eccodes)

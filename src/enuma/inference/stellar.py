@@ -31,7 +31,7 @@ evidence too noisy to optimise). The equations are derived in
 ``docs/stellar.rst``.
 
 :class:`TemplateSolver` runs the star step of
-:func:`~enuma.inference.fit.fit_nights`, which alternates it with the SVI fit of the
+:func:`~enuma.inference.fit.fit_nights`, which alternates it with the fit of the
 tellurics. Since every order has its own row of nodes, overlapping orders are first
 masked apart (:func:`mask_order_overlaps`).
 """
@@ -59,22 +59,16 @@ from enuma.inference.banded import (
     jacobi_scale,
 )
 from enuma.model.forward import (
-    _exposure_inputs,
-    _exposure_slice,
     bounded,
+    exposure_inputs,
+    exposure_slice,
     forward_model,
     forward_model_batched,
     instrument_coeffs,
     legendre_polyval,
 )
 from enuma.model.opacity import opacity_wave_grid
-from enuma.model.setup import (
-    _earth_location,
-    _opacity_wave_range,
-    _per_coefficient,
-    _slice_opacities,
-    baryrv_kms,
-)
+from enuma.model.setup import opacities_for, per_coefficient
 from enuma.model.stellar import apply_stellar, fetch_phoenix_spectrum, normalize_template
 from enuma.state import Layout, ModelConfig, ModelContext, ModelParameters
 
@@ -300,7 +294,7 @@ def mask_order_overlaps(datasets: Union[dict, Sequence[dict]],
             :func:`~enuma.inference.fit.fit_nights`. All nights are masked at the same
             wavelengths, since they share the template.
         fit_config: the fit's configuration. Its node spacing, LSF kernel,
-            wavelength-shift bounds, RV and observatory apply.
+            wavelength-shift bounds and RV apply.
         model_wave: the opacity wavelength grid (nm); read from the opacity files
             when omitted.
 
@@ -333,13 +327,7 @@ def mask_order_overlaps(datasets: Union[dict, Sequence[dict]],
         valid[i] = ok.any(axis=0)
         snr2[i] = (np.where(ok, np.where(ok, flux, 0.0) / np.where(ok, err, 1.0), 0.0)
                    ** 2).sum(axis=0)
-        bary = np.zeros(1)
-        if d.get("baryrv") is not None:
-            bary = np.atleast_1d(np.asarray(d["baryrv"], np.float64))
-        elif all(d.get(k) is not None for k in ("target_ra", "target_dec", "mjd")):
-            n = int(np.size(d["mjd"])) if np.ndim(d["mjd"]) else None
-            bary = np.atleast_1d(baryrv_kms(d["target_ra"], d["target_dec"], d["mjd"],
-                                            _earth_location(fc), n=n))
+        bary = np.atleast_1d(d["observation"].barycentric_rv(len(flux)))
         u.append(np.log1p((fc.rv_kms + bary) / C_KMS))
 
     # Sizes as in build_stellar_grid. The gap the template needs leaves room for the
@@ -349,7 +337,7 @@ def mask_order_overlaps(datasets: Union[dict, Sequence[dict]],
     dlnlam, stride, pix_samples, _, room = _node_sizes(model_wave, waves, fc.stellar_node_kms,
                                                        fc.lsf_kernel_width)
     h_ln = stride * dlnlam
-    shift_pix = (sum(_per_coefficient(fc.wave_prior_pix, fc.n_wave_coeffs))
+    shift_pix = (sum(per_coefficient(fc.wave_prior_pix, fc.n_wave_coeffs))
                  if fc.fit_wave_solution else 0.0)
     spread = float(np.ptp(np.concatenate(u)))
     close = (2 * room + 2) * h_ln + spread    # closer: the grid needs the mask
@@ -539,13 +527,13 @@ def normal_equations(params: ModelParameters, ctx: ModelContext, config: ModelCo
     ci4 = jnp.arange(n_chunk)[None, :, None, None]
     pi4 = jnp.arange(C)[None, None, :, None]
 
-    mapped = _exposure_inputs(params, ctx, config, layout)
+    mapped = exposure_inputs(params, ctx, config, layout)
     mapped["obs"] = obs_flux
     mapped["w"] = obs_w
 
     def body(carry, ex):
         band, b, chi2, overflow = carry
-        params_n, ctx_n = _exposure_slice(params, ctx, config, ex)
+        params_n, ctx_n = exposure_slice(params, ctx, ex)
 
         def model_of(beta):
             template = nodes_to_grid(beta, geom, spec.n_model)
@@ -753,6 +741,93 @@ def _max_wave_shift_pix(wave_coeffs, ctx: ModelContext, config: ModelConfig) -> 
     return float(np.max(np.abs(shifts)))
 
 
+def _night_on_grid(problem, wave: np.ndarray, model_wave: np.ndarray, flux: jnp.ndarray,
+                   w: jnp.ndarray, grid: StellarGrid) -> _Night:
+    """One night on the node grid: the two nodes every model-grid sample interpolates,
+    where each order's nodes start, and the static sizes of its normal equations.
+    ``problem`` is the night's :class:`~enuma.inference.fit.FitProblem`, ``wave`` its
+    observed and ``model_wave`` its model grid, ``flux`` and ``w`` its data and weights."""
+    h_ln = grid.stride * grid.dlnlam
+    lam_node0 = np.exp(grid.lnlam0 + grid.stride * grid.node_lo * grid.dlnlam)
+    g0 = int(round((np.log(model_wave[0]) - grid.lnlam0) / grid.dlnlam))
+    qs, os_, js, ws = [], [], [], []
+    for o in range(grid.node_lo.size):
+        g = np.arange(grid.stride * grid.node_lo[o],
+                      grid.stride * (grid.node_lo[o] + grid.n_nodes[o] - 1) + 1)
+        t = (g - grid.stride * grid.node_lo[o]) / grid.stride
+        j = np.minimum(np.floor(t).astype(np.int64), grid.n_nodes[o] - 2)
+        qs.append(g - g0)
+        os_.append(np.full(g.size, o))
+        js.append(j)
+        ws.append(t - j)
+    # Each order's reference wavelength, as the setup computes it.
+    starts = np.asarray(problem.context.order_start_idx, np.int64)
+    order_ref = 0.5 * (model_wave[starts] + model_wave[starts + int(problem.config.order_size) - 1])
+    geom = NightGeometry(
+        phi_q=jnp.asarray(np.concatenate(qs), jnp.int32),
+        phi_o=jnp.asarray(np.concatenate(os_), jnp.int32),
+        phi_j=jnp.asarray(np.concatenate(js), jnp.int32),
+        phi_w=jnp.asarray(np.concatenate(ws), jnp.float32),
+        lam_node0=jnp.asarray(lam_node0, jnp.float32),
+        ref_minus_node0=jnp.asarray(order_ref - lam_node0, jnp.float32),
+        n_nodes=jnp.asarray(grid.n_nodes, jnp.int32))
+    step = float(np.max(np.diff(np.log(wave), axis=1))) / h_ln   # widest pixel, in nodes
+    window = 8 * math.ceil((grid.block + (_CHUNK_PIXELS - 1) * step * 1.25 + 8) / 8)
+    spec = ProbeSpec(block=grid.block, chunk=_CHUNK_PIXELS, window=window,
+                     n_pad=grid.n_pad, n_model=int(model_wave.size), h_ln=float(h_ln))
+    return _Night(problem.context, problem.config, problem.layout, flux, w, geom, spec)
+
+
+def _reference_on_nodes(fc: FitConfig, grid: StellarGrid, vsini_kms: float) -> np.ndarray:
+    """The prior's mean, the reference spectrum on the nodes (``stellar_reference``:
+    "flat", "newera", normalised like the fixed template and rotated by ``vsini_kms``,
+    or a two-column file of rest-frame wavelength (nm) and normalised flux); 1 on the
+    padded nodes."""
+    ref = fc.stellar_reference
+    beta_ref = np.ones(grid.real.shape)
+    if ref == "newera":
+        if fc.stellar_teff is None or fc.stellar_logg is None:
+            raise ValueError("stellar_reference='newera' needs stellar_teff and stellar_logg "
+                             "(or use stellar_reference='flat').")
+        pad = 0.01 * (np.nanmax(grid.wave) - np.nanmin(grid.wave))
+        s_wave, s_flux = fetch_phoenix_spectrum(
+            fc.stellar_teff, fc.stellar_logg, fc.stellar_feh, fc.stellar_alpha,
+            grid=fc.stellar_grid, wave_min_nm=float(np.nanmin(grid.wave)) - pad,
+            wave_max_nm=float(np.nanmax(grid.wave)) + pad, cache_dir=fc.cache_dir)
+        s_norm = normalize_template(s_wave, s_flux)
+        half = int(fc.stellar_rot_half_width)
+        for o in range(grid.node_lo.size):
+            # A fine lattice around the order's nodes, rotated like the fixed template.
+            g = np.arange(grid.stride * grid.node_lo[o] - half - 2,
+                          grid.stride * (grid.node_lo[o] + grid.n_nodes[o]) + half + 3)
+            fine = np.interp(np.exp(grid.lnlam0 + g * grid.dlnlam), s_wave, s_norm,
+                             left=1.0, right=1.0)
+            fine = np.asarray(apply_stellar(jnp.asarray(fine, jnp.float32),
+                                            grid.dlnlam * C_KMS, 0.0,
+                                            max(float(vsini_kms), 1e-3), half_width=half,
+                                            epsilon=fc.stellar_epsilon))
+            idx = grid.stride * (grid.node_lo[o] + np.arange(grid.n_nodes[o])) - g[0]
+            beta_ref[o, :grid.n_nodes[o]] = fine[idx]
+    elif ref != "flat":
+        table = np.loadtxt(ref, comments="#", dtype=np.float64)
+        for o in range(grid.node_lo.size):
+            n = grid.n_nodes[o]
+            beta_ref[o, :n] = np.interp(grid.wave[o, :n], table[:, 0], table[:, 1],
+                                        left=1.0, right=1.0)
+    return beta_ref
+
+
+def _envelope(beta_ref: np.ndarray, grid: StellarGrid, fc: FitConfig) -> np.ndarray:
+    """The prior's line-depth envelope: ``|1 − β_ref|`` on the real nodes, smoothed over
+    the prior's length scale ``stellar_gp_length_kms``."""
+    sigma_nodes = fc.stellar_gp_length_kms / grid.h_kms
+    width = max(1, int(math.ceil(4 * sigma_nodes)))
+    kernel = np.exp(-0.5 * (np.arange(-width, width + 1) / sigma_nodes) ** 2)
+    kernel /= kernel.sum()
+    return np.stack([np.convolve(row, kernel, mode="same")
+                     for row in np.abs(1.0 - beta_ref) * grid.real])
+
+
 class TemplateSolver:
     """The learned template over the rounds of :func:`~enuma.inference.fit.fit_nights`.
 
@@ -764,9 +839,10 @@ class TemplateSolver:
     learned template.
 
     Args:
-        preps: per night, the model in template mode and the data, with ``context``,
-            ``config``, ``layout``, ``obs_flux``, ``obs_err`` and ``obs_mask``, as
-            :func:`~enuma.inference.fit.fit_nights` prepares them.
+        problems: per night, the :class:`~enuma.inference.fit.FitProblem` in template
+            mode, of which the solver uses ``context``, ``config``, ``layout``,
+            ``obs_flux``, ``obs_err`` and ``obs_mask``, as
+            :func:`~enuma.inference.fit.fit_nights` builds them.
         waves: per night, the observed ``(O, P)`` wavelengths (nm).
         params: per night, the starting tellurics; their wavelength-solution shifts
             set the node margins.
@@ -776,15 +852,15 @@ class TemplateSolver:
         vsini_kms: the rotation of a NewEra reference spectrum (km/s).
     """
 
-    def __init__(self, preps: Sequence, waves: Sequence[np.ndarray],
+    def __init__(self, problems: Sequence, waves: Sequence[np.ndarray],
                  params: Sequence[ModelParameters], fit_config: FitConfig, *, opacities,
                  rv_kms: float, vsini_kms: float):
         fc = fit_config
         self.rv_kms = float(rv_kms)
         self.n_steps = 0
         waves = [np.asarray(w, np.float64) for w in waves]
-        model_waves = [_slice_opacities(opacities, _opacity_wave_range(w))[1] for w in waves]
-        velocities = [self.rv_kms + np.asarray(p.context.baryrv, np.float64) for p in preps]
+        model_waves = [opacities_for(opacities, w)[1] for w in waves]
+        velocities = [self.rv_kms + np.asarray(p.context.baryrv, np.float64) for p in problems]
 
         if fc.dry_vmr_per_exposure or fc.temperature_per_exposure:
             logger.warning(
@@ -800,7 +876,7 @@ class TemplateSolver:
 
         # The data: finite flux and inverse-variance weights, 0 where masked or invalid.
         obs = []
-        for p in preps:
+        for p in problems:
             ok = p.obs_mask & jnp.isfinite(p.obs_flux) & jnp.isfinite(p.obs_err) & (p.obs_err > 0)
             w = jnp.where(ok, 1.0 / jnp.where(ok, p.obs_err, 1.0) ** 2, 0.0).astype(jnp.float32)
             obs.append((jnp.where(ok, p.obs_flux, 0.0).astype(jnp.float32), w))
@@ -808,88 +884,20 @@ class TemplateSolver:
         # The node grid. Its margins absorb the starting wavelength-solution shifts, with
         # room for the refits.
         shift = max(_max_wave_shift_pix(q.wave_coeffs, p.context, p.config)
-                    for q, p in zip(params, preps))
+                    for q, p in zip(params, problems))
         self.margin_pix = max(16.0, 1.5 * shift + 8.0)
         self.grid = grid = build_stellar_grid(
             model_waves, waves, velocities, node_kms=fc.stellar_node_kms,
-            lsf_kernel_width=preps[0].config.lsf_kernel_width, wave_shift_pix=self.margin_pix,
+            lsf_kernel_width=problems[0].config.lsf_kernel_width, wave_shift_pix=self.margin_pix,
             obs_valid=[np.asarray(w) > 0 for _, w in obs])
 
-        # Each night on the grid: the two nodes every model-grid sample interpolates,
-        # where each order's nodes start, and the static sizes of its normal equations.
-        h_ln = grid.stride * grid.dlnlam
-        lam_node0 = np.exp(grid.lnlam0 + grid.stride * grid.node_lo * grid.dlnlam)
-        self.nights = []
-        for p, wave, mw, (flux, w) in zip(preps, waves, model_waves, obs):
-            g0 = int(round((np.log(mw[0]) - grid.lnlam0) / grid.dlnlam))
-            qs, os_, js, ws = [], [], [], []
-            for o in range(grid.node_lo.size):
-                g = np.arange(grid.stride * grid.node_lo[o],
-                              grid.stride * (grid.node_lo[o] + grid.n_nodes[o] - 1) + 1)
-                t = (g - grid.stride * grid.node_lo[o]) / grid.stride
-                j = np.minimum(np.floor(t).astype(np.int64), grid.n_nodes[o] - 2)
-                qs.append(g - g0)
-                os_.append(np.full(g.size, o))
-                js.append(j)
-                ws.append(t - j)
-            # Each order's reference wavelength, as the setup computes it.
-            starts = np.asarray(p.context.order_start_idx, np.int64)
-            order_ref = 0.5 * (mw[starts] + mw[starts + int(p.config.order_size) - 1])
-            geom = NightGeometry(
-                phi_q=jnp.asarray(np.concatenate(qs), jnp.int32),
-                phi_o=jnp.asarray(np.concatenate(os_), jnp.int32),
-                phi_j=jnp.asarray(np.concatenate(js), jnp.int32),
-                phi_w=jnp.asarray(np.concatenate(ws), jnp.float32),
-                lam_node0=jnp.asarray(lam_node0, jnp.float32),
-                ref_minus_node0=jnp.asarray(order_ref - lam_node0, jnp.float32),
-                n_nodes=jnp.asarray(grid.n_nodes, jnp.int32))
-            step = float(np.max(np.diff(np.log(wave), axis=1))) / h_ln   # widest pixel, in nodes
-            window = 8 * math.ceil((grid.block + (_CHUNK_PIXELS - 1) * step * 1.25 + 8) / 8)
-            spec = ProbeSpec(block=grid.block, chunk=_CHUNK_PIXELS, window=window,
-                             n_pad=grid.n_pad, n_model=int(mw.size), h_ln=float(h_ln))
-            self.nights.append(_Night(p.context, p.config, p.layout, flux, w, geom, spec))
+        self.nights = [_night_on_grid(p, wave, mw, flux, w, grid)
+                       for p, wave, mw, (flux, w) in zip(problems, waves, model_waves, obs)]
 
-        # The prior's mean, the reference spectrum on the nodes (``stellar_reference``:
-        # "flat", "newera", normalised like the fixed template and rotated by
-        # ``vsini_kms``, or a two-column file of rest-frame wavelength (nm) and
-        # normalised flux), and its line-depth envelope, |1 − β_ref| smoothed over ℓ.
-        ref, real = fc.stellar_reference, grid.real
-        beta_ref = np.ones(real.shape)
-        if ref == "newera":
-            if fc.stellar_teff is None or fc.stellar_logg is None:
-                raise ValueError("stellar_reference='newera' needs stellar_teff and stellar_logg "
-                                 "(or use stellar_reference='flat').")
-            pad = 0.01 * (np.nanmax(grid.wave) - np.nanmin(grid.wave))
-            s_wave, s_flux = fetch_phoenix_spectrum(
-                fc.stellar_teff, fc.stellar_logg, fc.stellar_feh, fc.stellar_alpha,
-                grid=fc.stellar_grid, wave_min_nm=float(np.nanmin(grid.wave)) - pad,
-                wave_max_nm=float(np.nanmax(grid.wave)) + pad, cache_dir=fc.cache_dir)
-            s_norm = normalize_template(s_wave, s_flux)
-            half = int(fc.stellar_rot_half_width)
-            for o in range(grid.node_lo.size):
-                # A fine lattice around the order's nodes, rotated like the fixed template.
-                g = np.arange(grid.stride * grid.node_lo[o] - half - 2,
-                              grid.stride * (grid.node_lo[o] + grid.n_nodes[o]) + half + 3)
-                fine = np.interp(np.exp(grid.lnlam0 + g * grid.dlnlam), s_wave, s_norm,
-                                 left=1.0, right=1.0)
-                fine = np.asarray(apply_stellar(jnp.asarray(fine, jnp.float32),
-                                                grid.dlnlam * C_KMS, 0.0,
-                                                max(float(vsini_kms), 1e-3), half_width=half,
-                                                epsilon=fc.stellar_epsilon))
-                idx = grid.stride * (grid.node_lo[o] + np.arange(grid.n_nodes[o])) - g[0]
-                beta_ref[o, :grid.n_nodes[o]] = fine[idx]
-        elif ref != "flat":
-            table = np.loadtxt(ref, comments="#", dtype=np.float64)
-            for o in range(grid.node_lo.size):
-                n = grid.n_nodes[o]
-                beta_ref[o, :n] = np.interp(grid.wave[o, :n], table[:, 0], table[:, 1],
-                                            left=1.0, right=1.0)
-        sigma_nodes = fc.stellar_gp_length_kms / grid.h_kms
-        width = max(1, int(math.ceil(4 * sigma_nodes)))
-        kernel = np.exp(-0.5 * (np.arange(-width, width + 1) / sigma_nodes) ** 2)
-        kernel /= kernel.sum()
-        envelope = np.stack([np.convolve(row, kernel, mode="same")
-                             for row in np.abs(1.0 - beta_ref) * real])
+        # The prior about the reference spectrum, with its line-depth envelope.
+        real = grid.real
+        beta_ref = _reference_on_nodes(fc, grid, vsini_kms)
+        envelope = _envelope(beta_ref, grid, fc)
         self.prior = StellarPrior(jnp.asarray(np.where(real, beta_ref, 1.0), jnp.float32),
                                   jnp.asarray(np.where(real, envelope, 0.0), jnp.float32),
                                   jnp.asarray(real), jnp.asarray(grid.h_kms, jnp.float32))
