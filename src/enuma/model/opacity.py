@@ -128,13 +128,15 @@ def load_pyrox_opacity(
         wave_grid = wave_grid_full[idx_start:idx_end]
 
         # (N_lambda, N_P, N_T) -> (N_P, N_T, N_lambda), then to linear cgs in float32,
-        # chunk by chunk. +4 converts log10 sigma from SI (m²) to cgs (cm²).
+        # chunk by chunk. +4 converts log10 sigma from SI (m²) to cgs (cm²). The power is
+        # taken in float64 and rounded once: an exponent of −18 to −37 rounded to float32
+        # first would put 2–4e-6 of relative error in sigma, against 6e-8 for the rounding.
         xsec = f['log10(xsec)']
         sigma_linear_cgs = np.empty(xsec.shape[1:] + (idx_end - idx_start,), np.float32)
 
         def put(block, corner, row):
             (p, t), (n_lambda, n_p, n_t) = corner, block.shape
-            np.power(10.0, block.transpose(1, 2, 0) + 4.0, dtype=np.float32,
+            np.power(10.0, block.transpose(1, 2, 0) + 4.0,
                      out=sigma_linear_cgs[p:p + n_p, t:t + n_t, row:row + n_lambda])
 
         _read_rows(xsec, idx_start, idx_end, pool, put)
@@ -156,8 +158,7 @@ def load_pyrox_opacity(
 
     # On the CPU the array aliases the float32 buffer rather than copying it.
     grid_values = device_put(sigma_linear_cgs)
-    wavelength_grid = np.asarray(wave_grid, dtype=np.float64)
-    return grid_values, grid_info, wavelength_grid
+    return grid_values, grid_info, wave_grid
 
 
 def get_opacities(species_list: list, wave_range: tuple,
@@ -206,6 +207,6 @@ def opacity_wave_grid(species_list: list, opacity_dir: Optional[str] = None) -> 
         path = opac_dir / f"{species}.hdf5"
         if path.exists():
             with h5py.File(path, "r") as f, ThreadPoolExecutor(_decode_threads()) as pool:
-                return np.asarray(_read_all(f["wave"], pool), np.float64) * 1e9   # m -> nm
+                return _read_all(f["wave"], pool) * 1e9   # m -> nm
     raise FileNotFoundError(f"No opacity grid for {list(species_list)} in {opac_dir}. "
                             f"Set ${ENV_VAR} or FitConfig.opacity_dir to the data directory.")

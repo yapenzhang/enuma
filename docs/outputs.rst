@@ -170,15 +170,18 @@ the two agree, the spectrum carries no information and the fit keeps the referen
 Saved files
 ***********
 
-:func:`~enuma.inference.fit.fit_spectrum` writes two files (paths set by
-``save_params_json_path`` and ``save_spectrum_txt_path``):
+:func:`~enuma.inference.fit.fit_spectrum` writes two files into ``output_dir``, and a
+third when the fit corrects lines:
 
 ``best_fit.json``
     The species list, every field of ``params`` as nested lists, a ``profiles``
     entry with the T and H2O mode bases and their latents' prior σ, and the fitted
     deviation of every layer (``delta_t_k`` in K, ``delta_h2o_dex``, at ``z_km``),
     and a ``posterior`` entry with the posterior σ of the dry-species offsets and of
-    every layer's T and H2O:
+    every layer's T and H2O. With line corrections (:ref:`method-lines`), ``params``
+    holds ``line_log_strength``, ``line_log_width`` and ``line_shift_kms``, and a
+    ``lines`` entry the rows of the line list they belong to (``strength_rows``,
+    ``shape_rows``):
 
     .. code-block:: text
 
@@ -204,27 +207,79 @@ Saved files
 
     Load it with :func:`~enuma.io.results.load_best_fit_params_json`. To recompute the model
     in a new session, rebuild the context from the same data and ``FitConfig``, and
-    restore the saved mode bases into it:
+    restore the saved mode bases, and the lines the fit corrected, into it:
 
     .. code-block:: python
 
-        from enuma import (apply_saved_profile_bases, forward_model,
+        from enuma import (apply_saved_lines, apply_saved_profile_bases, forward_model,
                            load_best_fit_params_json, setup_model)
 
         params = load_best_fit_params_json("best_fit.json")
         context, config = setup_model(fit_config, data["wave"], data["observation"])
         context = apply_saved_profile_bases(context, "best_fit.json")
+        context, config = apply_saved_lines(context, config, "best_fit.json")
         model = forward_model(params, context, config)
 
     The CLI ``plot`` command does this and redraws the diagnostic plots.
 
 ``best_fit.txt``
-    Three columns, all orders concatenated:
-    ``wavelength_nm``, ``flux_model`` (full model: telluric × continuum, × star if
-    enabled) and ``flux_telluric`` (telluric transmission only).
+    Four columns, all orders concatenated:
+    ``wavelength_nm`` (the pixels' wavelengths under the fitted wavelength solution,
+    see below), ``flux_model`` (full model: telluric × continuum, × star if enabled),
+    ``flux_telluric`` (telluric transmission only) and ``mask`` (1 for the pixels the
+    likelihood used, 0 for those it left out).
 
-:func:`~enuma.inference.fit.fit_timeseries` writes nothing; see :ref:`timeseries` for saving
-its results.
+``best_fit_lines.csv``
+    With line corrections, one row per corrected line, by wavelength: the line
+    (``species``, isotopologue ``iso``, ``row`` in the line list, ``nu`` in cm⁻¹,
+    ``wave_nm``, the listed strength ``sw`` and its peak optical depth ``tau_peak``),
+    then ``log_strength``, ``log_width`` and ``shift_kms`` with their posterior σ
+    (``*_sigma``), empty where the line has no such correction.
+
+:func:`~enuma.inference.fit.fit_timeseries` writes two NumPy archives into ``output_dir``
+(load them with ``np.load``):
+
+``sites.npz``
+    The best fit, with everything needed to rebuild the model cube:
+
+    * the best-fit parameters, one array per site of ``result.sites`` (e.g.
+      ``t_latent``, ``h2o_latent``, ``dry_vmr_co2``, ``continuum_coeffs``), those
+      fitted per exposure with a leading ``(N,)`` axis, and ``baryrv`` ``(N,)``, the
+      barycentric RV term the model used (km/s);
+    * ``obs_wave`` ``(O, P)``, the observed wavelength grid the model was set up on;
+    * what the fit chose from the data: the T and H2O mode bases (``temp_basis``,
+      ``h2o_basis``) and their latents' prior σ (``temp_latent_sd``,
+      ``h2o_latent_sd``); with line corrections, the rows of the line list of the
+      corrected lines (``line_strength_rows``, ``line_shape_rows``); and, with a star,
+      its template on the model grid (``stellar_template``, ``stellar_dv_kms``),
+      NewEra or the learned one;
+    * ``meta``, a JSON string with the ``FitConfig``, the ``Observation``, the
+      ``ModelConfig``, the layout (``n_exp``, ``per_exposure``), the dry species and
+      the site names.
+
+    :func:`~enuma.io.results.load_timeseries_sites_npz` sets the model up again from
+    it, loading the opacity grids and the reference atmosphere as the fit did:
+
+    .. code-block:: python
+
+        from enuma import forward_model_batched, load_timeseries_sites_npz
+
+        params, context, config, layout = load_timeseries_sites_npz("sites.npz")
+        model = forward_model_batched(params, context, config, layout)   # (N, O, P)
+
+``model.npz``
+    ``wave``, the pixels' wavelengths under the fitted wavelength solution:
+    ``(N, O, P)`` when it is fitted per exposure (``wave_per_exposure=True``), else
+    ``(O, P)``. Then ``(N, O, P)`` cubes: ``obs`` (the observed flux), ``full`` (the
+    full model: telluric × continuum, × star if enabled), ``telluric`` (the telluric
+    transmission alone, as ``flux_telluric`` above) and ``mask`` (the pixels the
+    likelihood used); and ``airmass`` ``(N,)``.
+
+The wavelengths of ``best_fit.txt`` and ``model.npz`` are those of
+:func:`~enuma.model.forward.corrected_wave`: each pixel's observed wavelength shifted
+by the fitted wave-shift polynomial (``wave_coeffs``, in pixels) times the pixel's
+width, the grid the model is resampled onto. The observed grid itself is
+``data["wave"]``.
 
 
 Diagnostic plots

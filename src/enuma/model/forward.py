@@ -7,6 +7,7 @@ import numpy as np
 
 from enuma.constants import (G_EARTH, LSF_FWHM_TO_SIGMA, MATMUL_PRECISION, MMW_DRY_AIR,
                              MMW_H2O)
+from enuma.model.lines import line_optical_depth
 from enuma.model.stellar import apply_stellar
 from enuma.model.voigt import voigt_profile
 from enuma.state import DRY_PREFIX, Layout, ModelConfig, ModelContext, ModelParameters
@@ -19,10 +20,12 @@ __all__ = [
     "bounded",
     "resolution_loc",
     "instrument_coeffs",
+    "corrected_wave",
     "lsf_gamma_ratio",
     "expand_tp_profiles",
     "net_stellar_rv",
     "get_layer_properties",
+    "layer_columns",
     "forward_model",
     "telluric_only",
     "exposure_inputs",
@@ -174,9 +177,9 @@ def bounded(u: jnp.ndarray, loc, bound) -> jnp.ndarray:
 
 def resolution_loc(config: ModelConfig) -> np.ndarray:
     """Prior mean of the log-resolution coefficients: ``log(resolution_init)`` for
-    the constant term, 0 for the λ-dependent terms. A float32 NumPy constant, so that
-    building it compiles nothing."""
-    loc = np.zeros(config.n_resolution_coeffs, np.float32)
+    the constant term, 0 for the λ-dependent terms. A NumPy constant, so that building
+    it compiles nothing."""
+    loc = np.zeros(config.n_resolution_coeffs)
     loc[-1] = np.log(config.resolution_init)
     return loc
 
@@ -189,6 +192,19 @@ def instrument_coeffs(params: ModelParameters,
     res = bounded(params.resolution_coeffs, resolution_loc(config),
                   jnp.asarray(config.resolution_prior))
     return wave, res
+
+
+def corrected_wave(params: ModelParameters, ctx: ModelContext,
+                   config: ModelConfig) -> np.ndarray:
+    """Wavelengths (nm) of the observed pixels under the fitted wavelength solution,
+    ``(n_orders, n_pixels)``: each pixel's observed wavelength shifted by the
+    wave-shift polynomial (pixels) times its width, the grid the model is resampled
+    onto. With a leading ``(N,)`` axis when ``wave_coeffs`` carries one (a night fitted
+    with ``wave_per_exposure``). NumPy, on the host."""
+    wave_coeffs, _ = instrument_coeffs(params, config)
+    coeffs = np.moveaxis(np.asarray(wave_coeffs), -1, 0)[..., None]    # (K, [N,] O, 1)
+    shift_pix = legendre_polyval(coeffs, np.asarray(ctx.obs_wave_norm))
+    return np.asarray(ctx.obs_wave) + shift_pix * np.asarray(ctx.obs_d_wave)
 
 
 def lsf_gamma_ratio(params: ModelParameters) -> jnp.ndarray:
@@ -236,23 +252,13 @@ def get_layer_properties(ctx: ModelContext, params: ModelParameters
     return ctx.p_ref_centers, t_centers, total_air_column, gas_mixing
 
 
-def _optical_depth(ctx: ModelContext, params: ModelParameters,
-                   config: ModelConfig) -> jnp.ndarray:
-    """Telluric transmission on the model grid: bilinear (logP, T) interpolation
-    (or (P, log T); see the commented-out weights) of each species' opacity into
-    the optical depth, then ``exp(-tau·airmass)``.
-
-    When ``config.wind_enabled`` the per-layer GDAS line-of-sight wind Doppler-
-    shifts each layer's opacity before the column is summed, applied to first
-    order as ``tau ≈ A − (1/Δv)·dB/ds`` (see ``enuma.model.profile`` /
-    ``Observation.wind_los_kms`` for the wind profile and projection).
-    """
-    p_centers, t_centers, n_col_air, gas_mixing = get_layer_properties(ctx, params)
-
-    first_species = next(iter(ctx.opacity_grids))
-    grid0, grid_info = ctx.opacity_grids[first_species]
+def _mesh_weights(ctx: ModelContext, p_centers: jnp.ndarray, t_centers: jnp.ndarray
+                  ) -> Tuple[jnp.ndarray, jnp.ndarray]:
+    """Where every layer sits in the (P, T) mesh of the opacity grids: the four nodes
+    about it, as indices into the flattened mesh ``(4, n_layers)``, and their bilinear
+    weights, linear in (log P, T) (or (P, log T); see the commented-out weights)."""
+    grid0, grid_info = ctx.opacity_grids[next(iter(ctx.opacity_grids))]
     n_P, n_T = grid0.shape[:2]
-    n_PT = n_P * n_T
 
     # Pressure nodes may be non-uniform (searched); temperature nodes are uniform.
     log_p_nodes = jnp.asarray(grid_info.logP_nodes)
@@ -280,25 +286,86 @@ def _optical_depth(ctx: ModelContext, params: ModelParameters,
         (1 - frac_P) * (1 - frac_T), (1 - frac_P) * frac_T,
         frac_P * (1 - frac_T), frac_P * frac_T,
     ])  # (4, n_layers)
+    return corner_idx, corner_weights
 
-    total_tau = jnp.zeros_like(ctx.model_wave)
+
+def layer_columns(ctx: ModelContext, params: ModelParameters) -> tuple:
+    """The gas columns the optical depth is summed with, the species by sorted name:
+    ``(weighted_cols, columns, corner_idx, corner_weights, p_centers, t_centers)``, the
+    column of each species at every node of the opacity grids ``(n_species, n_PT)`` and
+    in every layer ``(n_species, n_layers)``, the mesh weights of :func:`_mesh_weights`
+    and the layer pressures and temperatures: the arguments of
+    :func:`enuma.model.lines.line_optical_depth` after the line sites."""
+    p_centers, t_centers, n_col_air, gas_mixing = get_layer_properties(ctx, params)
+    corner_idx, corner_weights = _mesh_weights(ctx, p_centers, t_centers)
+    grid0 = ctx.opacity_grids[next(iter(ctx.opacity_grids))][0]
+    n_PT = grid0.shape[0] * grid0.shape[1]
+    columns = [gas_mixing[s] * n_col_air * jnp.ones_like(n_col_air) for s in sorted(ctx.opacity_grids)]
+    weighted = [jnp.zeros(n_PT).at[corner_idx].add(corner_weights * col) for col in columns]
+    return (jnp.stack(weighted), jnp.stack(columns), corner_idx, corner_weights,
+            p_centers, t_centers)
+
+
+def _optical_depth(ctx: ModelContext, params: ModelParameters,
+                   config: ModelConfig) -> jnp.ndarray:
+    """Telluric transmission on the model grid: bilinear (logP, T) interpolation
+    (:func:`_mesh_weights`) of each species' opacity into the optical depth, then
+    ``exp(-tau·airmass)``.
+
+    With ``config.line_corrections`` the optical depth of the corrected lines' changes
+    of strength, width and shift is added to that of the grids, the lines with a width
+    and a shift computed in every layer in place of the grids' version
+    (:func:`enuma.model.lines.line_optical_depth`).
+
+    When ``config.wind_enabled`` the per-layer GDAS line-of-sight wind Doppler-
+    shifts each layer's opacity before the column is summed, applied to first
+    order as ``tau ≈ A − (1/Δv)·dB/ds`` (see ``enuma.model.profile`` /
+    ``Observation.wind_los_kms`` for the wind profile and projection).
+    """
+    p_centers, t_centers, n_col_air, gas_mixing = get_layer_properties(ctx, params)
+    corner_idx, corner_weights = _mesh_weights(ctx, p_centers, t_centers)
+    grid0 = ctx.opacity_grids[next(iter(ctx.opacity_grids))][0]
+    n_PT = grid0.shape[0] * grid0.shape[1]
+
+    # The contraction runs in the grids' float32: each weighted column is rounded to
+    # float32 and the optical depth summed over the species in float32, then cast once.
+    # That costs ~1e-7 of the continuum, and reading the grids, most of the forward
+    # model's time, stays at half the bytes of float64. A cast per species instead
+    # made the forward model 3× slower.
+    tau32 = jnp.zeros(ctx.model_wave.shape, grid0.dtype)
     if config.wind_enabled:
-        total_tau_wind = jnp.zeros_like(ctx.model_wave)            # velocity-weighted column (B)
+        tau32_wind = jnp.zeros(ctx.model_wave.shape, grid0.dtype)  # velocity-weighted column (B)
+    columns, weighted_cols = {}, {}          # of every species, for the line corrections
     for species, (grid_values, _) in ctx.opacity_grids.items():
         col_density = gas_mixing[species] * n_col_air                       # (n_layers,)
         grid_flat = grid_values.reshape(n_PT, -1)
         weighted_col = jnp.zeros(n_PT).at[corner_idx].add(corner_weights * col_density)
-        total_tau += jnp.matmul(weighted_col, grid_flat, precision=MATMUL_PRECISION)
+        tau32 += jnp.matmul(weighted_col.astype(grid_flat.dtype), grid_flat,
+                            precision=MATMUL_PRECISION)
+        columns[species] = col_density * jnp.ones_like(n_col_air)
+        weighted_cols[species] = weighted_col
         if config.wind_enabled:
             weighted_col_wind = jnp.zeros(n_PT).at[corner_idx].add(
                 corner_weights * (col_density * ctx.wind_v_los))
-            total_tau_wind += jnp.matmul(weighted_col_wind, grid_flat,
-                                         precision=MATMUL_PRECISION)
+            tau32_wind += jnp.matmul(weighted_col_wind.astype(grid_flat.dtype), grid_flat,
+                                     precision=MATMUL_PRECISION)
+    total_tau = tau32.astype(ctx.model_wave.dtype)
 
     if config.wind_enabled:
         # First-order per-layer wind Doppler shift on the velocity-uniform grid:
         # tau(s) ≈ A(s) − (1/Δv)·dB/ds, with B the velocity-weighted optical depth.
-        total_tau = total_tau - jnp.gradient(total_tau_wind) / ctx.model_dv_kms
+        total_tau = total_tau - jnp.gradient(tau32_wind.astype(total_tau.dtype)) / ctx.model_dv_kms
+
+    if config.line_corrections:
+        # Per-line corrections of strength, width and shift (enuma.model.lines). The
+        # line tables number the species by sorted name: the order of the grids here
+        # is not fixed, since jit hands a dict back with its keys sorted.
+        order = sorted(ctx.opacity_grids)
+        total_tau = total_tau + line_optical_depth(
+            ctx.line_tables, params.line_log_strength, params.line_log_width,
+            params.line_shift_kms, jnp.stack([weighted_cols[s] for s in order]),
+            jnp.stack([columns[s] for s in order]),
+            corner_idx, corner_weights, p_centers, t_centers)
 
     return jnp.exp(-total_tau * ctx.airmass)
 
@@ -344,7 +411,7 @@ def _process_order(wave_coeffs, res_coeffs, order_dwave, pixel_dwave,
 
     dm = jnp.diff(m_off)
     # The running integral is taken about the order's mean level, so it stays small
-    # and differencing it at the edges keeps float32's precision. The level adds back
+    # and differencing it at the edges keeps its precision. The level adds back
     # exactly, so no gradient flows through it.
     level = jax.lax.stop_gradient(jnp.mean(conv_flux))
     resid = conv_flux - level

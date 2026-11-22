@@ -3,7 +3,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
-from enuma import FitConfig, enable_compilation_cache, fit_timeseries
+from enuma import FitConfig, fit_timeseries
 from enuma.cli import _setup_logging
 from enuma.io.data_loader import load_fits_spectra
 
@@ -11,7 +11,6 @@ input_data = "SPEC_SERIES_G139-21_PRIMARY.fits"
 
 def main():
     _setup_logging(1)
-    # enable_compilation_cache()      # later runs load the compiled programs instead of compiling them
     data = load_fits_spectra(input_data, ext_flux="FLUX", ext_err="FLUX_ERR", ext_wave="WAVE",
                              observatory="paranal",
                             #    wave_range=(wmin, wmax)
@@ -38,11 +37,9 @@ def main():
         # stellar_em_iterations=5,
     )
 
-    # joint multi-exposure fit (shared dry VMRs/LSF/wave; per-exposure T/H2O/continuum)
-    res = fit_timeseries(data, fc)
-
     out = pathlib.Path("mdwarf_fit_out")
-    res.plot(out)
+    # joint multi-exposure fit (shared dry VMRs/LSF/wave; per-exposure T/H2O/continuum)
+    res = fit_timeseries(data, fc, output_dir=str(out))
 
     print(f"final ELBO loss = {res.losses[-1]:.1f}; outputs written to {out.resolve()}/")
     

@@ -70,6 +70,21 @@ either
 * point :attr:`FitConfig.opacity_dir <enuma.config.FitConfig.opacity_dir>` at the
   opacity directory for a single fit.
 
+Line tables
+***********
+
+Fits that correct the line list (:ref:`method-lines`) also read
+``data/lines/<species>.hdf5``. Build them once from the line list behind the opacity
+grids (the HITRAN-format ``.par`` file, ``molparam.csv`` and the partition sums):
+
+.. code-block:: console
+
+    $ python -m enuma build-lines --input-dir /path/to/input_data
+
+They take 25 MB for H2O, CO2, CH4, N2O, CO, O3 and O2, and are built in about 25 s.
+:attr:`FitConfig.line_dir <enuma.config.FitConfig.line_dir>` points a fit at another
+directory.
+
 Downloads and cache
 *******************
 

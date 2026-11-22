@@ -39,5 +39,5 @@ LSF_FWHM_TO_SIGMA = 2.35482
 
 # Precision of every matmul in the forward model. JAX's GPU default
 # (TF32 on Ampere, ~3 significant digits) is coarse enough to roughen the loss
-# surface and stall the fit; "highest" is full float32 (a no-op on CPU).
+# surface and stall the fit; "highest" is the operands' full precision (a no-op on CPU).
 MATMUL_PRECISION = "highest"

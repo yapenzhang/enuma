@@ -18,6 +18,7 @@ import numpy as np
 from astropy.io import fits
 
 from enuma.model.forward import (
+    corrected_wave,
     expand_tp_profiles,
     forward_model,
     instrument_coeffs,
@@ -72,19 +73,15 @@ def plot_fit_results(
     config: ModelConfig,
     obs_flux: jnp.ndarray,
     obs_mask: jnp.ndarray = None,
-    output_path: str = "fit_results.png",
-    fit_species=None,
-    profile_output_path: Optional[str] = None,
-    benchmark: bool = True,
-    comparison_fits: Optional[str] = None,
-    profile_info=None,
+    fit_species = None,
+    output_path: str = "best_fit_spectrum.png",
+    profile_output_path: str = "fit_atm_profile.png",
+    profile_info = None,
 ):
     """Visualise the telluric fit: a spectrum/residual figure (``output_path``)
     and a VMR + temperature profile figure (``profile_output_path``).
 
     Args:
-        comparison_fits: optional 2-column reference spectrum (e.g. molecfit)
-            overplotted on the residual panels when ``benchmark=True``.
         profile_info: the fit's :class:`~enuma.inference.profile_modes.ProfileInfo`;
             when given, the profile figure shades the ±1σ prior about the reference
             and the ±1σ posterior about the fit for T and H2O.
@@ -92,7 +89,7 @@ def plot_fit_results(
     flux_opt = jax.device_get(forward_model(optimized_params, context, config))
     # Telluric transmission (stellar disabled); obs / telluric ≈ telluric-corrected spectrum.
     flux_tell = jax.device_get(telluric_only(optimized_params, context, config))
-    wave_nm = jax.device_get(context.obs_wave)
+    wave_nm = corrected_wave(optimized_params, context, config)
     obs_flux_np = jax.device_get(obs_flux)
     obs_mask_np = jax.device_get(obs_mask).astype(bool) if obs_mask is not None else None
 
@@ -101,8 +98,6 @@ def plot_fit_results(
     _plot_spectrum_figure(optimized_params, context, wave_nm, obs_flux_np, flux_opt,
                           flux_tell, obs_mask_np, output_path)
 
-    if profile_output_path is None:
-        profile_output_path = output_path.replace('.png', '_profiles.png')
     _plot_profile_figure(optimized_params, context, fit_species, profile_output_path,
                          profile_info)
 
@@ -133,7 +128,7 @@ def _plot_spectrum_figure(optimized_params, context, wave_nm, obs_flux_np, flux_
             # Labels only on the very first order, so the legend isn't repeated.
             lab_data, lab_opt, lab_cont, lab_tell, lab_star = (
                 ('Observed Data', 'Optimized Model', 'Fitted Continuum',
-                 'Telluric Transmission', 'Obs / Telluric (≈ Stellar)')
+                 'Telluric Transmission', 'Obs / Telluric')
                 if i == 0 else (None, None, None, None, None)
             )
             fx.plot(wave_nm[i], obs_flux_np[i], 'k-', label=lab_data, alpha=0.9, linewidth=1)
@@ -144,12 +139,12 @@ def _plot_spectrum_figure(optimized_params, context, wave_nm, obs_flux_np, flux_
             # The division is unreliable in saturated telluric cores, so mask pixels
             # where the telluric transmission drops below 0.1.
             fx.plot(wave_nm[i], flux_telluric[i], 'C0-', label=lab_tell, alpha=0.7, linewidth=1)
-            with np.errstate(divide='ignore', invalid='ignore'):
-                stellar_approx = obs_flux_np[i] / flux_telluric[i]
-            stellar_approx = np.where(flux_telluric[i] > 0.1, stellar_approx, np.nan)
-            if obs_mask_np is not None:
-                stellar_approx = np.where(obs_mask_np[i], stellar_approx, np.nan)
-            fx.plot(wave_nm[i], stellar_approx, 'C3-', label=lab_star, alpha=0.6, linewidth=1)
+            # with np.errstate(divide='ignore', invalid='ignore'):
+            #     stellar_approx = obs_flux_np[i] / flux_telluric[i]
+            # stellar_approx = np.where(flux_telluric[i] > 0.1, stellar_approx, np.nan)
+            # if obs_mask_np is not None:
+            #     stellar_approx = np.where(obs_mask_np[i], stellar_approx, np.nan)
+            # fx.plot(wave_nm[i], stellar_approx, 'C3-', label=lab_star, alpha=0.6, linewidth=1)
 
             residuals = obs_flux_np[i] - flux_opt[i]
             if obs_mask_np is not None:
@@ -162,12 +157,15 @@ def _plot_spectrum_figure(optimized_params, context, wave_nm, obs_flux_np, flux_
             x_min = wave_nm[i][0] if x_min is None else min(x_min, wave_nm[i][0])
             x_max = wave_nm[i][-1] if x_max is None else max(x_max, wave_nm[i][-1])
 
+            rx.text(0.02+(i-row * n_cols)*0.34, 0.85, f"RMS: {np.sqrt(np.nanmean(residuals**2))*100:.2f}%", transform=rx.transAxes, fontsize='small', color='k')
+
         if x_min is not None:
             rx.set_xlim(float(x_min), float(x_max))
+        ymax = np.quantile(np.abs(residuals[np.isfinite(residuals)]), 0.99) * 2.
         fx.set_ylabel("Flux")
         fx.tick_params(labelbottom=False)
         rx.set_ylabel("Obs. - Mod.")
-        # rx.set_ylim(-0.03, 0.03)
+        rx.set_ylim(-ymax, ymax)
         for ax in (fx, rx):
             ax.grid(True, alpha=0.25)
             ax.minorticks_on()
@@ -353,7 +351,7 @@ def plot_instrument_diagnostics(
     pixels = np.arange(n_pixels_obs)
     x_pix_model = np.linspace(-1.0, 1.0, config.order_size)
     model_wave_np = jax.device_get(context.model_wave)
-    obs_wave_np = jax.device_get(context.obs_wave)
+    obs_wave_np = corrected_wave(optimized_params, context, config)
     order_start_idx = jax.device_get(context.order_start_idx)
     # The coefficients as the model uses them (bounded about their prior means).
     wave_coeffs, res_coeffs = (np.asarray(a) for a in instrument_coeffs(optimized_params, config))

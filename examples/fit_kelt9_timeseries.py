@@ -7,9 +7,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 import dataclasses
 import numpy as np
 
-from enuma import FitConfig, enable_compilation_cache, fit_timeseries
+from enuma import FitConfig, fit_timeseries
 from enuma.io.data_loader import load_h5_spectra
-from enuma.model.forward import forward_model_batched
 
 # --- settings ---
 DATA = "KELT9_2024-08-08_raw.h5"     # input multi-exposure .h5
@@ -34,7 +33,6 @@ LOG_LEVEL = logging.INFO
 
 
 def main() -> int:
-    enable_compilation_cache()      # later runs load the compiled programs instead of compiling them
     logging.basicConfig(level=LOG_LEVEL, format="%(levelname)s %(name)s %(message)s")
     out = pathlib.Path(OUT_DIR)
     out.mkdir(parents=True, exist_ok=True)
@@ -71,19 +69,8 @@ def main() -> int:
             fit_rv=False, fit_vsini=False, stellar_rot_half_width=401)
 
     # --- joint multi-exposure fit (shared dry VMRs/LSF/wave; per-exposure T/H2O/continuum) ---
-    res = fit_timeseries(data, fc)
-
-    # --- save best-fit sites + model/telluric cubes + diagnostic ---
-    np.savez(out / "sites.npz",
-             **{k: np.asarray(v) for k, v in res.sites.items()},
-             airmass=obs.airmass, baryrv=obs.baryrv)
-    full = np.asarray(forward_model_batched(res.params, res.context, res.config, res.layout))
-    tell = np.asarray(forward_model_batched(
-        res.params, res.context, res.config._replace(stellar_enabled=False), res.layout))
-    np.savez(out / "model.npz", wave=data["wave"], obs=np.asarray(data["flux"]),
-             full=full, telluric=tell, mask=np.asarray(res.obs_mask),
-             airmass=obs.airmass)
-    res.plot(out)   # full diagnostic suite (disentangle, profiles, parameters, LSF, losses)
+    # Writes sites.npz, model.npz (observed/full/telluric cubes) and the diagnostic plots.
+    res = fit_timeseries(data, fc, output_dir=str(out))
 
     # The shared dry-species columns are the airmass-leveraged quantities.
     # for s in res.dry_species:

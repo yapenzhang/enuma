@@ -1,4 +1,5 @@
 data/opacities/
+data/lines/
 docs/_build/
 dist/
 **/*.egg-info/

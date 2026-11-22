@@ -29,11 +29,8 @@ Quick start
             fit_species=("h2o", "co2", "ch4", "co"),  # fit columns of these only
             reference_profile_source="gdas",   # auto-fetched from MJD-OBS + site
         ),
-        save_params_json_path="best_fit.json",
-        save_spectrum_txt_path="best_fit.txt",
+        output_dir="fit_out",   # best_fit.json, best_fit.txt and the diagnostic plots
     )
-
-    result.plot("fit_out")                 # writes the diagnostic PDFs
 
 
 :example:`quick_start.py` runs this fit end-to-end on a CRIRES+ K-band spectrum of
@@ -386,8 +383,8 @@ CH4, O2, …) lets the change in airmass over the night constrain them.
         dry_vmr_per_exposure=False,      # one O2 column for the night (airmass lever)
         temperature_per_exposure=False,  # one temperature profile for the night
     )
-    res = fit_timeseries(data, fc)
-    res.plot("kelt9_fit_out")            # time-series diagnostic PDFs
+    # writes sites.npz, model.npz and the time-series diagnostic plots
+    res = fit_timeseries(data, fc, output_dir="kelt9_fit_out")
 
 See :example:`fit_kelt9_timeseries.py` and :example:`fit_mdwarf_timeseries.py`
 for full examples of fitting optical and near-infrared time-series spectra, respectively.
@@ -508,6 +505,9 @@ from a FITS file without writing Python.
     # Regenerate plots from a saved best-fit JSON.
     $ python -m enuma plot zetCMa.fits --observatory paranal \
         --params fit_out/best_fit.json --out-dir ./fit_out
+
+    # Build the line tables for line-list corrections, once (see the method page).
+    $ python -m enuma build-lines --input-dir /path/to/input_data
 
 Other flags include ``--fit-windows '2050,2080;2150,2180'``, ``--lsf-kernel
 kernel.txt``, ``--airmass``, and the stellar options ``--stellar-teff``,

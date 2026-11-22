@@ -15,6 +15,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from enuma.model.forward import forward_model_batched
+from enuma.plotting.timeseries import night_wave
 
 __all__ = [
     "plot_stellar_template",
@@ -73,7 +74,7 @@ def plot_static_residuals(result, output_path: str = "static_residuals.pdf"):
 
     ``result`` is a :class:`~enuma.inference.fit.FitResult` from a time-series fit.
     """
-    wave = np.asarray(result.data["wave"])                         # (O, P)
+    wave = night_wave(result)                                      # (O, P)
     obs = np.asarray(result.data["flux"])                          # (N, O, P)
     err = np.asarray(result.data["err"])
     msk = np.asarray(jax.device_get(result.obs_mask)).astype(bool)

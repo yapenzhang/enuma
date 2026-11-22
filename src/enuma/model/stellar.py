@@ -117,7 +117,7 @@ def fetch_phoenix_spectrum(teff: float, logg: float, feh: float = 0.0,
         log_flux = spec["flux"][sl]                  # log10(F_lambda) [erg/s/cm²/cm]
         wave_nm = wl_ang[sl] * 0.1                    # Ångström → nm
 
-    flux = np.power(10.0, log_flux, dtype=np.float64)
+    flux = np.power(10.0, log_flux)
     return wave_nm, flux
 
 
@@ -152,10 +152,10 @@ def build_stellar_template(wave_nm: np.ndarray, flux: np.ndarray,
                            model_wave) -> tuple:
     """Resample the normalised template onto the model grid ``model_wave``."""
     flux_norm = normalize_template(wave_nm, flux)
-    mw = np.asarray(model_wave, dtype=np.float64)
+    mw = np.asarray(model_wave)
     template = np.interp(mw, wave_nm, flux_norm, left=1.0, right=1.0)
     dv_kms = float(np.median(C_KMS * np.gradient(mw) / mw))
-    return jnp.asarray(template, dtype=jnp.float32), dv_kms
+    return jnp.asarray(template), dv_kms
 
 
 def build_stellar_from_config(fc: FitConfig, model_wave, cache_dir: str = None):
@@ -163,7 +163,7 @@ def build_stellar_from_config(fc: FitConfig, model_wave, cache_dir: str = None):
     ``model_wave``. Returns ``(template, dv_kms)``; a no-op pair when stellar is off.
     """
     if not fc.stellar_enabled:
-        return np.zeros(1, np.float32), 0.0
+        return np.zeros(1), 0.0
     if fc.stellar_grid not in STELLAR_GRID_CHOICES:
         raise ValueError(f"Unknown stellar_grid '{fc.stellar_grid}'. Choices: {STELLAR_GRID_CHOICES}")
     if fc.stellar_teff is None or fc.stellar_logg is None:

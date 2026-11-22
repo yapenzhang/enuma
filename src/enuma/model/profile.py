@@ -33,6 +33,8 @@ __all__ = [
     "read_atm",
     "get_standard_atmosphere",
     "build_altitude_grid",
+    "mean_pressure_altitudes",
+    "mean_pressure_centres",
     "build_reference_atmosphere",
     "GP_KERNEL_CHOICES",
     "prior_chol",
@@ -482,8 +484,9 @@ def get_standard_atmosphere(
 # ---------------------------------------------------------------------------
 
 def build_altitude_grid(fc: FitConfig, obs_alt_m: float):
-    """Altitude grid in cm. The power-law sampling (``z_sampling_exponent``)
-    packs layers near the surface where most of the absorbing mass sits.
+    """Altitude grid in cm: the layer boundaries and the layers' mid-altitudes. The
+    power-law sampling (``z_sampling_exponent``) packs layers near the surface where
+    most of the absorbing mass sits.
     """
     z_surface = obs_alt_m * 100.0          # m → cm
     z_top_cm = fc.z_top_km * 1e5           # km → cm
@@ -492,6 +495,34 @@ def build_altitude_grid(fc: FitConfig, obs_alt_m: float):
     z_centers = 0.5 * (z_boundaries[1:] + z_boundaries[:-1])
     return z_boundaries, z_centers
 
+
+def mean_pressure_altitudes(z_profile, p_profile, z_boundaries) -> np.ndarray:
+    """The altitude in every layer bounded by ``z_boundaries`` at which the pressure of
+    the profile ``(z_profile, p_profile)``, ln P linear in z between its points, is the
+    layer's column-weighted mean, the mean of its boundary pressures.
+
+    A layer's column is ``ΔP / (m g)`` and the far wing of a pressure-broadened line is
+    proportional to ``P``, so a layer taken at this pressure holds the far wings of
+    every line as the continuous atmosphere does. Half-way up, at about the geometric
+    mean of its boundary pressures, it falls short by ``(1 + r) / (2 √r) − 1`` for a
+    pressure ratio ``r`` across it: 1 % at ``r = 1.33``.
+    """
+    z, log_p = np.asarray(z_profile, float), np.log(np.asarray(p_profile, float))
+    p_b = np.exp(np.interp(z_boundaries, z, log_p))
+    p_mean = 0.5 * (p_b[:-1] + p_b[1:])
+    return np.interp(-np.log(p_mean), -log_p, z)
+
+
+def mean_pressure_centres(fc: FitConfig, z_boundaries, observation: Observation) -> np.ndarray:
+    """:func:`mean_pressure_altitudes` of the layers bounded by ``z_boundaries`` (cm) in
+    the observation's reference atmosphere, its pressure taken every few metres."""
+    ref = observation.median()
+    z_b = np.asarray(z_boundaries, float)
+    z = np.unique(np.concatenate([z_b, np.linspace(z_b[0], z_b[-1], 8001)]))
+    _, p, _, _ = get_standard_atmosphere(
+        z, fc.species, source=fc.reference_profile_source,
+        profile_nc_path=_reference_profile_path(fc, ref), obs_mjd=ref.mjd)
+    return mean_pressure_altitudes(z, p, z_b)
 
 
 def _pwv_mm(vmr_h2o, p_ref_boundaries) -> float:
@@ -610,7 +641,7 @@ def _kernel_matrix(z_grid_km, kernel_name: str, length_scale) -> np.ndarray:
 
     ``z_grid_km`` is the 1-D vector of layer-centre altitudes (km).
     """
-    z = np.asarray(z_grid_km, dtype=np.float64)
+    z = np.asarray(z_grid_km)
     diff = z[:, None] - z[None, :]                          # (n, n)
     if kernel_name == "matern52":
         arg = np.sqrt(5.0) * np.abs(diff) / length_scale
@@ -632,7 +663,7 @@ def prior_chol(z_grid_km, kernel_name: str, sigma, length_scale) -> np.ndarray:
     _PRIOR_JITTER = 1e-6
     if kernel_name not in GP_KERNEL_CHOICES:
         raise ValueError(f"Unknown GP kernel '{kernel_name}'. Choices: {GP_KERNEL_CHOICES}")
-    sigma = np.broadcast_to(np.asarray(sigma, dtype=np.float64), np.shape(z_grid_km))
+    sigma = np.broadcast_to(sigma, np.shape(z_grid_km))
     cov = sigma[:, None] * _kernel_matrix(z_grid_km, kernel_name, length_scale) * sigma[None, :]
     return np.linalg.cholesky(cov + np.diag(_PRIOR_JITTER * sigma ** 2))
 
@@ -648,8 +679,8 @@ def build_profile_priors(fc: FitConfig, z_centers, t_ref_centers):
     the modes the spectrum constrains
     (:func:`enuma.inference.profile_modes.fit_profile_modes`).
     """
-    z_km = np.asarray(z_centers, dtype=np.float64) / 1e5
-    t_ref = np.asarray(t_ref_centers, dtype=np.float64)
+    z_km = np.asarray(z_centers) / 1e5
+    t_ref = np.asarray(t_ref_centers)
     temp = prior_chol(z_km, fc.temp_gp_kernel, fc.temp_gp_sigma_k / t_ref,
                        fc.temp_gp_length_scale_km)
     h2o = prior_chol(z_km, fc.h2o_gp_kernel, fc.h2o_gp_sigma_dex, fc.h2o_gp_length_scale_km)

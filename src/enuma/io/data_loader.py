@@ -89,7 +89,7 @@ def _observation(recorded: dict, overrides: dict, n_exp: Optional[int] = None) -
     exposure."""
     values = {**recorded, **{k: v for k, v in overrides.items() if v is not None}}
     if n_exp is not None:
-        values.update({k: np.full(n_exp, v, dtype=np.float64) for k, v in values.items()
+        values.update({k: np.full(n_exp, v) for k, v in values.items()
                        if k in PER_EXPOSURE_FIELDS and v is not None and np.ndim(v) == 0})
     return Observation(**values)
 
@@ -147,10 +147,10 @@ def load_fits_spectra(
     """
     with fits.open(file_path) as hdul:
         header = hdul[0].header
-        raw_flux = np.asarray(hdul[ext_flux].data, dtype=np.float64)
-        raw_wave = np.asarray(hdul[ext_wave].data, dtype=np.float64)   # (O, P), shared
+        raw_flux = np.asarray(hdul[ext_flux].data, dtype=float)
+        raw_wave = np.asarray(hdul[ext_wave].data, dtype=float)        # (O, P), shared
         try:
-            raw_err = np.asarray(hdul[ext_err].data, dtype=np.float64)
+            raw_err = np.asarray(hdul[ext_err].data, dtype=float)
         except (IndexError, KeyError):
             raw_err = np.ones_like(raw_flux)                           # uniform noise
         # What the PRIMARY header records (None where absent): the target, the zenith
@@ -166,8 +166,8 @@ def load_fits_spectra(
                     "ambient_temp_k": ambient_temp_k}
         series = raw_flux.ndim == 3
         if series:    # per-exposure airmass/MJD live in their own extensions
-            recorded["airmass"] = np.asarray(hdul[ext_airmass].data, dtype=np.float64)  # (N,)
-            recorded["mjd"] = np.asarray(hdul[ext_mjd].data, dtype=np.float64)          # (N,)
+            recorded["airmass"] = np.asarray(hdul[ext_airmass].data, dtype=float)       # (N,)
+            recorded["mjd"] = np.asarray(hdul[ext_mjd].data, dtype=float)               # (N,)
         else:         # one exposure: AIRMASS (else the ESO START/END mean) and MJD-OBS
             recorded["airmass"] = _header_float(header, "AIRMASS")
             if recorded["airmass"] is None:
@@ -226,12 +226,12 @@ def load_h5_spectra(
     ``**observation`` (e.g. the ``observatory``) as for :func:`load_fits_spectra`.
     """
     with h5py.File(file_path, "r") as f:
-        raw_flux = np.asarray(f["flux"][:], dtype=np.float64)      # (N, O, P)
-        raw_wave = np.asarray(f["wave"][:], dtype=np.float64)      # (O, P), shared
-        raw_err = (np.asarray(f["err"][:], dtype=np.float64)
+        raw_flux = np.asarray(f["flux"][:], dtype=float)           # (N, O, P)
+        raw_wave = np.asarray(f["wave"][:], dtype=float)           # (O, P), shared
+        raw_err = (np.asarray(f["err"][:], dtype=float)
                    if "err" in f else np.ones_like(raw_flux))
-        recorded = {"airmass": np.asarray(f["airmass"][:], dtype=np.float64)}   # (N,)
-        recorded.update({name: np.asarray(f[name][:], dtype=np.float64)        # (N,)
+        recorded = {"airmass": np.asarray(f["airmass"][:], dtype=float)}        # (N,)
+        recorded.update({name: np.asarray(f[name][:], dtype=float)             # (N,)
                          for name in PER_EXPOSURE_FIELDS if name != "airmass" and name in f})
 
     if wave_range is not None:

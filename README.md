@@ -40,17 +40,12 @@ fc = FitConfig(
     fit_species=("h2o", "co2", "ch4", "co"),  # fit columns of these only
 )
 
-result = fit_spectrum(
-    data, fc,
-    save_params_json_path="best_fit.json",
-    save_spectrum_txt_path="best_fit.txt",
-)
-
-result.plot("fit_out")             # writes the diagnostic PDFs (fit_results.pdf, ...)
+# writes best_fit.json, best_fit.txt and the diagnostic plots into fit_out/
+result = fit_spectrum(data, fc, output_dir="fit_out")
 ```
 
 The best-fit parameters are saved to JSON and the best-fit spectrum to a plain text
-file (columns `wavelength_nm flux_model flux_telluric`). To load them:
+file (columns `wavelength_nm flux_model flux_telluric mask`). To load them:
 
 ```python
 from enuma import load_best_fit_params_json, generate_best_fit_spectrum
@@ -98,7 +93,7 @@ python -m enuma fit zetCMa.fits --config config.yaml --out-dir ./fit_out
 ```
 
 <!-- Verbosity: `-v` for INFO, `-vv` for DEBUG (default WARNING). Add `--device gpu`
-to force GPU. The package follows JAX's float32 default for speed. -->
+to force GPU. The package computes in float64, the opacity grids in float32. -->
 <!-- 
 ## What `FitConfig` controls
 

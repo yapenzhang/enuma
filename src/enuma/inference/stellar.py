@@ -26,7 +26,7 @@ and sets the prior's hyperparameters (:func:`fit_hyperparameters`).
 fewer than ``B`` consecutive nodes, so at most one of each group, and the ``B``
 JVPs recover every row (:func:`normal_equations`). Everything after the one-off
 geometry setup is JAX — jit-compiled, differentiable, and runs on GPU, with every
-product in full float32 (``MATMUL_PRECISION``; TF32, the GPU default, makes the
+product at full precision (``MATMUL_PRECISION``; TF32, the GPU default, makes the
 evidence too noisy to optimise). The equations are derived in
 ``docs/stellar.rst``.
 
@@ -144,10 +144,10 @@ def _node_sizes(model_wave: np.ndarray, obs_waves: Sequence[np.ndarray], node_km
     ln λ, the model samples per node, the widest pixel in model samples, the block
     size (the number of node groups), and the nodes a split between two orders
     leaves beyond each one's outermost pixel (half a probe window, plus 2)."""
-    mw = np.asarray(model_wave, np.float64)
+    mw = np.asarray(model_wave)
     dlnlam = float((np.log(mw[-1]) - np.log(mw[0])) / (mw.size - 1))
     stride = max(1, int(round(node_kms / (dlnlam * C_KMS))))
-    pix_samples = max(float(np.max(np.diff(np.log(np.asarray(w, np.float64)), axis=1)))
+    pix_samples = max(float(np.max(np.diff(np.log(w), axis=1)))
                       for w in obs_waves) / dlnlam
     support = lsf_kernel_width + math.ceil(pix_samples) + 4     # model samples a pixel sees
     block = 8 * math.ceil((math.ceil(support / stride) + 6) / 8)
@@ -185,8 +185,8 @@ def build_stellar_grid(model_waves: Sequence[np.ndarray], obs_waves: Sequence[np
     # The widest pixel sets the block size and the node margins.
     dlnlam, stride, pix_samples, block, room = _node_sizes(model_waves[0], obs_waves,
                                                            node_kms, lsf_kernel_width)
-    lnlam0 = float(np.log(np.asarray(model_waves[0], np.float64)[0]))
-    starts = [(np.log(np.asarray(mw, np.float64)[0]) - lnlam0) / dlnlam for mw in model_waves]
+    lnlam0 = float(np.log(np.asarray(model_waves[0])[0]))
+    starts = [(np.log(np.asarray(mw)[0]) - lnlam0) / dlnlam for mw in model_waves]
     if any(abs(g - round(g)) > 1e-3 for g in starts):
         raise ValueError("The nights' model grids are not slices of one opacity lattice.")
     h_ln, h_kms = stride * dlnlam, stride * dlnlam * C_KMS
@@ -197,8 +197,8 @@ def build_stellar_grid(model_waves: Sequence[np.ndarray], obs_waves: Sequence[np
     # valid pixels takes from t.
     t_lo, t_hi, v_lo, v_hi = [], [], [], []
     for i, (w, v) in enumerate(zip(obs_waves, velocities)):
-        lnw = np.log(np.asarray(w, np.float64))                    # (O, P)
-        u = np.log1p(np.asarray(v, np.float64) / C_KMS)            # (N,)
+        lnw = np.log(w)                        # (O, P)
+        u = np.log1p(np.asarray(v) / C_KMS)    # (N,)
         ok = (np.ones(lnw.shape, bool) if obs_valid is None
               else np.asarray(obs_valid[i], bool).reshape((-1,) + lnw.shape).any(axis=0))
         t_lo.append((lnw.min(axis=1) - u.max() - lnlam0) / h_ln)
@@ -309,7 +309,7 @@ def mask_order_overlaps(datasets: Union[dict, Sequence[dict]],
     if len(shapes) != 1:
         raise NotImplementedError("All nights must share the instrument setting (same "
                                   f"order/pixel layout); got shapes {sorted(shapes)}.")
-    waves = [np.asarray(d["wave"], np.float64) for d in nights]
+    waves = [np.asarray(d["wave"]) for d in nights]
     lnw = np.stack([np.log(w) for w in waves])                    # (nights, O, P)
     O, P = lnw.shape[1:]
 
@@ -320,8 +320,8 @@ def mask_order_overlaps(datasets: Union[dict, Sequence[dict]],
     snr2 = np.zeros(lnw.shape)                 # Σ (flux/err)² over the exposures
     u = []                                     # ln(1 + v/c) of every exposure
     for i, d in enumerate(nights):
-        flux = np.asarray(d["flux"], np.float64).reshape(-1, O, P)
-        err = np.asarray(d["err"], np.float64).reshape(-1, O, P)
+        flux = np.asarray(d["flux"]).reshape(-1, O, P)
+        err = np.asarray(d["err"]).reshape(-1, O, P)
         mask = np.asarray(d.get("mask", np.ones(flux.shape, bool)), bool).reshape(-1, O, P)
         ok = mask & np.isfinite(flux) & np.isfinite(err) & (err > 0)
         valid[i] = ok.any(axis=0)
@@ -472,7 +472,7 @@ def _matern_band(real: jnp.ndarray, h: jnp.ndarray, ell: jnp.ndarray, block: int
     sym = kappa ** 2 + (4.0 / h ** 2) * jnp.sin(theta / 2.0) ** 2
     c = jnp.sum(1.0 / sym ** 2) / (h * _N_QUAD) * h
     a = kappa ** 2 + 2.0 / h ** 2
-    r = real.astype(jnp.float32)
+    r = real.astype(float)
     r1 = jnp.concatenate([r[1:], jnp.zeros(1)])           # node j + 1 real
     r2 = jnp.concatenate([r[2:], jnp.zeros(2)])           # node j + 2 real
     rm1 = jnp.concatenate([jnp.zeros(1), r[:-1]])         # node j − 1 real
@@ -701,7 +701,7 @@ def fit_hyperparameters(G_band: jnp.ndarray, b: jnp.ndarray, beta0: jnp.ndarray,
     ``(hyper, objective trace (n_iter,))``.
     """
     loss = lambda h: posterior(G_band, b, 0.0, beta0, prior, h).neg2_lnz
-    # atol absorbs float32 rounding of the ~10⁵–10⁶ objective near the optimum.
+    # atol absorbs rounding of the ~10⁵–10⁶ objective near the optimum (sized for float32).
     solver = optax.lbfgs(linesearch=optax.scale_by_backtracking_linesearch(
         max_backtracking_steps=15, atol=0.1, store_grad=True))
     value_and_grad = optax.value_and_grad_from_state(loss)
@@ -767,9 +767,9 @@ def _night_on_grid(problem, wave: np.ndarray, model_wave: np.ndarray, flux: jnp.
         phi_q=jnp.asarray(np.concatenate(qs), jnp.int32),
         phi_o=jnp.asarray(np.concatenate(os_), jnp.int32),
         phi_j=jnp.asarray(np.concatenate(js), jnp.int32),
-        phi_w=jnp.asarray(np.concatenate(ws), jnp.float32),
-        lam_node0=jnp.asarray(lam_node0, jnp.float32),
-        ref_minus_node0=jnp.asarray(order_ref - lam_node0, jnp.float32),
+        phi_w=jnp.asarray(np.concatenate(ws)),
+        lam_node0=jnp.asarray(lam_node0),
+        ref_minus_node0=jnp.asarray(order_ref - lam_node0),
         n_nodes=jnp.asarray(grid.n_nodes, jnp.int32))
     step = float(np.max(np.diff(np.log(wave), axis=1))) / h_ln   # widest pixel, in nodes
     window = 8 * math.ceil((grid.block + (_CHUNK_PIXELS - 1) * step * 1.25 + 8) / 8)
@@ -802,14 +802,14 @@ def _reference_on_nodes(fc: FitConfig, grid: StellarGrid, vsini_kms: float) -> n
                           grid.stride * (grid.node_lo[o] + grid.n_nodes[o]) + half + 3)
             fine = np.interp(np.exp(grid.lnlam0 + g * grid.dlnlam), s_wave, s_norm,
                              left=1.0, right=1.0)
-            fine = np.asarray(apply_stellar(jnp.asarray(fine, jnp.float32),
+            fine = np.asarray(apply_stellar(jnp.asarray(fine),
                                             grid.dlnlam * C_KMS, 0.0,
                                             max(float(vsini_kms), 1e-3), half_width=half,
                                             epsilon=fc.stellar_epsilon))
             idx = grid.stride * (grid.node_lo[o] + np.arange(grid.n_nodes[o])) - g[0]
             beta_ref[o, :grid.n_nodes[o]] = fine[idx]
     elif ref != "flat":
-        table = np.loadtxt(ref, comments="#", dtype=np.float64)
+        table = np.loadtxt(ref, comments="#")
         for o in range(grid.node_lo.size):
             n = grid.n_nodes[o]
             beta_ref[o, :n] = np.interp(grid.wave[o, :n], table[:, 0], table[:, 1],
@@ -858,9 +858,9 @@ class TemplateSolver:
         fc = fit_config
         self.rv_kms = float(rv_kms)
         self.n_steps = 0
-        waves = [np.asarray(w, np.float64) for w in waves]
+        waves = [np.asarray(w) for w in waves]
         model_waves = [opacities_for(opacities, w)[1] for w in waves]
-        velocities = [self.rv_kms + np.asarray(p.context.baryrv, np.float64) for p in problems]
+        velocities = [self.rv_kms + np.asarray(p.context.baryrv) for p in problems]
 
         if fc.dry_vmr_per_exposure or fc.temperature_per_exposure:
             logger.warning(
@@ -878,8 +878,8 @@ class TemplateSolver:
         obs = []
         for p in problems:
             ok = p.obs_mask & jnp.isfinite(p.obs_flux) & jnp.isfinite(p.obs_err) & (p.obs_err > 0)
-            w = jnp.where(ok, 1.0 / jnp.where(ok, p.obs_err, 1.0) ** 2, 0.0).astype(jnp.float32)
-            obs.append((jnp.where(ok, p.obs_flux, 0.0).astype(jnp.float32), w))
+            w = jnp.where(ok, 1.0 / jnp.where(ok, p.obs_err, 1.0) ** 2, 0.0)
+            obs.append((jnp.where(ok, p.obs_flux, 0.0), w))
 
         # The node grid. Its margins absorb the starting wavelength-solution shifts, with
         # room for the refits.
@@ -898,17 +898,16 @@ class TemplateSolver:
         real = grid.real
         beta_ref = _reference_on_nodes(fc, grid, vsini_kms)
         envelope = _envelope(beta_ref, grid, fc)
-        self.prior = StellarPrior(jnp.asarray(np.where(real, beta_ref, 1.0), jnp.float32),
-                                  jnp.asarray(np.where(real, envelope, 0.0), jnp.float32),
-                                  jnp.asarray(real), jnp.asarray(grid.h_kms, jnp.float32))
+        self.prior = StellarPrior(jnp.asarray(np.where(real, beta_ref, 1.0)),
+                                  jnp.asarray(np.where(real, envelope, 0.0)),
+                                  jnp.asarray(real), jnp.asarray(grid.h_kms))
 
         # The hyperparameters start from the stellar_* knobs, with envelope weight 1, and
         # the template at the reference.
         n_orders = grid.node_lo.size
-        self.hyper = Hyper(log_sigma=jnp.full(n_orders, math.log(fc.stellar_gp_sigma), jnp.float32),
-                           log_alpha=jnp.zeros(n_orders, jnp.float32),
-                           log_ell=jnp.full(n_orders, math.log(fc.stellar_gp_length_kms),
-                                            jnp.float32))
+        self.hyper = Hyper(log_sigma=math.log(fc.stellar_gp_sigma) * jnp.ones(n_orders),
+                           log_alpha=jnp.zeros(n_orders),
+                           log_ell=math.log(fc.stellar_gp_length_kms) * jnp.ones(n_orders))
         self.beta = self.prior.beta_ref
         self.post: Optional[Posterior] = None
 

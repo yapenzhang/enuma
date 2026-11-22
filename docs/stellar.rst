@@ -288,8 +288,8 @@ with :math:`S = \mathrm{diag}(1/\sqrt{M_{jj}})`, and the results are mapped back
    \ln\det M = \ln\det \tilde{M} - 2 \sum_j \ln S_{jj}, \qquad
    [M^{-1}]_{jj} = S_{jj}^2\, [\tilde{M}^{-1}]_{jj}.
 
-This keeps the float32 Cholesky factorisation accurate, provided every product
-runs in full float32. On GPUs JAX defaults to TF32, which keeps about 3
+This keeps the Cholesky factorisation accurate, provided every product runs at
+full precision. On GPUs JAX defaults to TF32, which keeps about 3
 significant digits. With it the evidence is too noisy to optimise, and the
 factorisation can break down, so the template code asks for full precision as
 the forward model does.

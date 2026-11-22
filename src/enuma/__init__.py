@@ -17,7 +17,7 @@ template), ``enuma.io`` (loading + persistence), plus the top-level
 ``enuma.plotting``.
 """
 
-from enuma.backend import enable_compilation_cache, set_device, set_num_threads
+from enuma.backend import set_device, set_num_threads
 from enuma.io.data_loader import (
     load_fits_spectra,
     load_h5_spectra,
@@ -35,11 +35,16 @@ from enuma.inference.fit import (
 from enuma.inference.stellar import mask_order_overlaps
 from enuma.model.forward import forward_model, forward_model_batched
 from enuma.io.results import (
+    apply_saved_lines,
     apply_saved_profile_bases,
     generate_best_fit_spectrum,
     load_best_fit_params_json,
+    load_timeseries_sites_npz,
     save_best_fit_params_json,
     save_best_fit_spectrum_txt,
+    save_line_corrections_csv,
+    save_timeseries_model_npz,
+    save_timeseries_sites_npz,
 )
 from enuma.state import Layout, ModelConfig, ModelContext, ModelParameters
 from enuma.model.stellar import (
@@ -50,7 +55,6 @@ from enuma.model.stellar import (
 
 __all__ = [
     # High-level
-    "enable_compilation_cache",
     "set_device",
     "set_num_threads",
     "load_fits_spectra",
@@ -66,7 +70,12 @@ __all__ = [
     "save_best_fit_params_json",
     "load_best_fit_params_json",
     "apply_saved_profile_bases",
+    "apply_saved_lines",
+    "save_line_corrections_csv",
     "save_best_fit_spectrum_txt",
+    "save_timeseries_sites_npz",
+    "load_timeseries_sites_npz",
+    "save_timeseries_model_npz",
     "generate_best_fit_spectrum",
     # Stellar templates
     "fetch_phoenix_spectrum",

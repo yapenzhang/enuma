@@ -4,7 +4,9 @@
 convolution); ``setup`` assembles the precomputed ``ModelContext`` /
 ``ModelConfig`` it consumes; ``voigt``/``stellar`` are the Voigt-profile and
 stellar building blocks; ``opacity`` and ``profile`` load the reference data
-(opacity grids, atmosphere) the setup consumes.
+(opacity grids, atmosphere) the setup consumes. ``linelist`` tabulates the lines of the
+line list behind the opacity grids, once, and ``lines`` adds their corrections of
+strength, width and shift to the optical depth.
 """
 
 from enuma.model.forward import (
@@ -14,10 +16,13 @@ from enuma.model.forward import (
     forward_model,
     forward_model_batched,
     get_layer_properties,
+    corrected_wave,
     instrument_coeffs,
     legendre_polyval,
     telluric_only,
 )
+from enuma.model.linelist import build_line_table, check_species
+from enuma.model.lines import LineTables, line_optical_depth
 from enuma.model.opacity import OpacityGridInfo, get_opacities, load_pyrox_opacity
 from enuma.model.profile import (
     GP_KERNEL_CHOICES,
@@ -41,10 +46,15 @@ __all__ = [
     "get_layer_properties",
     "telluric_only",
     "instrument_coeffs",
+    "corrected_wave",
     "legendre_polyval",
     "LSF_PROFILE_CHOICES",
     "apply_custom_lsf",
     "apply_variable_lsf",
+    "build_line_table",
+    "check_species",
+    "LineTables",
+    "line_optical_depth",
     "OpacityGridInfo",
     "get_opacities",
     "load_pyrox_opacity",

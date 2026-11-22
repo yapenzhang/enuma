@@ -22,7 +22,7 @@ The loss falls at every iteration.
 The fit stops when a full Gauss-Newton step would lower the loss by less than
 ``tolerance``, i.e. when the Newton decrement ``½ ∇Lᵀ H⁻¹ ∇L`` falls below it (χ² by
 twice as much), or when a step predicted to gain less than ``tolerance`` fails to lower
-the loss at all: the loss is then at its float32 noise floor.
+the loss at all: the loss is then at its rounding noise floor.
 
 It is model-agnostic: the caller supplies ``Kᵀ S_ε⁻¹ K`` exposure by exposure, and the
 prior precisions and supports of the free sites, so the same runner serves the
@@ -32,7 +32,7 @@ single-exposure and time-series fits.
 import logging
 import time
 from functools import partial
-from typing import Callable, Dict, List, NamedTuple, Sequence, Tuple
+from typing import Callable, Dict, List, NamedTuple, Sequence, Tuple, Union
 
 import jax
 import jax.numpy as jnp
@@ -106,7 +106,8 @@ class _NormalEquations:
     coordinates so that every damping costs a few matrix products.
     """
 
-    def __init__(self, blocks: Sequence[Tuple[np.ndarray, np.ndarray]],
+    def __init__(self,
+                 blocks: Sequence[Tuple[np.ndarray, Union[np.ndarray, Callable[[], np.ndarray]]]],
                  prior_precision: np.ndarray, jacobian: np.ndarray):
         n = prior_precision.size
         self.D = prior_precision * jacobian ** 2
@@ -119,6 +120,8 @@ class _NormalEquations:
         self.H_ss = np.diag(self.D[self.shared])
         self.own: List[_Own] = []
         for index, KtSeK in blocks:
+            if callable(KtSeK):                          # computed now, dropped after use
+                KtSeK = KtSeK()
             KtSeK = jacobian[index][:, None] * KtSeK * jacobian[index][None, :]
             s = shared[index]
             rows = place[index[s]]
@@ -177,7 +180,8 @@ def run_map(model, model_kwargs: dict, *, init_values: Dict[str, jnp.ndarray],
     each free site, with the site's shape, and ``normal_equations(sites)`` the data term
     of the Gauss-Newton normal equations at the free-site values ``sites``: one
     ``(index, Kᵀ S_ε⁻¹ K)`` per exposure, ``index`` locating its elements in the flat
-    vector of the sites in ``init_values`` order
+    vector of the sites in ``init_values`` order, and ``Kᵀ S_ε⁻¹ K`` the matrix or a
+    function that returns it
     (:func:`~enuma.inference.profile_modes.gauss_newton_blocks`).
 
     The loss history holds the loss at the start and after every iteration, and the
@@ -195,11 +199,10 @@ def run_map(model, model_kwargs: dict, *, init_values: Dict[str, jnp.ndarray],
     static, inputs = _split_kwargs(model_kwargs)
 
     def unflat(u: np.ndarray) -> Dict[str, jnp.ndarray]:
-        return {k: jnp.asarray(np.asarray(u[spans[k]], np.float32).reshape(s))
-                for k, s in zip(names, shapes)}
+        return {k: jnp.asarray(u[spans[k]].reshape(s)) for k, s in zip(names, shapes)}
 
     def flat(tree) -> np.ndarray:
-        return np.concatenate([np.ravel(np.asarray(tree[k], np.float64)) for k in names])
+        return np.concatenate([np.ravel(tree[k]) for k in names])
 
     def evaluate(u):
         """The loss at ``u`` and its gradient in ``u``; the free sites' values ``x(u)``,
@@ -207,18 +210,18 @@ def run_map(model, model_kwargs: dict, *, init_values: Dict[str, jnp.ndarray],
         x, slope = unflat(u), np.ones(u.size)
         for name in bounded:
             x[name], dx = jax.jvp(transforms[name], (x[name],), (jnp.ones_like(x[name]),))
-            slope[spans[name]] = np.ravel(np.asarray(dx, np.float64))
+            slope[spans[name]] = np.ravel(dx)
         loss, grad = _loss_and_grad(x, inputs, model=model, static=static)
         return float(loss), flat(grad) * slope, x, slope
 
     precision = np.concatenate([
-        np.ravel(np.broadcast_to(np.asarray(prior_precision[name], np.float64),
-                                 np.shape(init_values[name]))) for name in init_values])
+        np.ravel(np.broadcast_to(prior_precision[name], np.shape(init_values[name])))
+        for name in init_values])
 
     def values(x) -> Dict[str, np.ndarray]:
         return {k: np.asarray(v) for k, v in x.items()}
 
-    u = flat({name: transforms[name].inv(jnp.asarray(init_values[name], jnp.float32))
+    u = flat({name: transforms[name].inv(jnp.asarray(init_values[name]))
               if name in bounded else init_values[name] for name in names})
     loss, g, x, slope = evaluate(u)
     if not (np.isfinite(loss) and np.all(np.isfinite(g))):
@@ -242,7 +245,7 @@ def run_map(model, model_kwargs: dict, *, init_values: Dict[str, jnp.ndarray],
         predicted = equations.predicted(g, step, damping)
         new_loss, new_g, new_x, new_slope = evaluate(u - step)
         if not new_loss < loss:                         # NaN included
-            if predicted < tolerance:                   # within the loss's float32 noise
+            if predicted < tolerance:                   # within the loss's rounding noise
                 stop = "converged to the noise of the loss"
                 break
             # The damping still lets the step overshoot: raise it from at least the

@@ -5,7 +5,7 @@
 """
 
 from dataclasses import dataclass
-from typing import Dict, NamedTuple, Tuple
+from typing import Dict, NamedTuple, Optional, Tuple
 
 import jax.numpy as jnp
 import numpy as np
@@ -50,12 +50,18 @@ class ModelParameters(NamedTuple):
     continuum_coeffs: jnp.ndarray            # (n_orders, n_cont_nodes)
     # Only used when ``ModelConfig.stellar_enabled``; otherwise pinned constants
     # the forward model ignores.
-    rv_systemic: jnp.ndarray = np.array(0.0, np.float32)  # scalar, km/s
-    vsini: jnp.ndarray = np.array(1.0, np.float32)        # scalar, km/s
+    rv_systemic: jnp.ndarray = np.array(0.0)  # scalar, km/s
+    vsini: jnp.ndarray = np.array(1.0)        # scalar, km/s
     # Only used when ``ModelConfig.lsf_profile == "voigt"``: the Lorentzian HWHM
     # of the LSF in units of its Gaussian sigma, as its absolute value (see
     # :func:`enuma.model.forward.lsf_gamma_ratio`); one value for all orders.
-    lsf_gamma_ratio: jnp.ndarray = np.array(0.01, np.float32)
+    lsf_gamma_ratio: jnp.ndarray = np.array(0.01)
+    # Per-line corrections of the line list, only used when
+    # ``ModelConfig.line_corrections``: one element per line of
+    # ``ModelContext.line_tables`` (:mod:`enuma.model.lines`).
+    line_log_strength: jnp.ndarray = np.zeros(0)   # (n_s,) ln(S / S_list)
+    line_log_width: jnp.ndarray = np.zeros(0)      # (n_w,) ln(γ / γ_list), collisional half-width
+    line_shift_kms: jnp.ndarray = np.zeros(0)      # (n_w,) line-centre shift (km/s, + to the red)
 
 
 # The structured leaf that fans out to per-species flat sites, and the flat-key
@@ -119,7 +125,7 @@ class ModelContext(NamedTuple):
     order_d_wave: jnp.ndarray       # (n_orders,) representative pixel spacing for LSF
 
     # Per-order resampling geometry in *offset* space (λ − order_ref_wave), 
-    # so that float32 is not a limiting factor.
+    # so that rounding the absolute wavelengths never limits the resampler.
     order_ref_wave: jnp.ndarray     # (n_orders,) per-order reference wavelength
     model_wave_off: jnp.ndarray     # (n_orders, order_size) model grid − ref
     obs_wave_off: jnp.ndarray       # (n_orders, n_pixels) obs grid − ref
@@ -143,23 +149,27 @@ class ModelContext(NamedTuple):
     baryrv: jnp.ndarray               # barycentric RV term (km/s)
 
     # Normalized Stellar template on the opacity grid
-    stellar_template: jnp.ndarray = np.zeros(1, np.float32)      # (len(model_wave),)
+    stellar_template: jnp.ndarray = np.zeros(1)      # (len(model_wave),)
     # The grid's representative per-pixel velocity step (km/s).
-    stellar_dv_kms: jnp.ndarray = np.array(0.0, np.float32)  # scalar, km/s/pixel
+    stellar_dv_kms: jnp.ndarray = np.array(0.0)  # scalar, km/s/pixel
 
     # Atmospheric winds (GDAS): horizontal components on the layer-centre grid
     # and the per-layer line-of-sight Doppler velocity used by the wind term.
     # ``wind_v_los`` is (n_layers,) for a single exposure, (N, n_layers) for a
     # night. ``model_dv_kms`` is the model grid's velocity step (uniform grid).
-    wind_u_centers: jnp.ndarray = np.zeros(1, np.float32)    # (n_layers,) m/s, eastward
-    wind_v_centers: jnp.ndarray = np.zeros(1, np.float32)    # (n_layers,) m/s, northward
-    wind_v_los: jnp.ndarray = np.zeros(1, np.float32)        # (n_layers,) or (N, n_layers) km/s
-    model_dv_kms: jnp.ndarray = np.array(0.0, np.float32)    # scalar, km/s per model sample
+    wind_u_centers: jnp.ndarray = np.zeros(1)    # (n_layers,) m/s, eastward
+    wind_v_centers: jnp.ndarray = np.zeros(1)    # (n_layers,) m/s, northward
+    wind_v_los: jnp.ndarray = np.zeros(1)        # (n_layers,) or (N, n_layers) km/s
+    model_dv_kms: jnp.ndarray = np.array(0.0)    # scalar, km/s per model sample
 
     # Empirical instrument LSF (``ModelConfig.lsf_profile == "custom"``): a fixed,
     # normalised kernel already resampled onto the model grid (odd length, centred).
     # The analytic gaussian/voigt profiles leave the default sentinel in place.
-    lsf_kernel: jnp.ndarray = np.zeros(1, np.float32)
+    lsf_kernel: jnp.ndarray = np.zeros(1)
+
+    # The lines whose strength, width or shift the fit corrects
+    # (:class:`enuma.model.lines.LineTables`), when ``ModelConfig.line_corrections``.
+    line_tables: Optional[tuple] = None
 
 
 class ModelConfig(NamedTuple):
@@ -190,3 +200,6 @@ class ModelConfig(NamedTuple):
     # Per-layer atmospheric wind Doppler shift (first-order). Static so it gates
     # the forward-model branch at trace time; off => bit-identical to no-wind.
     wind_enabled: bool = False
+    # Per-line corrections of the line list, added beside the opacity grids. Static so
+    # it gates the forward-model branch at trace time; off => bit-identical to before.
+    line_corrections: bool = False

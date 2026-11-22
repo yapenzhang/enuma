@@ -3,7 +3,11 @@ from typing import Optional, Tuple
 
 __all__ = [
     "FitConfig",
+    "LAYER_CENTRE_CHOICES",
 ]
+
+#: Where a layer's pressure and temperature are taken (``FitConfig.layer_centre``).
+LAYER_CENTRE_CHOICES = ("mean_pressure", "mid_altitude")
 
 
 @dataclass(frozen=True)
@@ -32,6 +36,8 @@ class FitConfig:
       rotation.
     * **Learned stellar template**: ``stellar_model="gp"`` and its ``stellar_*``
       knobs, which learn the stellar spectrum from the data.
+    * **Line corrections**: the ``fit_line_*`` toggles and ``line_*`` knobs, which
+      correct the strength, width and position of single lines of the line list.
 
     Names are case-insensitive (canonicalised to lower case), and sequences are
     converted to tuples on construction.
@@ -129,6 +135,12 @@ class FitConfig:
     #: Power-law exponent of the altitude sampling; > 1 packs layers near the
     #: surface, where most of the absorbing mass sits.
     z_sampling_exponent: float = 2.0
+    #: Where a layer's pressure, temperature and mixing ratios are taken:
+    #: ``"mean_pressure"``, at its column-weighted mean pressure, the mean of its
+    #: boundary pressures, which the far wings of the pressure-broadened lines (∝ P)
+    #: integrate exactly; or ``"mid_altitude"``, half-way up the layer. The first halves
+    #: the error of the layer sum at a given ``n_layers``.
+    layer_centre: str = "mean_pressure"
 
     # ---- Instrument LSF ----
     #: Initial guess and prior mean of the resolving power, in units of 1e5
@@ -242,6 +254,45 @@ class FitConfig:
     #: below this; ``0`` always runs ``stellar_em_iterations`` rounds.
     stellar_em_tol: float = 0.0
 
+    # ---- Per-line corrections of the line list ----
+    #: Fit a strength correction ``ln(S / S_list)`` for every line of the line tables
+    #: that is strong enough (``line_strength_tau_min``) and that the spectrum measures
+    #: (``line_min_singular_value``). The tables are built once, with
+    #: ``enuma build-lines``.
+    fit_line_strengths: bool = False
+    #: Fit a correction ``ln(γ / γ_list)`` of the collisional half-width of the strong
+    #: lines (``line_width_tau_min``).
+    fit_line_widths: bool = False
+    #: Fit a shift of the line centre (km/s, positive towards longer wavelengths) of
+    #: the same lines; it stands for an error of the line position or of its pressure
+    #: shift.
+    fit_line_shifts: bool = False
+    #: Line-table directory. ``None`` uses ``$ENUMA_DATA_DIR/lines``, else
+    #: ``data/lines`` in the repository.
+    line_dir: Optional[str] = None
+    #: A line gets a strength correction when its peak optical depth through the
+    #: reference column of the line tables reaches this.
+    line_strength_tau_min: float = 0.05
+    #: A line gets a width and a shift correction when its peak optical depth reaches
+    #: this: only the wings of a strong line show its width.
+    line_width_tau_min: float = 1.0
+    #: Fit only the line corrections the spectrum measures: those that change it, when
+    #: moved by their prior σ, by at least this many times its noise, summed in
+    #: quadrature over the pixels (1: measured at least as well as the prior knows
+    #: them; the rule of ``profile_min_singular_value``). The other lines stay as
+    #: listed. ``None`` fits every line that is strong enough.
+    line_min_singular_value: Optional[float] = 1.0
+    #: Cap on the number of line corrections of a fit, the best measured ones first:
+    #: the memory and the time of a fit grow with their number.
+    line_max_parameters: int = 3000
+    #: Multiplies the prior σ of every line correction (those of the line tables).
+    line_prior_scale: float = 1.0
+
+    @property
+    def line_corrections(self) -> bool:
+        """Whether the fit corrects any line of the line list."""
+        return self.fit_line_strengths or self.fit_line_widths or self.fit_line_shifts
+
     def __post_init__(self):
         """Canonicalise (lower-case names, tuple-convert sequences) and validate the
         config-only invariants in place, so every ``FitConfig`` is canonical once
@@ -300,3 +351,20 @@ class FitConfig:
             raise ValueError(f"convergence_tol must be positive; got {self.convergence_tol}.")
         if self.profile_min_singular_value is not None and self.profile_min_singular_value < 0:
             raise ValueError("profile_min_singular_value must be non-negative or None.")
+        if self.line_min_singular_value is not None and self.line_min_singular_value < 0:
+            raise ValueError("line_min_singular_value must be non-negative or None.")
+        for name in ("line_strength_tau_min", "line_width_tau_min"):
+            if getattr(self, name) < 0:
+                raise ValueError(f"{name} must be non-negative; got {getattr(self, name)}.")
+        if self.line_prior_scale <= 0:
+            raise ValueError(f"line_prior_scale must be positive; got {self.line_prior_scale}.")
+        if self.line_max_parameters < 1:
+            raise ValueError(f"line_max_parameters must be >= 1; got {self.line_max_parameters}.")
+        if self.line_corrections and self.wind_enabled:
+            raise NotImplementedError("Line corrections are not supported with wind_enabled.")
+        if self.line_corrections and self.fit_windows:
+            raise NotImplementedError("Line corrections are not supported with fit_windows.")
+        _set(self, "layer_centre", self.layer_centre.lower())
+        if self.layer_centre not in LAYER_CENTRE_CHOICES:
+            raise ValueError(f"Unknown layer_centre {self.layer_centre!r}. "
+                             f"Choices: {LAYER_CENTRE_CHOICES}.")

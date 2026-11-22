@@ -7,11 +7,13 @@ import numpy as np
 from enuma.config import FitConfig
 from enuma.constants import C_KMS
 from enuma.model.forward import LSF_PROFILE_CHOICES
+from enuma.model.lines import build_line_tables, load_line_pool
 from enuma.model.opacity import get_opacities
 from enuma.model.profile import (
     build_altitude_grid,
     build_profile_priors,
     build_reference_atmosphere,
+    mean_pressure_centres,
 )
 from enuma.model.stellar import build_stellar_from_config
 from enuma.observation import Observation
@@ -43,8 +45,8 @@ def _order_metadata(model_wave, obs_wave) -> _OrderMeta:
     """Per-order chunk size, start index, pixel spacing, and wavelength offsets.
     Precomputed once so the jitted forward model carries no searchsorted work.
     """
-    model_wave_np = np.asarray(model_wave, dtype=np.float64)
-    obs_wave_np = np.asarray(obs_wave, dtype=np.float64)
+    model_wave_np = np.asarray(model_wave)
+    obs_wave_np = np.asarray(obs_wave)
 
     obs_len = obs_wave_np[:, -1] - obs_wave_np[:, 0]
     obs_center = (obs_wave_np[:, -1] + obs_wave_np[:, 0]) / 2.0
@@ -58,23 +60,23 @@ def _order_metadata(model_wave, obs_wave) -> _OrderMeta:
 
     order_d_wave = np.array([
         np.median(np.diff(model_wave_np[s: s + order_size])) for s in order_start_idx
-    ], dtype=np.float32)
+    ])
 
-    # Per-order model chunk (float64) and its midpoint reference. The model and
-    # obs grids are both stored as offsets from this same reference so the
-    # resampler's coordinates (edges, bin offsets, the cumulative integral's
-    # abscissa) stay near zero where float32 has full relative precision.
+    # Per-order model chunk and its midpoint reference. The model and obs grids are
+    # both stored as offsets from this same reference so the resampler's coordinates
+    # (edges, bin offsets, the cumulative integral's abscissa) stay near zero, where
+    # rounding them costs the least.
     model_chunks = np.stack([model_wave_np[s: s + order_size] for s in order_start_idx])
     order_ref_wave = 0.5 * (model_chunks[:, 0] + model_chunks[:, -1])
-    model_wave_off = (model_chunks - order_ref_wave[:, None]).astype(np.float32)
-    obs_wave_off = (obs_wave_np - order_ref_wave[:, None]).astype(np.float32)
+    model_wave_off = model_chunks - order_ref_wave[:, None]
+    obs_wave_off = obs_wave_np - order_ref_wave[:, None]
 
     # Per-order [-1, 1] coordinate for the wave-shift polynomial.
     obs_centered = obs_wave_np - obs_wave_np.mean(axis=1, keepdims=True)
-    obs_wave_norm = (obs_centered / np.abs(obs_centered).max(axis=1, keepdims=True)).astype(np.float32)
+    obs_wave_norm = obs_centered / np.abs(obs_centered).max(axis=1, keepdims=True)
 
     d = np.diff(obs_wave_np, axis=1)
-    obs_d_wave = np.concatenate([d, d[:, -1:]], axis=1).astype(np.float32)
+    obs_d_wave = np.concatenate([d, d[:, -1:]], axis=1)
 
     return _OrderMeta(
         order_size=order_size,
@@ -82,7 +84,7 @@ def _order_metadata(model_wave, obs_wave) -> _OrderMeta:
         order_d_wave=order_d_wave,
         obs_wave_norm=obs_wave_norm,
         obs_d_wave=obs_d_wave,
-        order_ref_wave=order_ref_wave.astype(np.float32),
+        order_ref_wave=order_ref_wave,
         model_wave_off=model_wave_off,
         obs_wave_off=obs_wave_off,
     )
@@ -136,7 +138,7 @@ def _bspline_basis(x, knots, degree: int) -> np.ndarray:
     """The B-spline basis of ``degree`` on ``knots`` at the points ``x``, ``(len(x),
     len(knots) - degree - 1)``, by the Cox-de Boor recursion: what
     ``scipy.interpolate.BSpline.design_matrix`` gives, without importing scipy's
-    interpolate package, slow to import."""
+    interpolate package."""
     t, x = np.asarray(knots, float), np.asarray(x, float)
     # Degree 0: the knot span holding each point; the last point closes the last non-empty span.
     basis = ((t[:-1] <= x[:, None]) & (x[:, None] < t[1:])).astype(float)
@@ -158,7 +160,7 @@ def _load_lsf_kernel(path: str, model_dv_kms: float) -> np.ndarray:
     (``model_dv_kms``), so the kernel maps onto integer model-grid offsets exactly.
     The result is centred at zero offset, odd-length, and normalised to unit sum.
     """
-    raw = np.loadtxt(path, comments="#", dtype=np.float64)
+    raw = np.loadtxt(path, comments="#")
     if raw.ndim != 2 or raw.shape[1] < 2:
         raise ValueError(f"LSF kernel file {path!r} must have two columns and multiple "
                          "rows (velocity[km/s], amplitude).")
@@ -174,7 +176,7 @@ def _load_lsf_kernel(path: str, model_dv_kms: float) -> np.ndarray:
     if not np.isfinite(total) or total <= 0.0:
         raise ValueError(f"LSF kernel from {path!r} sums to {total}; expected a "
                          "positive profile spanning the velocity grid.")
-    return np.asarray(kernel / total, dtype=np.float32)
+    return kernel / total
 
 
 def _airmass(observation: Observation, n_exp: int) -> np.ndarray:
@@ -184,11 +186,11 @@ def _airmass(observation: Observation, n_exp: int) -> np.ndarray:
         if observation.airmass is None:
             raise ValueError("A night needs the airmass of every exposure "
                              "(Observation.airmass, shape (N,)).")
-        return np.asarray(observation.airmass, dtype=np.float32)
+        return np.asarray(observation.airmass)
     if observation.airmass is None:
         logger.warning("No airmass in the observation; using 1.0.")
-        return np.array([1.0], np.float32)
-    return np.array([float(observation.airmass)], np.float32)
+        return np.array([1.0])
+    return np.array([float(observation.airmass)])
 
 
 def setup_model(fit_config: FitConfig, obs_wave, observation: Observation, *,
@@ -220,8 +222,7 @@ def setup_model(fit_config: FitConfig, obs_wave, observation: Observation, *,
             "(e.g. load_fits_spectra(..., observatory='paranal')) to a site name astropy can "
             "resolve, an EarthLocation, or (lat_deg, lon_deg, alt_m).")
 
-    # Keep the obs_wave in float64 into setup, downcasted to float32 only once it lands on device.
-    obs_wave = np.asarray(obs_wave, dtype=np.float64)
+    obs_wave = np.asarray(obs_wave)
     if opacities is None:
         opacity_grids, model_wave = load_opacities(fc, obs_wave)
     else:
@@ -234,22 +235,22 @@ def setup_model(fit_config: FitConfig, obs_wave, observation: Observation, *,
     order_size = meta.order_size
 
     z_boundaries, z_centers = build_altitude_grid(fc, site.alt_m)
+    if fc.layer_centre == "mean_pressure":
+        z_centers = mean_pressure_centres(fc, z_boundaries, observation)
     t_ref_centers, p_ref_centers, p_ref_boundaries, vmr_ref_centers, winds = build_reference_atmosphere(
         fc, z_centers, z_boundaries, observation)
-    temp_prior_chol, h2o_prior_chol = (
-        np.asarray(s, dtype=np.float32)
-        for s in build_profile_priors(fc, z_centers, t_ref_centers))
+    temp_prior_chol, h2o_prior_chol = build_profile_priors(fc, z_centers, t_ref_centers)
 
     # Model grid velocity step (the opacity grid is uniform in velocity) and the
     # GDAS winds on the layer grid (zeros when winds are unavailable).
-    model_dv_kms = float(np.median(np.diff(np.log(np.asarray(model_wave, dtype=np.float64)))) * C_KMS)
+    model_dv_kms = float(np.median(np.diff(np.log(model_wave))) * C_KMS)
     wind_u_centers, wind_v_centers = (
         winds if winds is not None else (np.zeros_like(z_centers), np.zeros_like(z_centers)))
 
     # Empirical LSF: resample the measured kernel onto the (velocity-uniform) model
     # grid once; the analytic profiles leave the sentinel in place.
     lsf_kernel = (_load_lsf_kernel(fc.lsf_kernel_file, model_dv_kms)
-                  if fc.lsf_profile == "custom" else np.zeros(1, np.float32))
+                  if fc.lsf_profile == "custom" else np.zeros(1))
 
     # Continuum basis: clamped cubic B-splines on per-pixel x in [0, 1], one per weight
     # (FitConfig keeps continuum_n_nodes >= 4).
@@ -257,6 +258,24 @@ def setup_model(fit_config: FitConfig, obs_wave, observation: Observation, *,
     cont_bspline_matrix = _bspline_basis(np.linspace(0.0, 1.0, obs_wave.shape[1]), knots, 3)
 
     stellar_template, stellar_dv_kms = build_stellar_from_config(fc, model_wave, fc.cache_dir)
+
+    # The lines the fit may correct: those of the line tables on the model grid that are
+    # strong enough; the lines with a width and a shift are computed in every layer. The
+    # fit then keeps the corrections the data measure (enuma.inference.lines.select_lines).
+    line_tables = None
+    if fc.line_corrections:
+        fits_shape = fc.fit_line_widths or fc.fit_line_shifts
+        thresholds = ([fc.line_strength_tau_min] if fc.fit_line_strengths else []) + (
+            [fc.line_width_tau_min] if fits_shape else [])
+        # The species by sorted name, as forward._optical_depth stacks their columns.
+        pool = load_line_pool(sorted(opacity_grids), model_wave, line_dir=fc.line_dir,
+                              opacity_dir=fc.opacity_dir, tau_min=min(thresholds))
+        none = np.zeros(0, np.int64)
+        line_tables = build_line_tables(
+            pool,
+            np.flatnonzero(pool.tau_peak >= fc.line_strength_tau_min) if fc.fit_line_strengths else none,
+            np.flatnonzero(pool.tau_peak >= fc.line_width_tau_min) if fits_shape else none,
+            model_wave, p_ref_centers, fc.line_prior_scale)
 
     # The per-exposure terms. A night always carries its barycentric RV: the learned
     # template of fit_nights is shifted by it with stellar_enabled off.
@@ -266,39 +285,38 @@ def setup_model(fit_config: FitConfig, obs_wave, observation: Observation, *,
     wind_v_los = (observation.wind_los_kms(wind_u_centers, wind_v_centers, n_exp)
                   if fc.wind_enabled else np.zeros_like(z_centers))
 
-    # Every array in float32 (the order starts int32), the two velocity steps weakly
-    # typed scalars, as Python floats put on the device.
-    f32 = lambda a: np.asarray(a, dtype=np.float32)
-    context = ModelContext(opacity_grids=opacity_grids, **jax.device_put(dict(
-        z_boundaries=f32(z_boundaries),
-        z_centers=f32(z_centers),
-        t_ref_centers=f32(t_ref_centers),
-        p_ref_centers=f32(p_ref_centers),
-        p_ref_boundaries=f32(p_ref_boundaries),
-        vmr_ref_centers={s: f32(v) for s, v in vmr_ref_centers.items()},
-        model_wave=f32(model_wave),
-        obs_wave=f32(obs_wave),
+    # Every array in float64 (the order starts int32, the opacity grids float32), the
+    # two velocity steps weakly typed scalars, as Python floats put on the device.
+    context = ModelContext(opacity_grids=opacity_grids, line_tables=line_tables, **jax.device_put(dict(
+        z_boundaries=z_boundaries,
+        z_centers=z_centers,
+        t_ref_centers=t_ref_centers,
+        p_ref_centers=p_ref_centers,
+        p_ref_boundaries=p_ref_boundaries,
+        vmr_ref_centers=vmr_ref_centers,
+        model_wave=model_wave,
+        obs_wave=obs_wave,
         obs_wave_norm=meta.obs_wave_norm,
         obs_d_wave=meta.obs_d_wave,
         order_start_idx=np.asarray(meta.order_start_idx, dtype=np.int32),
-        order_d_wave=f32(meta.order_d_wave),
-        order_ref_wave=f32(meta.order_ref_wave),
-        model_wave_off=f32(meta.model_wave_off),
-        obs_wave_off=f32(meta.obs_wave_off),
+        order_d_wave=meta.order_d_wave,
+        order_ref_wave=meta.order_ref_wave,
+        model_wave_off=meta.model_wave_off,
+        obs_wave_off=meta.obs_wave_off,
         temp_basis=temp_prior_chol,
         h2o_basis=h2o_prior_chol,
-        temp_latent_sd=np.ones(temp_prior_chol.shape[1], dtype=np.float32),
-        h2o_latent_sd=np.ones(h2o_prior_chol.shape[1], dtype=np.float32),
+        temp_latent_sd=np.ones(temp_prior_chol.shape[1]),
+        h2o_latent_sd=np.ones(h2o_prior_chol.shape[1]),
         temp_prior_chol=temp_prior_chol,
         h2o_prior_chol=h2o_prior_chol,
-        cont_bspline_matrix=f32(cont_bspline_matrix),
+        cont_bspline_matrix=cont_bspline_matrix,
         airmass=airmass,
-        baryrv=f32(baryrv),
-        stellar_template=f32(stellar_template),
+        baryrv=baryrv,
+        stellar_template=stellar_template,
         stellar_dv_kms=float(stellar_dv_kms),
-        wind_u_centers=f32(wind_u_centers),
-        wind_v_centers=f32(wind_v_centers),
-        wind_v_los=f32(wind_v_los),
+        wind_u_centers=wind_u_centers,
+        wind_v_centers=wind_v_centers,
+        wind_v_los=wind_v_los,
         model_dv_kms=model_dv_kms,
         lsf_kernel=lsf_kernel,
     )))
@@ -319,5 +337,6 @@ def setup_model(fit_config: FitConfig, obs_wave, observation: Observation, *,
         stellar_rv_init=float(fc.rv_kms) if fc.stellar_enabled else 0.0,
         stellar_vsini_init=float(fc.vsini),
         wind_enabled=bool(fc.wind_enabled),
+        line_corrections=line_tables is not None,
     )
     return context, config

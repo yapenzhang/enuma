@@ -10,7 +10,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
-from enuma import FitConfig, enable_compilation_cache, fit_spectrum, load_fits_spectra
+from enuma import FitConfig, fit_spectrum, load_fits_spectra
 from enuma.cli import _setup_logging
 
 _DATA_DIR = pathlib.Path(__file__).resolve().parent.parent / "tests"
@@ -21,7 +21,6 @@ _DATA_DIR = pathlib.Path(__file__).resolve().parent.parent / "tests"
 
 def main() -> int:
     _setup_logging(1)
-    enable_compilation_cache()      # later runs load the compiled programs instead of compiling them
     out = pathlib.Path("bench_fit_out")
     out.mkdir(parents=True, exist_ok=True)
 
@@ -33,13 +32,13 @@ def main() -> int:
         fit_temperature=True,
         fit_wave_solution=True,
         resolution=0.6,
+        # fit_line_strengths=True,
     )
     result = fit_spectrum(
         data, fit_config,
-        save_params_json_path=str(out / "best_fit.json"),
-        save_spectrum_txt_path=str(out / "best_fit.txt"),
+        output_dir=str(out)
     )
-    result.plot(str(out))
+    # result.plot()
     print(f"final ELBO loss = {result.losses[-1]:.1f}; outputs written to {out.resolve()}/")
     return 0
 

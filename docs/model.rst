@@ -29,6 +29,20 @@ Opacities
    :no-inheritance-diagram:
 
 
+Line list and line tables
+-------------------------
+
+.. automodapi:: enuma.model.linelist
+   :no-inheritance-diagram:
+
+
+Line-list corrections
+---------------------
+
+.. automodapi:: enuma.model.lines
+   :no-inheritance-diagram:
+
+
 Reference atmosphere & GP priors
 --------------------------------
 

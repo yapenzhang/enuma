@@ -1,9 +1,10 @@
 """Command-line interface for enuma.
 
 Subcommands:
-    fit    Run a multi-order fit on a FITS spectrum.
-    plot   Regenerate diagnostic plots from a saved best-fit JSON.
-    bench  Time forward_model on the input spectrum.
+    fit          Run a multi-order fit on a FITS spectrum.
+    plot         Regenerate diagnostic plots from a saved best-fit JSON.
+    bench        Time forward_model on the input spectrum.
+    build-lines  Tabulate the lines of the line list for per-line corrections (once).
 
 Configuration: command-line flags override values from an optional YAML file
 whose keys mirror `FitConfig` fields, plus the `Observation` fields (e.g.
@@ -27,6 +28,7 @@ __all__ = [
     "cmd_fit",
     "cmd_plot",
     "cmd_bench",
+    "cmd_build_lines",
     "build_parser",
     "main",
 ]
@@ -191,14 +193,7 @@ def cmd_fit(args: argparse.Namespace) -> int:
     data = _load_spectrum(args, observation)
 
     out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    result = fit_spectrum(
-        data, fit_config,
-        save_params_json_path=str(out_dir / "best_fit.json"),
-        save_spectrum_txt_path=str(out_dir / "best_fit.txt"),
-    )
-    result.plot(str(out_dir))
+    fit_spectrum(data, fit_config, output_dir=str(out_dir))   # writes the files and plots
     logger.info("Fit artefacts written to %s", out_dir.resolve())
     return 0
 
@@ -207,7 +202,8 @@ def cmd_plot(args: argparse.Namespace) -> int:
     """Regenerate plots from a saved best-fit JSON + the original FITS."""
     import jax.numpy as jnp
 
-    from enuma import FitResult, apply_saved_profile_bases, load_best_fit_params_json, setup_model
+    from enuma import (FitResult, apply_saved_lines, apply_saved_profile_bases,
+                       load_best_fit_params_json, setup_model)
     from enuma.inference.fit import likelihood_mask
     from enuma.inference.sites import dry_species_of
     from enuma.state import params_to_sites
@@ -216,6 +212,7 @@ def cmd_plot(args: argparse.Namespace) -> int:
     data = _load_spectrum(args, observation)
     context, config = setup_model(fit_config, data["wave"], data["observation"])
     context = apply_saved_profile_bases(context, args.params)
+    context, config = apply_saved_lines(context, config, args.params)
     optimized = load_best_fit_params_json(args.params, species=fit_config.species)
     dry_species = dry_species_of(context, tuple(fit_config.species))
 
@@ -259,6 +256,45 @@ def cmd_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+def _pair(text: str, flag: str) -> tuple:
+    """``MIN,MAX`` as two floats."""
+    parts = text.split(",")
+    if len(parts) != 2:
+        raise SystemExit(f"{flag} expects MIN,MAX; got '{text}'.")
+    return float(parts[0]), float(parts[1])
+
+
+def cmd_build_lines(args: argparse.Namespace) -> int:
+    """Write the line table of every species (:func:`enuma.model.linelist.build_line_table`),
+    after checking, with ``--check``, that the line list reproduces the opacity grid."""
+    from enuma.model.linelist import build_line_table, check_species
+
+    wave_range = _pair(args.wave_range, "--wave-range") if args.wave_range else None
+    for species in args.species.lower().split(","):
+        if args.check:
+            for window in args.check:
+                lo, hi = _pair(window, "--check")
+                result = check_species(species, args.input_dir, [(lo, hi)],
+                                       opacity_dir=args.opacity_dir, par_file=args.par_file)[0]
+                print(f"{species} {lo:g}-{hi:g} nm: largest log10 difference "
+                      f"{result['max_abs']:.2e}; {100 * result['frac_exact']:.3f}% of "
+                      f"{result['values']} values exact, "
+                      f"{100 * result['frac_step']:.3f}% within a rounding step")
+                if result["values"] and result["frac_step"] < 0.999:
+                    raise SystemExit(f"The line list does not reproduce the opacity grid of "
+                                     f"{species}; no table written.")
+        try:
+            path = build_line_table(species, args.input_dir, opacity_dir=args.opacity_dir,
+                                    line_dir=args.line_dir, par_file=args.par_file,
+                                    tau_min=args.tau_min, wave_range_nm=wave_range,
+                                    z_ref_km=args.z_ref_km)
+        except LookupError as exc:                  # no line strong enough
+            print(f"{species}: skipped ({exc})")
+            continue
+        print(f"{species}: {path} ({path.stat().st_size / 1e6:.1f} MB)")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="enuma", description="JAX-based telluric forward-model fitter.")
     parser.add_argument("-v", "--verbose", action="count", default=0,
@@ -282,14 +318,33 @@ def build_parser() -> argparse.ArgumentParser:
     bench_p.add_argument("--iters", type=int, default=50, help="Forward-model iterations.")
     bench_p.set_defaults(func=cmd_bench)
 
+    lines_p = sub.add_parser(
+        "build-lines", help="Tabulate the lines of the line list for per-line corrections.")
+    lines_p.add_argument("--input-dir", required=True,
+                         help="Directory of the line list: the hitran_numbering_atm_*.par "
+                              "file, molparam.csv and the partition sums q<id>.txt.")
+    lines_p.add_argument("--par-file", help="Name of the .par file, if input-dir holds several.")
+    lines_p.add_argument("--species", default="h2o,co2,ch4,n2o,co,o3,o2",
+                         help="Comma-separated species (default: %(default)s).")
+    lines_p.add_argument("--tau-min", type=float, default=0.05,
+                         help="Keep the lines whose peak optical depth through the reference "
+                              "column reaches this (default: %(default)s).")
+    lines_p.add_argument("--z-ref-km", type=float, default=2.0,
+                         help="Bottom of the reference column (default: %(default)s km).")
+    lines_p.add_argument("--wave-range", help="MIN,MAX nm: only the lines within it.")
+    lines_p.add_argument("--opacity-dir", help="Opacity-grid directory (default: the data directory's).")
+    lines_p.add_argument("--line-dir", help="Where the tables go (default: lines/ of the data directory).")
+    lines_p.add_argument("--check", action="append", metavar="MIN,MAX",
+                         help="First recompute the opacity grid over this window (nm) from the "
+                              "line list and compare; repeat for several windows.")
+    lines_p.set_defaults(func=cmd_build_lines)
+
     return parser
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     _setup_logging(args.verbose)
-    from enuma import enable_compilation_cache
-    enable_compilation_cache()            # later runs load the compiled programs
     if args.threads:
         from enuma import set_num_threads
         set_num_threads(args.threads)

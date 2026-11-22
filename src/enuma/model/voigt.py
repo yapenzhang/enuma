@@ -1,6 +1,7 @@
 """Humliček (1982) cpf12 Voigt profile.
 
-JAX-differentiable. ~1e-6 relative accuracy in float32.
+JAX-differentiable. The error is the approximation's, the same in float32 and float64:
+~1e-6 for a ≥ 1, up to ~6e-5 (absolute) for a ≤ 0.1.
 Provides `voigt_profile(nu, nu0, sigmaD, gammaL)` plus
 the underlying `hjert(x, a)` Hjerting function with custom JVP rules.
 """
@@ -141,7 +142,7 @@ def hjert(x, a):
     """Voigt-Hjerting function  H(x, a) = Re[w(x + i·a)].
 
     Humlíček (1982) cpf12 rational approximation.
-    Fully vectorized, no vmap.  ~10⁻⁶ relative accuracy (float32).
+    Fully vectorized, no vmap. Error ~10⁻⁶ for a ≥ 1, up to ~6·10⁻⁵ for a ≤ 0.1.
     """
     re, _ = _wofz_humlicek(x, a)
     return re

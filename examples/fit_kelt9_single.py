@@ -4,7 +4,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
-from enuma import FitConfig, enable_compilation_cache, fit_spectrum
+from enuma import FitConfig, fit_spectrum
 from enuma.io.data_loader import load_h5_spectra
 
 # --- settings ---
@@ -17,7 +17,6 @@ LOG_LEVEL = logging.INFO
 
 
 def main() -> int:
-    enable_compilation_cache()      # later runs load the compiled programs instead of compiling them
     logging.basicConfig(level=LOG_LEVEL, format="%(levelname)s %(name)s %(message)s")
     out = pathlib.Path(OUT_DIR)
     out.mkdir(parents=True, exist_ok=True)
@@ -60,15 +59,12 @@ def main() -> int:
         fit_wave_solution=True,
         reference_profile_source="gdas",
         fit_windows=((688,690), (720,725), (755, 770), (815,820),),
-        # opacity_dir = '/Users/yapzhang/Projects/telluric_jax/data/opacities_Toon/',
     )
 
     result = fit_spectrum(
         data, fit_config,
-        save_params_json_path=str(out / "best_fit.json"),
-        save_spectrum_txt_path=str(out / "best_fit.txt"),
+        output_dir=str(out)
     )
-    result.plot(str(out))
     print(f"final ELBO loss = {result.losses[-1]:.1f}; outputs written to {out.resolve()}/")
     return 0
 

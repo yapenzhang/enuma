@@ -16,6 +16,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from enuma.model.forward import (
+    corrected_wave,
     expand_tp_profiles,
     forward_model_batched,
     instrument_coeffs,
@@ -38,6 +39,14 @@ logger = logging.getLogger("enuma.plotting.timeseries")
 
 
 
+def night_wave(result) -> np.ndarray:
+    """``(O, P)`` wavelengths (nm) of a night's pixels under the fitted wavelength
+    solution (:func:`~enuma.model.forward.corrected_wave`), averaged over the exposures
+    when it is fitted per exposure: the axis of the plots of night-mean quantities."""
+    wave = corrected_wave(result.params, result.context, result.config)
+    return wave.mean(axis=0) if wave.ndim == 3 else wave
+
+
 def plot_timeseries_residuals(result, output_path="timeseries_residuals.pdf",
                                 ):
     """Residual diagnostic for a multi-exposure (time-series) fit.
@@ -53,7 +62,7 @@ def plot_timeseries_residuals(result, output_path="timeseries_residuals.pdf",
     The ``order`` argument is retained for compatibility but ignored; all orders
     are plotted.
     """
-    wave = np.asarray(result.data["wave"])               # (O, P)
+    wave = night_wave(result)                            # (O, P)
     obs = np.asarray(result.data["flux"])                # (N, O, P)
     msk = np.asarray(jax.device_get(result.obs_mask)).astype(bool)  # (N, O, P)
     full = np.asarray(jax.device_get(forward_model_batched(

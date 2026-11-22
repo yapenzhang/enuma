@@ -20,6 +20,7 @@ from enuma.state import (
 __all__ = [
     "Param",
     "PER_ORDER_SITES",
+    "LINE_SITES",
     "resolve_fit_species",
     "dry_species_of",
     "iter_sites",
@@ -48,13 +49,13 @@ class Param:
         in NumPy: the distribution's ``variance`` would compile JAX ops for every shape."""
         prior = self.prior(context, config, layout)
         base = getattr(prior, "base_dist", prior)
-        return np.asarray(base.loc, np.float64), np.asarray(base.scale, np.float64)
+        return np.asarray(base.loc), np.asarray(base.scale)
 
 
 def _filled(value, shape) -> jnp.ndarray:
-    """A float32 array of ``shape`` filled with ``value`` (broadcast), built by NumPy and
-    moved to the device: ``jnp.zeros`` and the like compile an op for every new shape."""
-    return jnp.asarray(np.broadcast_to(np.asarray(value, np.float32), shape))
+    """An array of ``shape`` filled with ``value`` (broadcast), built by NumPy and moved
+    to the device: ``jnp.zeros`` and the like compile an op for every new shape."""
+    return jnp.asarray(np.broadcast_to(value, shape))
 
 
 def resolve_fit_species(fit_config: FitConfig) -> Tuple[str, ...]:
@@ -86,7 +87,7 @@ _RESOLUTION = Param(
         resolution_loc(cfg),
         L.lead("resolution_coeffs") + (c.obs_wave.shape[0], cfg.n_resolution_coeffs)),
     prior=lambda c, cfg, L: dist.Normal(
-        resolution_loc(cfg), np.asarray(cfg.resolution_prior, np.float32)).expand(
+        resolution_loc(cfg), np.asarray(cfg.resolution_prior)).expand(
         list(L.lead("resolution_coeffs") + (c.obs_wave.shape[0], cfg.n_resolution_coeffs))),
     is_free=lambda f: f.fit_resolution,
     per_order=True,
@@ -106,7 +107,7 @@ _LSF_GAMMA = Param(
 _WAVE = Param(
     "wave_coeffs",
     init=lambda c, cfg, L: _filled(0.0, L.lead("wave_coeffs") + (c.obs_wave.shape[0], cfg.n_wave_coeffs)),
-    prior=lambda c, cfg, L: dist.Normal(0.0, np.asarray(cfg.wave_prior_pix, np.float32)).expand(
+    prior=lambda c, cfg, L: dist.Normal(0.0, np.asarray(cfg.wave_prior_pix)).expand(
         list(L.lead("wave_coeffs") + (c.obs_wave.shape[0], cfg.n_wave_coeffs))),
     is_free=lambda f: f.fit_wave_solution,
     per_order=True,
@@ -145,6 +146,28 @@ _VSINI = Param(
 )
 
 
+# Per-line corrections of the line list (:mod:`enuma.model.lines`): one element per
+# corrected line of ``context.line_tables``, with the line's own prior σ, shared by
+# every exposure of a night. Without line tables the sites are empty.
+def _line_site(name: str, sigma: str, is_free) -> Param:
+    def scale(c):
+        return np.zeros(0) if c.line_tables is None else getattr(c.line_tables, sigma)
+
+    return Param(
+        name,
+        init=lambda c, cfg, L: _filled(0.0, np.shape(scale(c))),
+        prior=lambda c, cfg, L: dist.Normal(0.0, scale(c)),
+        is_free=is_free,
+    )
+
+
+_LINE_STRENGTH = _line_site("line_log_strength", "prior_strength", lambda f: f.fit_line_strengths)
+_LINE_WIDTH = _line_site("line_log_width", "prior_width", lambda f: f.fit_line_widths)
+_LINE_SHIFT = _line_site("line_shift_kms", "prior_shift", lambda f: f.fit_line_shifts)
+#: The sites of the line corrections, whose weighting functions are local to a line.
+LINE_SITES = (_LINE_STRENGTH.name, _LINE_WIDTH.name, _LINE_SHIFT.name)
+
+
 def _dry_site(species: str) -> Param:
     """A dry-species scalar log10 column-offset site (``(1,)``, or ``(N, 1)`` when
     fit per exposure)."""
@@ -167,7 +190,8 @@ def dry_species_of(context: ModelContext,
 def iter_sites(dry_species: Tuple[str, ...]) -> Tuple[Param, ...]:
     """The full ordered site spec, with the dry-column family spliced in."""
     return (_T_LATENT, _H2O_LATENT, *(_dry_site(s) for s in dry_species),
-            _RESOLUTION, _LSF_GAMMA, _WAVE, _CONTINUUM, _RV_SYSTEMIC, _VSINI)
+            _RESOLUTION, _LSF_GAMMA, _WAVE, _CONTINUUM, _RV_SYSTEMIC, _VSINI,
+            _LINE_STRENGTH, _LINE_WIDTH, _LINE_SHIFT)
 
 
 def registry(dry_species: Tuple[str, ...]) -> Dict[str, Param]:
@@ -223,8 +247,10 @@ def partition_sites(
     """
     fixed, free_init = {}, {}
     for site in iter_sites(dry_species):
-        target = free_init if site.is_free(fit_config) else fixed
-        target[site.name] = site.init(context, config, layout)
+        init = site.init(context, config, layout)
+        # A site without elements (no line to correct) has nothing to fit.
+        target = free_init if site.is_free(fit_config) and np.size(init) else fixed
+        target[site.name] = init
     return fixed, free_init
 
 

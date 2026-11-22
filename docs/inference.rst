@@ -29,6 +29,13 @@ Profile modes
    :no-inheritance-diagram:
 
 
+Line corrections
+----------------
+
+.. automodapi:: enuma.inference.lines
+   :no-inheritance-diagram:
+
+
 MAP optimiser
 -------------
 

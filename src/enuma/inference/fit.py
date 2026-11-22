@@ -20,7 +20,13 @@ import numpyro.handlers as handlers
 from enuma.model.setup import load_opacities, setup_model
 from enuma.model.forward import lsf_gamma_ratio, model_flux
 from enuma.config import FitConfig
-from enuma.io.results import save_best_fit_params_json, save_best_fit_spectrum_txt
+from enuma.io.results import (
+    save_best_fit_params_json,
+    save_best_fit_spectrum_txt,
+    save_line_corrections_csv,
+    save_timeseries_model_npz,
+    save_timeseries_sites_npz,
+)
 from enuma.inference.sites import (
     PER_ORDER_SITES,
     draw_sites,
@@ -30,6 +36,7 @@ from enuma.inference.sites import (
     registry,
     resolve_fit_species,
 )
+from enuma.inference.lines import LineInfo, line_posterior, select_lines
 from enuma.inference.optimizer import run_map
 from enuma.inference.profile_modes import (
     ProfileInfo,
@@ -109,9 +116,14 @@ class FitResult(NamedTuple):
     #: :class:`~enuma.inference.profile_modes.ProfileInfo`; ``None`` when the result
     #: is rebuilt from a saved best fit.
     profile_info: Optional[ProfileInfo] = None
+    #: What the spectrum constrains of the line corrections about the best fit (the
+    #: retrieval σ of each), a :class:`~enuma.inference.lines.LineInfo`; ``None``
+    #: without line corrections. :func:`~enuma.inference.lines.line_table` lists the
+    #: corrections line by line.
+    line_info: Optional[LineInfo] = None
 
     def plot(self, output_dir: str = ".") -> None:
-        """Write the standard diagnostic PDF set into ``output_dir``.
+        """Write the standard diagnostic plots into ``output_dir``.
         """
         out = Path(output_dir)
         out.mkdir(parents=True, exist_ok=True)
@@ -134,18 +146,19 @@ class FitResult(NamedTuple):
         obs_flux = jnp.asarray(self.data["flux"])
         plot_fit_results(
             self.params, self.context, self.config, obs_flux, self.obs_mask,
-            output_path=str(out / "fit_results.png"),
             fit_species=self.fit_config.fit_species,
+            output_path=str(out / "best_fit_spectrum.png"),
+            profile_output_path=str(out / "fit_atm_profile.png"),
             profile_info=self.profile_info,
         )
         plot_instrument_diagnostics(
             self.params, self.context, self.config,
             output_path=str(out / "fit_instrument.png"),
         )
-        plot_residuals_diagnostic(
-            self.params, self.context, self.config, obs_flux, self.obs_mask,
-            output_path=str(out / "fit_residuals_diagnostic.png"),
-        )
+        # plot_residuals_diagnostic(
+        #     self.params, self.context, self.config, obs_flux, self.obs_mask,
+        #     output_path=str(out / "fit_residuals_diagnostic.png"),
+        # )
         if self.losses:
             plot_loss_history(self.losses, output_path=str(out / "fit_loss_history.png"))
         if self.param_history is not None:
@@ -158,8 +171,8 @@ class FitResult(NamedTuple):
         the pixels minus the free parameters."""
         model = np.asarray(model_flux(self.params, self.context, self.config, self.layout))
         mask = np.asarray(self.obs_mask, bool)
-        resid = ((np.asarray(self.data["flux"], np.float64)[mask] - model[mask])
-                 / np.asarray(self.data["err"], np.float64)[mask])
+        resid = ((np.asarray(self.data["flux"])[mask] - model[mask])
+                 / np.asarray(self.data["err"])[mask])
         chi2 = float(resid @ resid)
         n_pix = int(mask.sum())
         _, free = partition_sites(self.context, self.config, self.fit_config,
@@ -246,9 +259,12 @@ class FitProblem(NamedTuple):
         partition the sites.
 
         The T and H2O profiles are fitted on the modes the data constrain
-        (:func:`~enuma.inference.profile_modes.fit_profile_modes`), unless
-        ``profile_ctx`` is given: its bases are then used, so latents fitted with it
-        stay valid as a warm start.
+        (:func:`~enuma.inference.profile_modes.fit_profile_modes`), and the line
+        corrections are those the data measure
+        (:func:`~enuma.inference.lines.select_lines`), chosen first so that the modes
+        count them as retrieved jointly; unless ``profile_ctx`` is given: its bases
+        and its lines are then used, so values fitted with it stay valid as a warm
+        start.
 
         With ``template_rv`` the model takes the learned stellar template of
         :func:`fit_nights` in place of NewEra: a spectrum on the model grid in the stellar
@@ -270,10 +286,13 @@ class FitProblem(NamedTuple):
         layout = Layout(n_exp=n_exp, per_exposure=per_exp)
         # Before the template mode below, whose template the solver supplies later.
         if profile_ctx is None:
+            context, config = select_lines(context, config, layout, obs_err, obs_mask,
+                                           fit_config, dry_species)
             context = fit_profile_modes(context, config, layout, obs_err, obs_mask, fit_config,
                                         dry_species)
         else:
             context = _with_bases(context, profile_ctx)
+            config = config._replace(line_corrections=context.line_tables is not None)
         t_modes = time.perf_counter()
         if template_rv is not None:
             config = config._replace(stellar_enabled=True, stellar_rot_half_width=0,
@@ -307,11 +326,11 @@ class FitProblem(NamedTuple):
         """
         params = sites_to_params(sites, self.dry_species)
         model = model_flux(params, self.context, self.config, self.layout)
-        basis = np.asarray(self.context.cont_bspline_matrix, np.float64)       # (P, K)
-        model = np.asarray(model, np.float64).reshape(-1, basis.shape[0])
-        flux = np.asarray(self.obs_flux, np.float64).reshape(model.shape)
+        basis = np.asarray(self.context.cont_bspline_matrix)       # (P, K)
+        model = np.asarray(model).reshape(-1, basis.shape[0])
+        flux = np.asarray(self.obs_flux).reshape(model.shape)
         weight = np.where(np.asarray(self.obs_mask, bool),
-                          1.0 / np.asarray(self.obs_err, np.float64) ** 2, 0.0).reshape(model.shape)
+                          1.0 / np.asarray(self.obs_err) ** 2, 0.0).reshape(model.shape)
         shape = np.shape(sites["continuum_coeffs"])
         mean, sd = registry(self.dry_species)["continuum_coeffs"].normal(
             self.context, self.config, self.layout)
@@ -322,7 +341,7 @@ class FitProblem(NamedTuple):
             design = model[r][:, None] * basis
             lhs = design.T @ (weight[r][:, None] * design) + np.diag(prec[r])
             out[r] = np.linalg.solve(lhs, design.T @ (weight[r] * flux[r]) + prec[r] * mean[r])
-        return jnp.asarray(np.asarray(out, np.float32).reshape(shape))
+        return jnp.asarray(out.reshape(shape))
 
     def solve(self) -> FitResult:
         """Fit from ``init_values`` with ``fixed_values`` pinned, by Levenberg-Marquardt
@@ -408,9 +427,10 @@ def _scatter_to_full(sub_params: ModelParameters, full_context: ModelContext,
 
 def _with_bases(ctx: ModelContext, source: ModelContext) -> ModelContext:
     """``ctx`` with the T and H2O profile bases (and latent priors) of ``source``,
-    which latents fitted in ``source`` expand with."""
+    which latents fitted in ``source`` expand with, and with its corrected lines."""
     return ctx._replace(temp_basis=source.temp_basis, h2o_basis=source.h2o_basis,
-                        temp_latent_sd=source.temp_latent_sd, h2o_latent_sd=source.h2o_latent_sd)
+                        temp_latent_sd=source.temp_latent_sd, h2o_latent_sd=source.h2o_latent_sd,
+                        line_tables=source.line_tables)
 
 
 def _refit_nuisance(seeded_params: ModelParameters, data: dict, rest_idx: np.ndarray,
@@ -447,7 +467,7 @@ def _fit_windowed(data: dict, fit_config: FitConfig, n_exp: int) -> FitResult:
     if order_idx.size >= n_total:   # windows already cover every order
         return FitProblem.build(data, fit_config, n_exp).solve()
 
-    opacities = load_opacities(fit_config, np.asarray(data["wave"], dtype=np.float64))
+    opacities = load_opacities(fit_config, np.asarray(data["wave"]))
 
     logger.info("Stage 1: fit windows %s, %d/%d orders.",
                 list(fit_config.fit_windows), order_idx.size, n_total)
@@ -477,8 +497,11 @@ def _fit_windowed(data: dict, fit_config: FitConfig, n_exp: int) -> FitResult:
 
 def _finish(result: FitResult) -> FitResult:
     """``result`` with what the spectrum measures of the T and H2O profiles
-    (:func:`~enuma.inference.profile_modes.profile_posterior`), its quality logged."""
+    (:func:`~enuma.inference.profile_modes.profile_posterior`) and of the line
+    corrections (:func:`~enuma.inference.lines.line_posterior`), its quality logged."""
     result = result._replace(profile_info=profile_posterior(result))
+    if result.context.line_tables is not None:
+        result = result._replace(line_info=line_posterior(result))
     red_chi2, n_pix, n_free = result.reduced_chi2()
     logger.info("Best fit: reduced chi2 = %.3f (%d pixels, %d free parameters).",
                 red_chi2, n_pix, n_free)
@@ -523,8 +546,7 @@ def fit_spectrum(
     data: dict,
     fit_config: FitConfig = FitConfig(),
     *,
-    save_params_json_path: str = "best_fit.json",
-    save_spectrum_txt_path: str = "best_fit.txt",
+    output_dir: str = "./",
 ) -> FitResult:
     """Fit a telluric model to a single multi-order exposure.
 
@@ -532,14 +554,17 @@ def fit_spectrum(
         data: dict from ``load_fits_spectra`` (wave, flux, err, mask, observation).
         fit_config: controls species, what to fit, polynomial degrees, GP
             priors, and optimiser settings.
-        save_params_json_path: where the best-fit parameters are written (JSON;
-            see :func:`~enuma.io.results.save_best_fit_params_json`).
-        save_spectrum_txt_path: where the best-fit spectrum is written (text
-            columns ``wavelength_nm flux_model flux_telluric``; see
-            :func:`~enuma.io.results.save_best_fit_spectrum_txt`).
+        output_dir: directory, created if needed, that receives ``best_fit.json``
+            (the best-fit parameters; see
+            :func:`~enuma.io.results.save_best_fit_params_json`), ``best_fit.txt``
+            (columns ``wavelength_nm flux_model flux_telluric mask``; see
+            :func:`~enuma.io.results.save_best_fit_spectrum_txt`), with line
+            corrections ``best_fit_lines.csv`` (one row per line; see
+            :func:`~enuma.io.results.save_line_corrections_csv`), and the diagnostic
+            plots.
 
     Returns:
-        A :class:`FitResult`; call ``result.plot(output_dir)`` to write the PDFs.
+        A :class:`FitResult`.
     """
     if fit_config.stellar_model == "gp":
         raise ValueError("stellar_model='gp' learns the stellar spectrum from a time "
@@ -550,15 +575,25 @@ def fit_spectrum(
         jax.default_backend().upper()
     )
     result = _fit(data, fit_config, 0)
-    
-    save_best_fit_params_json(result.params, save_params_json_path, species=fit_config.species,
+
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    save_best_fit_params_json(result.params, out / "best_fit.json", species=fit_config.species,
                               context=result.context, profile_info=result.profile_info)
     save_best_fit_spectrum_txt(result.params, result.context, result.config,
-                                   save_spectrum_txt_path)
+                               out / "best_fit.txt", mask=result.obs_mask)
+    if result.context.line_tables is not None:
+        save_line_corrections_csv(result, out / "best_fit_lines.csv")
+    
+    result.plot(output_dir)
+
     return result
 
 
-def fit_timeseries(data: dict, fit_config: FitConfig = FitConfig()) -> FitResult:
+def fit_timeseries(data: dict, 
+                   fit_config: FitConfig = FitConfig(),
+                   output_dir: str = "./",
+                   ) -> FitResult:
     """Jointly fit one night of multi-exposure spectra.
 
     All exposures are fitted together in one likelihood. The continuum is always
@@ -575,37 +610,41 @@ def fit_timeseries(data: dict, fit_config: FitConfig = FitConfig()) -> FitResult
             ``mjd`` and ``baryrv`` are ``(N,)``. Without ``baryrv``, the barycentric
             RV is derived from the target coordinates, the MJDs and the observatory.
         fit_config: fit configuration; see :class:`~enuma.config.FitConfig`.
+        output_dir: directory, created if needed, that receives ``sites.npz`` (the
+            best-fit parameters; see :func:`~enuma.io.results.save_timeseries_sites_npz`),
+            ``model.npz`` (the observed, full-model and telluric cubes; see
+            :func:`~enuma.io.results.save_timeseries_model_npz`) and the time-series
+            diagnostic plots.
 
     Returns:
         A :class:`FitResult` whose per-exposure parameters carry a leading ``(N,)``
-        axis (listed in ``result.layout.per_exposure``). Call
-        ``result.plot(output_dir)`` for the time-series diagnostics.
+        axis (listed in ``result.layout.per_exposure``).
 
     Note:
-        Unlike :func:`fit_spectrum`, nothing is written to disk. Save
-        ``result.sites`` yourself, and regenerate the model cube with
-        :func:`~enuma.model.forward.forward_model_batched`.
-
         With ``fit_config.stellar_model="gp"`` the stellar spectrum is learned from
         the data (:func:`fit_nights` with one night); the result then also carries
         ``stellar`` and ``stellar_history``.
     """
     if fit_config.stellar_model == "gp":
-        return fit_nights([data], fit_config).nights[0]
+        result = fit_nights([data], fit_config).nights[0]
+    else:
+        n_exp = int(np.asarray(data["flux"]).shape[0])
+        airmass = data["observation"].airmass
+        _pe = lambda flag: "per-exposure" if flag else "shared"
+        logger.info(
+            "%d exposures, airmass %.2f–%.2f, per_exposure_dry=%s, per_exposure_temperature=%s, per_exposure_h2o=%s, stellar=%s",
+            n_exp, float(np.min(airmass)), float(np.max(airmass)),
+            _pe(fit_config.dry_vmr_per_exposure), _pe(fit_config.temperature_per_exposure),
+            _pe(fit_config.h2o_per_exposure), fit_config.stellar_enabled,
+        )
+        result = _fit(data, fit_config, n_exp)
 
-    n_exp = int(np.asarray(data["flux"]).shape[0])
-    airmass = data["observation"].airmass
-    _pe = lambda flag: "per-exposure" if flag else "shared"
-    logger.info(
-        "%d exposures, airmass %.2f–%.2f, per_exposure_dry=%s, per_exposure_temperature=%s, per_exposure_h2o=%s, stellar=%s",
-        n_exp, float(np.min(airmass)), float(np.max(airmass)),
-        _pe(fit_config.dry_vmr_per_exposure), _pe(fit_config.temperature_per_exposure),
-        _pe(fit_config.h2o_per_exposure), fit_config.stellar_enabled,
-    )
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    save_timeseries_sites_npz(result, out / "sites.npz")
+    save_timeseries_model_npz(result, out / "model.npz")
 
-    result = _fit(data, fit_config, n_exp)
-
-    #TODO: save best-fit params and models
+    result.plot(output_dir)
 
     return result
 
@@ -714,7 +753,7 @@ def fit_nights(datasets: Sequence[dict], fit_config: FitConfig = FitConfig(), *,
     # One set of opacity grids serves every night. Every order gets its own template
     # nodes: overlapping orders are masked apart first, so that the seed fits see the
     # same pixels.
-    opacities = load_opacities(fc, *(np.asarray(d["wave"], np.float64) for d in datasets))
+    opacities = load_opacities(fc, *(np.asarray(d["wave"]) for d in datasets))
     datasets = mask_order_overlaps(datasets, fc, model_wave=opacities[1])
 
     # 0. Seed fits with the fixed template: the tellurics, and the stellar rest frame.

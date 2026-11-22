@@ -18,7 +18,7 @@ differentiable, costs ``O(K·B³)``, and batches over leading axes with ``jax.vm
 The stellar template (:mod:`enuma.inference.stellar`) uses this for its normal
 equations, whose bandwidth is set by the LSF.
 
-Every product runs in full float32 (``MATMUL_PRECISION``). JAX's GPU default,
+Every product runs at full precision (``MATMUL_PRECISION``). JAX's GPU default,
 TF32, keeps about 3 significant digits, too few to factorise matrices with
 condition numbers of 10³–10⁴ like the template's.
 """
@@ -42,7 +42,7 @@ __all__ = [
 
 
 def _mm(a: jnp.ndarray, b: jnp.ndarray) -> jnp.ndarray:
-    """``a @ b`` in full float32."""
+    """``a @ b`` at full precision."""
     return jnp.matmul(a, b, precision=MATMUL_PRECISION)
 
 
@@ -171,7 +171,7 @@ def block_to_dense(diag: jnp.ndarray, sub: jnp.ndarray) -> jnp.ndarray:
 
 def jacobi_scale(diag: jnp.ndarray, sub: jnp.ndarray):
     """Symmetric diagonal scaling ``M̃ = S M S``, ``S = diag(1/√M_jj)``, so ``M̃``
-    has a unit diagonal (better conditioned in float32).
+    has a unit diagonal (better conditioned).
 
     Returns ``(diag̃, sub̃, s)`` with ``s`` ``(K, B)`` the diagonal of ``S``. Undo it
     with ``x = s · x̃`` for solves, ``ln det M = ln det M̃ − 2 Σ ln s``, and

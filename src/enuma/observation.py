@@ -109,7 +109,7 @@ class Observation:
         for name in PER_EXPOSURE_FIELDS:
             value = getattr(self, name)
             if value is not None:
-                value = np.asarray(value, dtype=np.float64)
+                value = np.asarray(value, dtype=float)
                 _set(self, name, float(value) if value.ndim == 0 else value)
         for name in _SCALAR_FIELDS:
             value = getattr(self, name)
@@ -153,7 +153,7 @@ class Observation:
         :func:`enuma.model.forward.forward_model`).
         """
         if self.baryrv is not None:
-            return np.asarray(self.baryrv, dtype=np.float64)
+            return np.asarray(self.baryrv)
         zero = np.zeros(()) if not n_exp else np.zeros(int(n_exp))
         loc = get_observatory(self.observatory)
         if self.ra is None or self.dec is None or self.mjd is None or loc is None:
