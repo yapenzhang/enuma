@@ -23,7 +23,8 @@ dependencies = [
     "tqdm",
     "s3fs",      # download GDAS GRIB2 from the public AWS mirror
     "xarray",    # GRIB/NetCDF column handling (standard_profile, plot)
-    "cfgrib",    # GRIB2 backend for xarray (pulls eccodes)
+    "cfgrib",    # GRIB2 backend for xarray (pulls the eccodes Python bindings only)
+    "eccodeslib",  # binary wheel shipping the native libeccodes that cfgrib needs
     "h5netcdf",  # NetCDF engine that avoids the netCDF4/libhdf5 dlopen clash on macOS
 ]
 

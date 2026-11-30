@@ -2,7 +2,7 @@
 
 The canonical smoke run of the high-level ``fit_spectrum`` API: load the FITS,
 build a ``FitConfig``, run the fit, and write the standard diagnostic PDFs plus
-the best-fit JSON/TXT into an output directory. 
+the best fit (model_params.pkl) and spectrum (best_fit.npz) into an output directory.
 """
 
 import pathlib
@@ -32,7 +32,9 @@ def main() -> int:
         fit_temperature=True,
         fit_wave_solution=True,
         resolution=0.6,
-        # fit_line_strengths=True,
+        fit_line_strengths=True,
+        # fit_line_widths=True,
+        # fit_line_shifts=True,
     )
     result = fit_spectrum(
         data, fit_config,

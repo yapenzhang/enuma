@@ -2,6 +2,9 @@ __all__ = [
     "K_B",
     "G_EARTH",
     "AMU",
+    "C_CGS",
+    "C2",
+    "ATM",
     "M_DRY_AIR",
     "M_H2O",
     "M_O3",
@@ -16,6 +19,9 @@ __all__ = [
 K_B = 1.380649e-16        # Boltzmann constant (erg/K)
 G_EARTH = 980.665         # Standard gravity (cm/s^2)
 AMU = 1.66053906660e-24   # Atomic mass unit (g)
+C_CGS = 2.99792458e10     # Speed of light (cm/s)
+C2 = 1.4387768775039338   # Second radiation constant hc/k (cm K)
+ATM = 101325.0            # Standard atmosphere (Pa)
 
 # ---------- Molar masses (g/mol) — single source for molecular masses ----------
 # The radiative transfer needs per-molecule masses (``* AMU``, below); the

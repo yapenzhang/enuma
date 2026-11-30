@@ -7,7 +7,7 @@ import numpy as np
 from enuma.config import FitConfig
 from enuma.constants import C_KMS
 from enuma.model.forward import LSF_PROFILE_CHOICES
-from enuma.model.lines import build_line_tables, load_line_pool
+from enuma.model.lines import load_line_tables
 from enuma.model.opacity import get_opacities
 from enuma.model.profile import (
     build_altitude_grid,
@@ -234,9 +234,8 @@ def setup_model(fit_config: FitConfig, obs_wave, observation: Observation, *,
     meta = _order_metadata(model_wave, obs_wave)
     order_size = meta.order_size
 
-    z_boundaries, z_centers = build_altitude_grid(fc, site.alt_m)
-    if fc.layer_centre == "mean_pressure":
-        z_centers = mean_pressure_centres(fc, z_boundaries, observation)
+    z_boundaries = build_altitude_grid(fc, site.alt_m)
+    z_centers = mean_pressure_centres(fc, z_boundaries, observation)
     t_ref_centers, p_ref_centers, p_ref_boundaries, vmr_ref_centers, winds = build_reference_atmosphere(
         fc, z_centers, z_boundaries, observation)
     temp_prior_chol, h2o_prior_chol = build_profile_priors(fc, z_centers, t_ref_centers)
@@ -264,18 +263,13 @@ def setup_model(fit_config: FitConfig, obs_wave, observation: Observation, *,
     # fit then keeps the corrections the data measure (enuma.inference.lines.select_lines).
     line_tables = None
     if fc.line_corrections:
-        fits_shape = fc.fit_line_widths or fc.fit_line_shifts
-        thresholds = ([fc.line_strength_tau_min] if fc.fit_line_strengths else []) + (
-            [fc.line_width_tau_min] if fits_shape else [])
         # The species by sorted name, as forward._optical_depth stacks their columns.
-        pool = load_line_pool(sorted(opacity_grids), model_wave, line_dir=fc.line_dir,
-                              opacity_dir=fc.opacity_dir, tau_min=min(thresholds))
-        none = np.zeros(0, np.int64)
-        line_tables = build_line_tables(
-            pool,
-            np.flatnonzero(pool.tau_peak >= fc.line_strength_tau_min) if fc.fit_line_strengths else none,
-            np.flatnonzero(pool.tau_peak >= fc.line_width_tau_min) if fits_shape else none,
-            model_wave, p_ref_centers, fc.line_prior_scale)
+        line_tables = load_line_tables(
+            sorted(opacity_grids), model_wave, p_ref_centers,
+            strength_tau_min=fc.line_strength_tau_min,
+            shape_tau_min=(fc.line_width_tau_min
+                           if fc.fit_line_widths or fc.fit_line_shifts else None),
+            prior_scale=fc.line_prior_scale, line_dir=fc.line_dir, opacity_dir=fc.opacity_dir)
 
     # The per-exposure terms. A night always carries its barycentric RV: the learned
     # template of fit_nights is shifted by it with stellar_enabled off.

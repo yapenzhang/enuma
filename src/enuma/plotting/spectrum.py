@@ -195,7 +195,7 @@ def _plot_profile_figure(optimized_params, context, fit_species, output_path,
     colors = [f"C{i}" for i in range(10)]
     _, t_opt, h2o_dex = expand_tp_profiles(context, optimized_params)
 
-    fig = plt.figure(figsize=(8, 4))
+    fig = plt.figure(figsize=(10, 5))
     gs = fig.add_gridspec(1, 2, width_ratios=[1, 1])
 
     # --- VMR profiles: reference (initial, dashed) vs fitted (converged, solid).

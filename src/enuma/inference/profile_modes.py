@@ -192,7 +192,7 @@ def _line_tangents(ctx: ModelContext, config: ModelConfig, names: Tuple[str, ...
     group of lines at a time, and where each column lies.
 
     A line correction changes the model grid only within the line's core window and
-    as far as its wings are taken (``LineCatalog.window``), a stretch that the LSF
+    as far as its wings are taken (``CorrectedLines.window``), a stretch that the LSF
     kernel widens and the wavelength solution may shift by its bounds. Elements whose
     stretches of the grid, so widened, do not overlap share no pixel: they are given
     one colour, and one JVP along the sum of their directions holds the column of
@@ -205,7 +205,7 @@ def _line_tangents(ctx: ModelContext, config: ModelConfig, names: Tuple[str, ...
     flattened spectrum.
     """
     tables = ctx.line_tables
-    window = np.concatenate([np.asarray(tables.strength_lines.window if name == LINE_SITES[0]
+    window = np.concatenate([np.asarray(tables.lines.window if name == LINE_SITES[0]
                                         else tables.shape_lines.window) for name in names])
     wave, obs = np.asarray(ctx.model_wave), np.asarray(ctx.obs_wave)
     n_orders, n_pix = obs.shape

@@ -1,7 +1,8 @@
 import logging
-from typing import Dict, List, Optional, Tuple
+import os
+import warnings
+from typing import Dict, Optional, Sequence, Tuple, Union
 
-import h5py
 import numpy as np
 from astropy.io import fits
 
@@ -9,9 +10,7 @@ from enuma.observation import PER_EXPOSURE_FIELDS, Observation
 
 __all__ = [
     "load_fits_spectra",
-    "load_h5_spectra",
-    "validate_spectrum_shapes",
-    "validate_timeseries_shapes",
+    "prepare_spectra",
 ]
 
 logger = logging.getLogger("enuma.io.data_loader")
@@ -36,18 +35,11 @@ def _header_float(header, *keys) -> Optional[float]:
 
 
 def _header_pair_mean(header, start_key, end_key) -> Optional[float]:
-    """Mean of a START/END header pair (e.g. ESO ambient cards), or None."""
-    start = _header_float(header, start_key)
-    end = _header_float(header, end_key)
-    return 0.5 * (start + end) if start is not None and end is not None else None
-
-
-def _read_header_ambient(header) -> Tuple[Optional[float], Optional[float]]:
-    """(relative humidity in %, air temperature in K) at the site from the ESO
-    ``TEL AMBI RHUM`` and ``TEL AMBI TEMP`` (deg C) cards; None where absent."""
-    rh_pct = _header_float(header, "HIERARCH ESO TEL AMBI RHUM")
-    temp_c = _header_float(header, "HIERARCH ESO TEL AMBI TEMP")
-    return rh_pct, (temp_c + 273.15 if temp_c is not None else None)
+    """Mean of a START/END header pair (e.g. ESO ambient cards), the one present when
+    the other is missing, or None."""
+    values = [v for v in (_header_float(header, start_key), _header_float(header, end_key))
+              if v is not None]
+    return sum(values) / len(values) if values else None
 
 
 def _read_header_radec(header) -> Tuple[Optional[float], Optional[float]]:
@@ -82,103 +74,74 @@ def _read_header_radec(header) -> Tuple[Optional[float], Optional[float]]:
         return None, None
 
 
-def _observation(recorded: dict, overrides: dict, n_exp: Optional[int] = None) -> Observation:
-    """The Observation of what a file records, with the caller's non-None
-    ``overrides`` taking precedence. For a night of ``n_exp`` exposures, a single
-    value of a per-exposure field (a header card, or an override) holds for every
-    exposure."""
-    values = {**recorded, **{k: v for k, v in overrides.items() if v is not None}}
-    if n_exp is not None:
-        values.update({k: np.full(n_exp, v) for k, v in values.items()
-                       if k in PER_EXPOSURE_FIELDS and v is not None and np.ndim(v) == 0})
-    return Observation(**values)
-
-
-def _mask_and_normalize(raw_flux, raw_wave_b, raw_err, *, wave_mask=None):
-    """Validity mask + 95th-percentile continuum normalisation, rank-agnostic."""
-    valid = (~np.isnan(raw_flux)) & (~np.isnan(raw_err)) & (~np.isnan(raw_wave_b)) & (raw_err > 0)
-    for (w_min, w_max) in (wave_mask or []):
-        valid[(raw_wave_b >= w_min) & (raw_wave_b <= w_max)] = False
-
-    # TODO: temporary hack
-    valid[..., :10] = False
-    valid[..., -10:] = False
-
-    norm = np.nanquantile(raw_flux, 0.95, axis=-1, keepdims=True)
-    norm = np.where(norm > 0, norm, 1.0)
-    clean_flux = np.nan_to_num(raw_flux / norm)
-    clean_err = np.where(valid, raw_err / norm, np.inf)
-    return clean_flux, clean_err, valid
-
-
 def load_fits_spectra(
-        file_path: str,
-        wave_range: Tuple[float, float] = None,
-        wave_mask: List[Tuple[float, float]] = None,
-        ext_flux: str = "FLUX",
-        ext_err: str = "FLUX_ERR",
-        ext_wave: str = "WAVE",
-        ext_mjd: str = "MJD",
-        ext_airmass: str = "AIRMASS",
+        file_path: Union[str, os.PathLike],
+        wave_range: Optional[Tuple[float, float]] = None,
+        wave_mask_range: Optional[Sequence[Tuple[float, float]]] = None,
+        ext_flux: Union[int, str] = "FLUX",
+        ext_err: Union[int, str] = "FLUX_ERR",
+        ext_wave: Union[int, str] = "WAVE",
         **observation,
     ) -> Dict[str, np.ndarray]:
-    """Load multi-order spectra from a FITS file — one exposure or timeseries.
+    """Load multi-order spectra from a FITS file assuming ESO FITS headers.
 
     Args:
         file_path: Path to the FITS file.
         wave_range: Optional (min, max) nm; keeps only orders fully inside it.
-        wave_mask: Optional list of (min, max) nm intervals to mask out.
+        wave_mask_range: Optional list of (min, max) nm intervals to leave out of the fit:
+            ``mask`` is ``False`` there.
         ext_flux / ext_err / ext_wave: FLUX/ERR/WAVE extensions (index or name).
-        ext_mjd / ext_airmass: per-exposure MJD/AIRMASS extensions (night only).
         **observation: :class:`~enuma.observation.Observation` fields that add to or
-            override what the file records: ``observatory``, which no header
-            names, or e.g. ``airmass`` / ``pwv_mm`` when the header lacks or
-            misstates them. ``None`` values are ignored; for a night, a single value
-            holds for every exposure.
+            override what the file records: e.g., ``observatory``, ``airmass``, or
+            ``iwv_mm`` when the file lacks or misstates them.
 
     Returns:
-        Dict of sanitised arrays — ``wave`` ``(O, P)``, ``flux``/``err``/``mask``
-        ``(O, P)`` for one exposure or ``(N, O, P)`` for a night — and
-        ``observation``, the :class:`~enuma.observation.Observation` with the
-        header's airmass, MJD, target coordinates, PWV, and relative humidity and
-        air temperature at the site. For a night, the airmass and MJD are those of
-        the ``ext_airmass`` / ``ext_mjd`` extensions, and the header's PWV, relative
-        humidity and air temperature hold for every exposure.
+        Dict of ``wave`` ``(O, P)``, ``flux``/``err``/``mask`` ``(O, P)`` for one
+        exposure or ``(N, O, P)`` for N, and ``observation``, the
+        :class:`~enuma.observation.Observation`.
     """
     with fits.open(file_path) as hdul:
         header = hdul[0].header
         raw_flux = np.asarray(hdul[ext_flux].data, dtype=float)
         raw_wave = np.asarray(hdul[ext_wave].data, dtype=float)        # (O, P), shared
-        try:
-            raw_err = np.asarray(hdul[ext_err].data, dtype=float)
-        except (IndexError, KeyError):
-            raw_err = np.ones_like(raw_flux)                           # uniform noise
-        # What the PRIMARY header records (None where absent): the target, the zenith
-        # PWV (the ESO AMBI IWV START/END mean, else PWV/IWV), and the relative
-        # humidity and air temperature at the site.
-        ra, dec = _read_header_radec(header)
-        rh_pct, ambient_temp_k = _read_header_ambient(header)
-        pwv_mm = _header_pair_mean(header, "HIERARCH ESO TEL AMBI IWV START",
-                                   "HIERARCH ESO TEL AMBI IWV END")
-        if pwv_mm is None:
-            pwv_mm = _header_float(header, "PWV", "IWV")
-        recorded = {"ra": ra, "dec": dec, "pwv_mm": pwv_mm, "rh_pct": rh_pct,
-                    "ambient_temp_k": ambient_temp_k}
+        raw_err = np.asarray(hdul[ext_err].data, dtype=float)
         series = raw_flux.ndim == 3
-        if series:    # per-exposure airmass/MJD live in their own extensions
-            recorded["airmass"] = np.asarray(hdul[ext_airmass].data, dtype=float)       # (N,)
-            recorded["mjd"] = np.asarray(hdul[ext_mjd].data, dtype=float)               # (N,)
-        else:         # one exposure: AIRMASS (else the ESO START/END mean) and MJD-OBS
-            recorded["airmass"] = _header_float(header, "AIRMASS")
-            if recorded["airmass"] is None:
-                recorded["airmass"] = _header_pair_mean(header, "HIERARCH ESO TEL AIRM START",
-                                                        "HIERARCH ESO TEL AIRM END")
-            recorded["mjd"] = _header_float(header, "MJD-OBS")
-            if recorded["mjd"] is None:
-                logger.warning("No MJD-OBS in header; observation time unavailable "
-                               "(barycentric RV seed / reanalysis profile will degrade).")
 
-    # Order axis is -2 in both the (O, P) single and (N, O, P) night layouts.
+        ra, dec = _read_header_radec(header)
+        rh_pct = _header_float(header, "HIERARCH ESO TEL AMBI RHUM")
+        ambient_temp = _header_float(header, "HIERARCH ESO TEL AMBI TEMP")
+        iwv_mm = _header_pair_mean(header, "HIERARCH ESO TEL AMBI IWV START",
+                                   "HIERARCH ESO TEL AMBI IWV END")
+
+        recorded = {"ra": ra, "dec": dec, "iwv_mm": iwv_mm, "rh_pct": rh_pct,
+                    "ambient_temp_k": ambient_temp + 273.15 if ambient_temp is not None else None}
+        if not series:    # one exposure: the ESO airmass START/END mean and MJD-OBS
+            recorded["airmass"] = _header_pair_mean(header, "HIERARCH ESO TEL AIRM START",
+                                                    "HIERARCH ESO TEL AIRM END")
+            recorded["mjd"] = _header_float(header, "MJD-OBS")
+
+        # Extensions named after a per-exposure field (MJD, AIRMASS, BARYRV, ...), one
+        # value per exposure; they take precedence over the header.
+        extensions = {name: np.asarray(hdul[name].data, dtype=float)
+                      for name in PER_EXPOSURE_FIELDS
+                      if name in hdul and hdul[name].data is not None}
+
+    if not series:        # one exposure: a value, not a 1-element array
+        extensions = {name: value.squeeze() for name, value in extensions.items()}
+    if extensions:
+        logger.info("Read %s from the extensions.", ", ".join(n.upper() for n in extensions))
+    # The keywords override the file. With N exposures, a single value of a per-exposure
+    # field (a header card, or a keyword) is repeated for every exposure.
+    values = {**recorded, **extensions,
+              **{k: v for k, v in observation.items() if v is not None}}
+    if series:
+        values.update({k: np.full(raw_flux.shape[0], v) for k, v in values.items()
+                       if k in PER_EXPOSURE_FIELDS and v is not None and np.ndim(v) == 0})
+    obs = Observation(**values)
+    if obs.mjd is None:
+        logger.warning("No MJD in the file; observation time unavailable.")
+
+    # Order axis is -2 in both the (O, P) and (N, O, P) layouts.
     if wave_range is not None:
         keep = np.where((raw_wave[:, 0] >= wave_range[0]) & (raw_wave[:, -1] <= wave_range[1]))[0]
         if keep.size == 0:
@@ -186,118 +149,87 @@ def load_fits_spectra(
         raw_wave = raw_wave[keep]
         raw_flux, raw_err = np.take(raw_flux, keep, axis=-2), np.take(raw_err, keep, axis=-2)
 
-    # The shared (O, P) wave grid broadcasts over exposures for a night (no-op for one).
-    clean_flux, clean_err, valid_mask = _mask_and_normalize(
-        raw_flux, np.broadcast_to(raw_wave, raw_flux.shape), raw_err, wave_mask=wave_mask)
-    total = valid_mask.size
-    masked = total - int(np.sum(valid_mask))
-    scope = (f"{raw_flux.shape[0]} exposures x {raw_wave.shape[0]}" if series
-             else f"{raw_wave.shape[0]}")
-    logger.info("Loaded %s orders. Masked %d/%d pixels (%.1f%%).",
-                scope, masked, total, masked / total * 100)
-
-    data = {"wave": raw_wave, "flux": clean_flux, "err": clean_err, "mask": valid_mask,
-            "observation": _observation(recorded, observation,
-                                        raw_flux.shape[0] if series else None)}
-    (validate_timeseries_shapes if series else validate_spectrum_shapes)(data)
-    return data
+    # mask: False inside the wave_mask_range intervals, for every exposure.
+    keep_px = np.ones(raw_wave.shape, dtype=bool)
+    for w_min, w_max in wave_mask_range or ():
+        keep_px &= ~((raw_wave >= w_min) & (raw_wave <= w_max))
+    return {"wave": raw_wave, "flux": raw_flux, "err": raw_err,
+            "mask": np.broadcast_to(keep_px, raw_flux.shape).copy(), "observation": obs}
 
 
-def load_h5_spectra(
-    file_path: str,
-    wave_range: Tuple[float, float] = None,
-    wave_mask: List[Tuple[float, float]] = None,
-    **observation,
-) -> Dict[str, np.ndarray]:
-    """Load one night of multi-exposure spectra from an HDF5 file.
+def _check_shapes(data: dict) -> None:
+    """Raise a ValueError unless ``data`` holds ``wave`` ``(O, P)``, every wavelength
+    finite; ``flux``, ``err`` and the optional ``mask`` ``(O, P)`` for one exposure or
+    ``(N, O, P)`` for N; and, in the ``observation``, one value per exposure of each
+    per-exposure field."""
+    missing = [key for key in ("wave", "flux", "err") if key not in data]
+    if missing:
+        raise ValueError(f"The data dict has no {', '.join(map(repr, missing))}.")
+    wave, flux = np.shape(data["wave"]), np.shape(data["flux"])
+    if len(wave) != 2 or len(flux) not in (2, 3) or flux[-2:] != wave:
+        raise ValueError("'wave' must be (O, P), and 'flux' (O, P) for one exposure or "
+                         f"(N, O, P) for N; got 'wave' {wave} and 'flux' {flux}.")
+    for key in ("err", "mask"):
+        if key in data and np.shape(data[key]) != flux:
+            raise ValueError(f"'{key}' {np.shape(data[key])} must match 'flux' {flux}.")
+    if not np.all(np.isfinite(data["wave"])):
+        raise ValueError("'wave' has non-finite values: the model needs every pixel's "
+                         "wavelength.")
 
-    Expected datasets (wavelengths in nm):
-      * ``flux`` (N_exp, N_orders, N_pixels), ``err`` same shape,
-      * ``wave`` (N_orders, N_pixels) — a single grid SHARED by all exposures,
-      * ``airmass`` (N_exp,)  — the time-series leverage,
-      * ``baryrv``  (N_exp,)  — optional per-exposure barycentric RV (km/s),
-      * ``mjd``     (N_exp,)  — optional per-exposure MJD (UTC); its median is the
-        representative time for the date/site reanalysis-profile fetch (gdas),
-      * ``pwv_mm``, ``rh_pct``, ``ambient_temp_k`` (N_exp,) — optional PWV (mm),
-        relative humidity (%) and air temperature (K) at the site,
-      * ``phase``   (N_exp,)  — optional orbital phase (carried through, unused).
-
-    The per-exposure datasets go into the ``observation`` of the returned dict, with
-    ``**observation`` (e.g. the ``observatory``) as for :func:`load_fits_spectra`.
-    """
-    with h5py.File(file_path, "r") as f:
-        raw_flux = np.asarray(f["flux"][:], dtype=float)           # (N, O, P)
-        raw_wave = np.asarray(f["wave"][:], dtype=float)           # (O, P), shared
-        raw_err = (np.asarray(f["err"][:], dtype=float)
-                   if "err" in f else np.ones_like(raw_flux))
-        recorded = {"airmass": np.asarray(f["airmass"][:], dtype=float)}        # (N,)
-        recorded.update({name: np.asarray(f[name][:], dtype=float)             # (N,)
-                         for name in PER_EXPOSURE_FIELDS if name != "airmass" and name in f})
-
-    if wave_range is not None:
-        keep = np.where((raw_wave[:, 0] >= wave_range[0]) & (raw_wave[:, -1] <= wave_range[1]))[0]
-        raw_wave, raw_flux, raw_err = raw_wave[keep], raw_flux[:, keep, :], raw_err[:, keep, :]
-        if raw_wave.shape[0] == 0:
-            raise ValueError(f"No orders fully inside wave_range {wave_range} nm; widen it.")
-
-    clean_flux, clean_err, valid_mask = _mask_and_normalize(
-        raw_flux, np.broadcast_to(raw_wave, raw_flux.shape), raw_err, wave_mask=wave_mask)
-    total = valid_mask.size
-    masked = total - int(np.sum(valid_mask))
-    logger.info("Loaded %d exposures x %d orders. Masked %d/%d pixels (%.1f%%).",
-                raw_flux.shape[0], raw_wave.shape[0], masked, total, masked / total * 100)
-
-    out = {"wave": raw_wave, "flux": clean_flux, "err": clean_err, "mask": valid_mask,
-           "observation": _observation(recorded, observation, raw_flux.shape[0])}
-    validate_timeseries_shapes(out)
-    return out
-
-
-def _shape(data: dict, key: str) -> tuple:
-    return np.asarray(data[key]).shape
-
-
-def _validate_observation(data: dict, n_exp: Optional[int]) -> None:
-    """Assert the per-exposure fields of ``data["observation"]`` hold one value per
-    exposure: ``(N,)`` for a night of ``n_exp``, a single value for one exposure
-    (``n_exp=None``)."""
     observation = data.get("observation")
-    if observation is None:
-        return
-    for name in PER_EXPOSURE_FIELDS:
+    n_exp = flux[0] if len(flux) == 3 else None
+    for name in PER_EXPOSURE_FIELDS if observation is not None else ():
         value = getattr(observation, name)
         if value is None:
             continue
         if n_exp is None and np.size(value) != 1:
-            raise ValueError(f"Single-exposure observation '{name}' must be one value; "
+            raise ValueError(f"Observation '{name}' must be one value for one exposure; "
                              f"got shape {np.shape(value)}.")
         if n_exp is not None and np.shape(value) != (n_exp,):
-            raise ValueError(f"Observation '{name}' {np.shape(value)} must be (N,)=({n_exp},).")
+            raise ValueError(f"Observation '{name}' {np.shape(value)} must be "
+                             f"(N,) = ({n_exp},).")
 
 
-def validate_spectrum_shapes(data: dict) -> None:
-    """Assert a single-exposure dict has wave/flux/err/mask all ``(O, P)`` and one
-    value per per-exposure observation field."""
-    wave_shape = _shape(data, "wave")
-    if len(wave_shape) != 2:
-        raise ValueError(f"Single-exposure 'wave' must be (O, P); got {wave_shape}.")
-    for key in ("flux", "err", "mask"):
-        if key in data and _shape(data, key) != wave_shape:
-            raise ValueError(f"'{key}' {_shape(data, key)} must match 'wave' {wave_shape} (O, P).")
-    _validate_observation(data, None)
+def prepare_spectra(data: dict, min_err: float = 1e-10) -> dict:
+    """Prepare a spectrum, of one exposure or of N, for fitting:
 
+    1. check the shapes: ``wave`` ``(O, P)`` with every wavelength finite; ``flux``,
+       ``err`` and the optional ``mask`` ``(O, P)`` for one exposure or
+       ``(N, O, P)`` for N; one value per exposure of each per-exposure field of the
+       ``observation``;
+    2. mask the pixels whose flux or error is not finite, or whose error is not above
+       ``min_err``, besides those ``data["mask"]`` leaves out;
+    3. normalise each order of each exposure, flux and error alike, by the 95th
+       percentile of its valid flux, so that the continuum is about 1;
+    4. set a flux that is not finite to 0, and the error of an invalid pixel to
+       ``inf``.
 
-def validate_timeseries_shapes(data: dict) -> None:
-    """Assert a night dict has wave ``(O, P)``, flux/err/mask ``(N, O, P)`` and
-    ``(N,)`` per-exposure observation fields."""
-    wave_shape = _shape(data, "wave")
-    if len(wave_shape) != 2:
-        raise ValueError(f"Time-series 'wave' must be (O, P) shared grid; got {wave_shape}.")
-    flux_shape = _shape(data, "flux")
-    if len(flux_shape) != 3 or flux_shape[1:] != wave_shape:
-        raise ValueError(
-            f"Time-series 'flux' must be (N, O, P) with (O, P)={wave_shape}; got {flux_shape}.")
-    for key in ("err", "mask"):
-        if key in data and _shape(data, key) != flux_shape:
-            raise ValueError(f"'{key}' {_shape(data, key)} must be (N, O, P)={flux_shape}.")
-    _validate_observation(data, flux_shape[0])
+    Args:
+        data: ``wave``, ``flux``, ``err`` and, optionally, ``mask`` (``True`` to keep a
+            pixel), as described in :ref:`input-data`. Other entries, such as the
+            ``observation``, pass through.
+        min_err: the value a pixel's error must exceed for the pixel to be valid.
+
+    Returns:
+        A new dict with float ``wave``, ``flux`` and ``err`` and a bool ``mask``.
+    """
+    _check_shapes(data)
+    wave = np.asarray(data["wave"], dtype=float)
+    flux = np.asarray(data["flux"], dtype=float)
+    err = np.asarray(data["err"], dtype=float)
+    valid = np.isfinite(flux) & np.isfinite(err) & (err > min_err)
+    mask = valid & np.asarray(data.get("mask", True), dtype=bool)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)      # an order with no valid pixel
+        norm = np.nanquantile(np.where(valid, flux, np.nan), 0.95, axis=-1, keepdims=True)
+    norm = np.where(norm > 0, norm, 1.0)
+
+    scope = f"{flux.shape[0]} exposures x {wave.shape[0]}" if flux.ndim == 3 else f"{wave.shape[0]}"
+    n_masked = int(mask.size - mask.sum())
+    logger.info("Prepared %s orders: %d of %d pixels (%.1f%%) masked.",
+                scope, n_masked, mask.size, 100 * n_masked / mask.size)
+    return {**data, "wave": wave,
+            "flux": np.where(np.isfinite(flux), flux / norm, 0.0),
+            "err": np.where(valid, err / norm, np.inf),
+            "mask": mask}

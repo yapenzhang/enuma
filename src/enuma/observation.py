@@ -27,7 +27,7 @@ __all__ = [
 logger = logging.getLogger("enuma.observation")
 
 #: The :class:`Observation` fields with one value per exposure: ``(N,)`` for a night.
-PER_EXPOSURE_FIELDS = ("mjd", "airmass", "baryrv", "pwv_mm", "rh_pct", "ambient_temp_k", "phase")
+PER_EXPOSURE_FIELDS = ("mjd", "airmass", "baryrv", "iwv_mm", "rh_pct", "ambient_temp_k")
 _SCALAR_FIELDS = ("ra", "dec")
 
 
@@ -91,16 +91,14 @@ class Observation:
     #: Barycentric RV term ``-v_bary`` (km/s); when ``None``, it is derived from
     #: ``ra``, ``dec``, ``mjd`` and the observatory.
     baryrv: object = None
-    #: Precipitable water vapour at the site (mm), which the reference H2O profile is
-    #: scaled to.
-    pwv_mm: object = None
-    #: Relative humidity at the site (%). Without ``pwv_mm`` it scales the reference
+    #: Integrated water vapour (IWV) at the site (mm), which the reference H2O
+    #: profile is scaled to.
+    iwv_mm: object = None
+    #: Relative humidity at the site (%). Without ``iwv_mm`` it scales the reference
     #: H2O profile, at ``ambient_temp_k``.
     rh_pct: object = None
     #: Air temperature at the site (K); the reference temperature when ``None``.
     ambient_temp_k: object = None
-    #: Orbital phase, carried through (unused).
-    phase: object = None
 
     def __post_init__(self):
         """Canonicalise in place: the per-exposure values to float64 arrays (a float for

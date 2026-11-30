@@ -1,3 +1,4 @@
+import logging
 from functools import partial
 from typing import Dict, Iterator, Optional, Sequence, Tuple
 
@@ -8,6 +9,7 @@ import numpy as np
 from enuma.constants import (G_EARTH, LSF_FWHM_TO_SIGMA, MATMUL_PRECISION, MMW_DRY_AIR,
                              MMW_H2O)
 from enuma.model.lines import line_optical_depth
+from enuma.model.profile import _iwv_mm
 from enuma.model.stellar import apply_stellar
 from enuma.model.voigt import voigt_profile
 from enuma.state import DRY_PREFIX, Layout, ModelConfig, ModelContext, ModelParameters
@@ -25,7 +27,7 @@ __all__ = [
     "expand_tp_profiles",
     "net_stellar_rv",
     "get_layer_properties",
-    "layer_columns",
+    "integrated_water_vapour",
     "forward_model",
     "telluric_only",
     "exposure_inputs",
@@ -33,7 +35,10 @@ __all__ = [
     "exposures",
     "forward_model_batched",
     "model_flux",
+    "telluric_at_airmass",
 ]
+
+logger = logging.getLogger("enuma.model.forward")
 
 # ---------------------------------------------------------------------------
 # Instrument LSF: variable-width chunked convolution (Gaussian / Voigt kernel),
@@ -252,6 +257,18 @@ def get_layer_properties(ctx: ModelContext, params: ModelParameters
     return ctx.p_ref_centers, t_centers, total_air_column, gas_mixing
 
 
+def integrated_water_vapour(ctx: ModelContext, params: ModelParameters) -> float:
+    """Zenith integrated water vapour (IWV) of the model's H2O profile
+    (:func:`get_layer_properties`), in mm. It is integrated over the layers as the
+    reference profile is scaled to
+    :attr:`Observation.iwv_mm <enuma.observation.Observation.iwv_mm>` at setup, so the two
+    compare directly. A single exposure; NumPy, on the host."""
+    if "h2o" not in ctx.vmr_ref_centers:
+        raise ValueError("The model has no H2O; add 'h2o' to FitConfig.species.")
+    _, _, _, gas_mixing = get_layer_properties(ctx, params)
+    return _iwv_mm(np.asarray(gas_mixing["h2o"]), np.asarray(ctx.p_ref_boundaries))
+
+
 def _mesh_weights(ctx: ModelContext, p_centers: jnp.ndarray, t_centers: jnp.ndarray
                   ) -> Tuple[jnp.ndarray, jnp.ndarray]:
     """Where every layer sits in the (P, T) mesh of the opacity grids: the four nodes
@@ -287,23 +304,6 @@ def _mesh_weights(ctx: ModelContext, p_centers: jnp.ndarray, t_centers: jnp.ndar
         frac_P * (1 - frac_T), frac_P * frac_T,
     ])  # (4, n_layers)
     return corner_idx, corner_weights
-
-
-def layer_columns(ctx: ModelContext, params: ModelParameters) -> tuple:
-    """The gas columns the optical depth is summed with, the species by sorted name:
-    ``(weighted_cols, columns, corner_idx, corner_weights, p_centers, t_centers)``, the
-    column of each species at every node of the opacity grids ``(n_species, n_PT)`` and
-    in every layer ``(n_species, n_layers)``, the mesh weights of :func:`_mesh_weights`
-    and the layer pressures and temperatures: the arguments of
-    :func:`enuma.model.lines.line_optical_depth` after the line sites."""
-    p_centers, t_centers, n_col_air, gas_mixing = get_layer_properties(ctx, params)
-    corner_idx, corner_weights = _mesh_weights(ctx, p_centers, t_centers)
-    grid0 = ctx.opacity_grids[next(iter(ctx.opacity_grids))][0]
-    n_PT = grid0.shape[0] * grid0.shape[1]
-    columns = [gas_mixing[s] * n_col_air * jnp.ones_like(n_col_air) for s in sorted(ctx.opacity_grids)]
-    weighted = [jnp.zeros(n_PT).at[corner_idx].add(corner_weights * col) for col in columns]
-    return (jnp.stack(weighted), jnp.stack(columns), corner_idx, corner_weights,
-            p_centers, t_centers)
 
 
 def _optical_depth(ctx: ModelContext, params: ModelParameters,
@@ -364,8 +364,7 @@ def _optical_depth(ctx: ModelContext, params: ModelParameters,
         total_tau = total_tau + line_optical_depth(
             ctx.line_tables, params.line_log_strength, params.line_log_width,
             params.line_shift_kms, jnp.stack([weighted_cols[s] for s in order]),
-            jnp.stack([columns[s] for s in order]),
-            corner_idx, corner_weights, p_centers, t_centers)
+            jnp.stack([columns[s] for s in order]), p_centers, t_centers)
 
     return jnp.exp(-total_tau * ctx.airmass)
 
@@ -540,3 +539,63 @@ def model_flux(params: ModelParameters, ctx: ModelContext, config: ModelConfig,
     if layout.n_exp:
         return forward_model_batched(params, ctx, config, layout)
     return forward_model(params, ctx, config)
+
+
+def telluric_at_airmass(result, airmass, *, iwv_mm=None) -> np.ndarray:
+    """The telluric transmission of a best fit at other airmasses, such as those of a
+    science target observed in the same night and instrument setting as the fitted
+    telluric standard star.
+
+    Args:
+        result: the :class:`~enuma.inference.fit.FitResult` of a single exposure,
+            from :func:`~enuma.inference.fit.fit_spectrum`, or from
+            :func:`~enuma.io.results.load_model_params` for a saved fit.
+        airmass: the airmass, a scalar or an array.
+        iwv_mm: the zenith integrated water vapour (mm) to scale the fitted H2O profile
+            to, by one factor that keeps its shape: a scalar, or an array that
+            broadcasts with ``airmass``, such as the IWV the science headers record
+            (``Observation.iwv_mm``). It is on the scale of
+            :func:`integrated_water_vapour`, which gives the IWV of the fitted
+            profile. ``None`` keeps the fitted profile.
+
+    Returns:
+        The transmission on the pixels of the fitted spectrum (``data["wave"]``):
+        ``(O, P)`` for a scalar ``airmass`` and ``iwv_mm``, else with their broadcast
+        shape in front, e.g. ``(M, O, P)`` for ``M`` airmasses.
+    """
+    if result.layout.n_exp:
+        raise ValueError("telluric_at_airmass takes the fit of a single exposure; this "
+                         f"is a series of {result.layout.n_exp} exposures.")
+    params, context, config = result.params, result.context, result.config
+
+    airmass = np.asarray(airmass, dtype=float)
+    if not np.all(np.isfinite(airmass) & (airmass > 0)):
+        raise ValueError(f"airmass must be positive and finite; got {airmass}.")
+    shape, h2o_scale = airmass.shape, None
+    if iwv_mm is not None:
+        iwv = np.asarray(iwv_mm, dtype=float)
+        if not np.all(np.isfinite(iwv) & (iwv >= 0)):
+            raise ValueError(f"iwv_mm must be non-negative and finite; got {iwv}.")
+        fitted_iwv = integrated_water_vapour(context, params)
+        if not fitted_iwv > 0:
+            raise ValueError("The fitted H2O profile holds no water to scale.")
+        logger.info("Fitted H2O profile: IWV %.3f mm; scaling it to iwv_mm.", fitted_iwv)
+        shape = np.broadcast_shapes(shape, iwv.shape)
+        h2o_scale = np.broadcast_to(iwv / fitted_iwv, shape)
+        h2o_ref = np.asarray(context.vmr_ref_centers["h2o"])
+    if config.wind_enabled:
+        logger.warning("The line-of-sight winds stay those of the fitted pointing.")
+
+    # The new values replace the context's with arrays of their shape and type, so that
+    # the jitted model compiled for the fit serves every airmass.
+    airmass = np.broadcast_to(airmass, shape)
+    fit_airmass = np.asarray(context.airmass)
+    out = np.empty(shape + np.shape(context.obs_wave))
+    for idx in np.ndindex(shape):
+        changes = {"airmass": jax.device_put(
+            np.full(fit_airmass.shape, airmass[idx], fit_airmass.dtype))}
+        if h2o_scale is not None:
+            changes["vmr_ref_centers"] = {**context.vmr_ref_centers,
+                                          "h2o": jax.device_put(h2o_ref * h2o_scale[idx])}
+        out[idx] = np.asarray(telluric_only(params, context._replace(**changes), config))
+    return out

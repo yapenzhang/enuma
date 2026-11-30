@@ -437,7 +437,7 @@ on its own to see the mask:
     from enuma import mask_order_overlaps
 
     masked = mask_order_overlaps(night, fc)       # or a list of nights
-    masked["mask"]                                # what the fit will leave out
+    masked["mask"]                                # False where the overlaps are left out
 
 For each pair of neighbouring orders that are too close, it masks the overlap in
 the order with less S/N there. If the two orders' unmasked pixels are still too

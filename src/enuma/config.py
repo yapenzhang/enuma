@@ -1,13 +1,7 @@
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
-__all__ = [
-    "FitConfig",
-    "LAYER_CENTRE_CHOICES",
-]
-
-#: Where a layer's pressure and temperature are taken (``FitConfig.layer_centre``).
-LAYER_CENTRE_CHOICES = ("mean_pressure", "mid_altitude")
+__all__ = ["FitConfig"]
 
 
 @dataclass(frozen=True)
@@ -135,12 +129,6 @@ class FitConfig:
     #: Power-law exponent of the altitude sampling; > 1 packs layers near the
     #: surface, where most of the absorbing mass sits.
     z_sampling_exponent: float = 2.0
-    #: Where a layer's pressure, temperature and mixing ratios are taken:
-    #: ``"mean_pressure"``, at its column-weighted mean pressure, the mean of its
-    #: boundary pressures, which the far wings of the pressure-broadened lines (∝ P)
-    #: integrate exactly; or ``"mid_altitude"``, half-way up the layer. The first halves
-    #: the error of the layer sum at a given ``n_layers``.
-    layer_centre: str = "mean_pressure"
 
     # ---- Instrument LSF ----
     #: Initial guess and prior mean of the resolving power, in units of 1e5
@@ -261,7 +249,7 @@ class FitConfig:
     #: ``enuma build-lines``.
     fit_line_strengths: bool = False
     #: Fit a correction ``ln(γ / γ_list)`` of the collisional half-width of the strong
-    #: lines (``line_width_tau_min``).
+    #: lines (``line_width_tau_min``), with their strength: needs ``fit_line_strengths``.
     fit_line_widths: bool = False
     #: Fit a shift of the line centre (km/s, positive towards longer wavelengths) of
     #: the same lines; it stands for an error of the line position or of its pressure
@@ -274,8 +262,9 @@ class FitConfig:
     #: reference column of the line tables reaches this.
     line_strength_tau_min: float = 0.05
     #: A line gets a width and a shift correction when its peak optical depth reaches
-    #: this: only the wings of a strong line show its width.
-    line_width_tau_min: float = 1.0
+    #: this: only the wings of a strong line show its width. At least
+    #: ``line_strength_tau_min``.
+    line_width_tau_min: float = 0.05
     #: Fit only the line corrections the spectrum measures: those that change it, when
     #: moved by their prior σ, by at least this many times its noise, summed in
     #: quadrature over the pixels (1: measured at least as well as the prior knows
@@ -356,6 +345,9 @@ class FitConfig:
         for name in ("line_strength_tau_min", "line_width_tau_min"):
             if getattr(self, name) < 0:
                 raise ValueError(f"{name} must be non-negative; got {getattr(self, name)}.")
+        if (self.fit_line_widths or self.fit_line_shifts) and not self.fit_line_strengths:
+            raise ValueError("fit_line_widths and fit_line_shifts need fit_line_strengths: a "
+                             "line's width and shift are fitted only with its strength.")
         if self.line_prior_scale <= 0:
             raise ValueError(f"line_prior_scale must be positive; got {self.line_prior_scale}.")
         if self.line_max_parameters < 1:
@@ -364,7 +356,3 @@ class FitConfig:
             raise NotImplementedError("Line corrections are not supported with wind_enabled.")
         if self.line_corrections and self.fit_windows:
             raise NotImplementedError("Line corrections are not supported with fit_windows.")
-        _set(self, "layer_centre", self.layer_centre.lower())
-        if self.layer_centre not in LAYER_CENTRE_CHOICES:
-            raise ValueError(f"Unknown layer_centre {self.layer_centre!r}. "
-                             f"Choices: {LAYER_CENTRE_CHOICES}.")

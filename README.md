@@ -40,19 +40,33 @@ fc = FitConfig(
     fit_species=("h2o", "co2", "ch4", "co"),  # fit columns of these only
 )
 
-# writes best_fit.json, best_fit.txt and the diagnostic plots into fit_out/
+# writes model_params.pkl, best_fit.npz and the diagnostic plots into fit_out/
 result = fit_spectrum(data, fc, output_dir="fit_out")
 ```
 
-The best-fit parameters are saved to JSON and the best-fit spectrum to a plain text
-file (columns `wavelength_nm flux_model flux_telluric mask`). To load them:
+The best fit is saved to `model_params.pkl` and the best-fit spectrum to
+`best_fit.npz` (the observed flux, the model and the telluric transmission alone),
+the same two files as for N exposures. Without `output_dir`, nothing is written.
+In a new session, `load_model_params` gives the fit's `FitResult` back from
+`model_params.pkl` and the data it was fitted to, loaded the same way:
 
 ```python
-from enuma import load_best_fit_params_json, generate_best_fit_spectrum
+from enuma import load_fits_spectra, load_model_params
 
-params = load_best_fit_params_json("best_fit.json")
-spec = generate_best_fit_spectrum(params, result.context, result.config, obs_flux=data["flux"])
-model_flux = spec["flux_model"]
+data = load_fits_spectra("zetCMa.fits", wave_range=(2050, 2500), observatory="paranal")
+result = load_model_params("fit_out/model_params.pkl", data)
+result.plot("replot")
+```
+
+To correct a science target with the fit of a telluric standard star, evaluate the
+fitted telluric model at the science airmasses, optionally with the water vapour
+scaled to a given integrated water vapour (IWV, mm):
+
+```python
+from enuma import telluric_at_airmass
+
+# telluric transmission only (no continuum or star), shape (2, O, P)
+transmission = telluric_at_airmass(result, [1.15, 1.32], iwv_mm=2.1)
 ```
 
 See [`examples/quick_start.py`](examples/quick_start.py) for a worked example. To fit a
@@ -65,15 +79,15 @@ documentation.
 The package ships a small `argparse`-based CLI for running.
 
 ```bash
-# Run a fit and write best_fit.json + best_fit.txt + the diagnostic PDFs.
+# Run a fit and write model_params.pkl + best_fit.npz + the diagnostic PDFs.
 python -m enuma fit zetCMa.fits \
     --observatory paranal \
     --species h2o,co2,ch4,co \
     --fit-species h2o,co2,ch4 \
     --out-dir ./fit_out
 
-# Regenerate plots from a saved best-fit JSON.
-python -m enuma plot zetCMa.fits --observatory paranal --params fit_out/best_fit.json --out-dir ./fit_out
+# Regenerate the plots from a saved best fit.
+python -m enuma plot zetCMa.fits --observatory paranal --params fit_out/model_params.pkl --out-dir ./fit_out
 ```
 
 A YAML config mirrors `FitConfig` field-for-field, plus the `Observation` fields

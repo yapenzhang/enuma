@@ -3,7 +3,8 @@
 Data loading & results
 ======================
 
-Loading spectra from FITS/HDF5, and persisting best-fit parameters and spectra.
+Loading spectra from FITS, preparing them for the fit, and saving and loading best
+fits.
 
 
 Data loader

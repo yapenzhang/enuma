@@ -1,6 +1,6 @@
 """Which line corrections a fit makes, and what it measures of them.
 
-The line tables (:mod:`enuma.model.linelist`) hold every line strong enough to matter
+The line tables (:mod:`enuma.model.lines`) hold every line strong enough to matter
 somewhere; a given spectrum measures only some of them. As for the T and H2O profile
 modes (:mod:`enuma.inference.profile_modes`), the fit frees a correction only when the
 spectrum measures it at least as well as its prior knows it, in Rodgers's notation when
@@ -39,7 +39,7 @@ from enuma.inference.profile_modes import (
     _site_information,
 )
 from enuma.inference.sites import LINE_SITES, partition_sites
-from enuma.model.lines import LineCatalog, subset_lines
+from enuma.model.lines import CorrectedLines, subset_lines
 from enuma.state import Layout, ModelConfig, ModelContext, ModelParameters, params_to_sites, sites_to_params
 
 __all__ = [
@@ -78,18 +78,13 @@ def line_singular_values(params: ModelParameters, ctx: ModelContext, config: Mod
         lam[_STRENGTH] = np.sqrt(info[span[_STRENGTH]]) * np.asarray(tables.prior_strength)
     if _WIDTH in names:
         info_g = info[span[_WIDTH]].copy()
-        if _STRENGTH in names and sizes[_STRENGTH]:
+        if _STRENGTH in names:
             # Take out what the line's own strength, retrieved with it, accounts for.
-            rows_a = np.asarray(tables.strength_lines.row)
-            order = np.argsort(rows_a)
-            at = np.searchsorted(rows_a[order], np.asarray(tables.shape_lines.row))
-            at = np.minimum(at, order.size - 1)
-            own = order[at]
-            has = rows_a[own] == np.asarray(tables.shape_lines.row)
+            own = np.asarray(tables.shape_rows)
             K_a, K_g = K[span[_STRENGTH]], K[span[_WIDTH]]
             cross = n_exp * np.asarray(K_g.multiply(K_a[own]).sum(axis=1)).ravel()
             prior = np.asarray(tables.prior_strength)[own] ** -2.0
-            info_g -= np.where(has, cross ** 2 / (info[span[_STRENGTH]][own] + prior), 0.0)
+            info_g -= cross ** 2 / (info[span[_STRENGTH]][own] + prior)
         lam[_WIDTH] = np.sqrt(np.clip(info_g, 0.0, None)) * np.asarray(tables.prior_width)
     if _SHIFT in names:
         lam[_SHIFT] = np.sqrt(info[span[_SHIFT]]) * np.asarray(tables.prior_shift)
@@ -103,9 +98,10 @@ def select_lines(ctx: ModelContext, config: ModelConfig, layout: Layout, obs_err
     ``λ ≥ fit_config.line_min_singular_value`` (every one when it is None), the best
     measured ``line_max_parameters`` of them at most.
 
-    A line keeps its width and its shift together, when either is measured. ``K`` is
-    taken at the starting point of the fit, for a night at its middle exposure, like
-    the profile modes (:func:`~enuma.inference.profile_modes.fit_profile_modes`).
+    A line keeps its width and its shift together, when either is measured, and only
+    when it keeps its strength too. ``K`` is taken at the starting point
+    of the fit, for a night at its middle exposure, like the profile modes
+    (:func:`~enuma.inference.profile_modes.fit_profile_modes`).
     """
     tables = ctx.line_tables
     if tables is None:
@@ -123,6 +119,9 @@ def select_lines(ctx: ModelContext, config: ModelConfig, layout: Layout, obs_err
         lam = line_singular_values(p, c, config, e, m, names, max(layout.n_exp, 1))
         lam_s = lam.get(_STRENGTH, np.zeros(n_s))
         lam_w = np.maximum(lam.get(_WIDTH, np.zeros(n_w)), lam.get(_SHIFT, np.zeros(n_w)))
+        # A line's width and shift only with its strength: they count as measured no better
+        # than it, so the threshold drops them with it and the cap takes them after it.
+        lam_w = np.minimum(lam_w, lam_s[np.asarray(tables.shape_rows)])
         if lam_min is not None:
             keep_s &= lam_s >= lam_min
             keep_w &= lam_w >= lam_min
@@ -197,13 +196,13 @@ def line_table(result) -> Dict[str, np.ndarray]:
         return {name: np.zeros(0) for name in columns}
     info = result.line_info if result.line_info is not None else line_posterior(result)
     species = np.asarray(sorted(result.context.opacity_grids))
-    strength, shape = tables.strength_lines, tables.shape_lines
-    rows = np.unique(np.concatenate([np.asarray(strength.row), np.asarray(shape.row)]))
+    strength, shape = tables.lines, tables.shape_lines
+    rows = np.unique(np.asarray(strength.row))
     n = rows.size
     out = {name: np.full(n, np.nan) for name in columns}
     out["species"] = np.full(n, "", dtype=object)
 
-    def fill(catalog: LineCatalog, values: Dict[str, np.ndarray]):
+    def fill(catalog: CorrectedLines, values: Dict[str, np.ndarray]):
         at = np.searchsorted(rows, np.asarray(catalog.row))
         out["species"][at] = species[np.asarray(catalog.species)]
         for name in ("iso", "row", "nu", "sw", "tau_peak"):

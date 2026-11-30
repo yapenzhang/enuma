@@ -29,15 +29,8 @@ Opacities
    :no-inheritance-diagram:
 
 
-Line list and line tables
--------------------------
-
-.. automodapi:: enuma.model.linelist
-   :no-inheritance-diagram:
-
-
-Line-list corrections
----------------------
+Line list, line tables and line corrections
+-------------------------------------------
 
 .. automodapi:: enuma.model.lines
    :no-inheritance-diagram:

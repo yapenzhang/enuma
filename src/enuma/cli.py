@@ -2,7 +2,7 @@
 
 Subcommands:
     fit          Run a multi-order fit on a FITS spectrum.
-    plot         Regenerate diagnostic plots from a saved best-fit JSON.
+    plot         Regenerate diagnostic plots from a saved best fit (model_params.pkl).
     bench        Time forward_model on the input spectrum.
     build-lines  Tabulate the lines of the line list for per-line corrections (once).
 
@@ -199,31 +199,12 @@ def cmd_fit(args: argparse.Namespace) -> int:
 
 
 def cmd_plot(args: argparse.Namespace) -> int:
-    """Regenerate plots from a saved best-fit JSON + the original FITS."""
-    import jax.numpy as jnp
+    """Regenerate plots from a saved best fit (model_params.pkl) + the original FITS."""
+    from enuma import load_model_params
 
-    from enuma import (FitResult, apply_saved_lines, apply_saved_profile_bases,
-                       load_best_fit_params_json, setup_model)
-    from enuma.inference.fit import likelihood_mask
-    from enuma.inference.sites import dry_species_of
-    from enuma.state import params_to_sites
-
-    fit_config, observation = _build_inputs(args)
-    data = _load_spectrum(args, observation)
-    context, config = setup_model(fit_config, data["wave"], data["observation"])
-    context = apply_saved_profile_bases(context, args.params)
-    context, config = apply_saved_lines(context, config, args.params)
-    optimized = load_best_fit_params_json(args.params, species=fit_config.species)
-    dry_species = dry_species_of(context, tuple(fit_config.species))
-
-    obs_mask = jnp.asarray(likelihood_mask(data, fit_config))
+    _, observation = _build_inputs(args)
+    result = load_model_params(args.params, _load_spectrum(args, observation))
     out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    result = FitResult(
-        params=optimized, sites=params_to_sites(optimized), losses=[], data=data,
-        obs_mask=obs_mask, context=context, config=config, fit_config=fit_config,
-        dry_species=dry_species,
-    )
     result.plot(str(out_dir))
     logger.info("Plots written to %s", out_dir.resolve())
     return 0
@@ -265,9 +246,9 @@ def _pair(text: str, flag: str) -> tuple:
 
 
 def cmd_build_lines(args: argparse.Namespace) -> int:
-    """Write the line table of every species (:func:`enuma.model.linelist.build_line_table`),
+    """Write the line table of every species (:func:`enuma.model.lines.build_line_table`),
     after checking, with ``--check``, that the line list reproduces the opacity grid."""
-    from enuma.model.linelist import build_line_table, check_species
+    from enuma.model.lines import build_line_table, check_species
 
     wave_range = _pair(args.wave_range, "--wave-range") if args.wave_range else None
     for species in args.species.lower().split(","):
@@ -308,9 +289,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_fit_flags(fit_p)
     fit_p.set_defaults(func=cmd_fit)
 
-    plot_p = sub.add_parser("plot", help="Regenerate plots from a saved best-fit JSON.")
+    plot_p = sub.add_parser("plot", help="Regenerate plots from a saved best fit.")
     _add_common_fit_flags(plot_p)
-    plot_p.add_argument("--params", required=True, help="Path to best_fit.json.")
+    plot_p.add_argument("--params", required=True, help="Path to the fit's model_params.pkl.")
     plot_p.set_defaults(func=cmd_plot)
 
     bench_p = sub.add_parser("bench", help="Time forward_model on the input spectrum.")

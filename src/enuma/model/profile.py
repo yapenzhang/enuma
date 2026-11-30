@@ -7,10 +7,11 @@ a date/site-specific GDAS analysis column (auto-fetched and cached from the
 public AWS mirror).
 
 The ``FitConfig``-driven builders ``setup_model`` consumes also live here: the
-layer grid (``build_altitude_grid``), the reference T/P/VMR on it for the observation
-(``build_reference_atmosphere``, with H2O scaled to its PWV or, failing that, to its
-relative humidity at the site), which is the a priori profile of the fit, and the GP
-prior covariance of the T and H2O deviations about it (``build_profile_priors``).
+layer grid (``build_altitude_grid``, ``mean_pressure_centres``), the reference
+T/P/VMR on it for the observation (``build_reference_atmosphere``, with H2O scaled
+to its IWV or, failing that, to its relative humidity at the site), which is the a
+priori profile of the fit, and the GP prior covariance of the T and H2O deviations
+about it (``build_profile_priors``).
 """
 
 import datetime as dt
@@ -483,17 +484,15 @@ def get_standard_atmosphere(
 # Layer grid + reference atmosphere (FitConfig-driven; consumed by setup_model)
 # ---------------------------------------------------------------------------
 
-def build_altitude_grid(fc: FitConfig, obs_alt_m: float):
-    """Altitude grid in cm: the layer boundaries and the layers' mid-altitudes. The
-    power-law sampling (``z_sampling_exponent``) packs layers near the surface where
-    most of the absorbing mass sits.
+def build_altitude_grid(fc: FitConfig, obs_alt_m: float) -> np.ndarray:
+    """The layer boundaries in cm, from the site up to ``z_top_km``. The power-law
+    sampling (``z_sampling_exponent``) packs layers near the surface where most of the
+    absorbing mass sits. :func:`mean_pressure_centres` places the layers in them.
     """
     z_surface = obs_alt_m * 100.0          # m → cm
     z_top_cm = fc.z_top_km * 1e5           # km → cm
     s = np.linspace(0.0, 1.0, fc.n_layers) ** fc.z_sampling_exponent
-    z_boundaries = z_surface + s * (z_top_cm - z_surface)
-    z_centers = 0.5 * (z_boundaries[1:] + z_boundaries[:-1])
-    return z_boundaries, z_centers
+    return z_surface + s * (z_top_cm - z_surface)
 
 
 def mean_pressure_altitudes(z_profile, p_profile, z_boundaries) -> np.ndarray:
@@ -525,36 +524,36 @@ def mean_pressure_centres(fc: FitConfig, z_boundaries, observation: Observation)
     return mean_pressure_altitudes(z, p, z_b)
 
 
-def _pwv_mm(vmr_h2o, p_ref_boundaries) -> float:
-    """Zenith PWV (mm) of a layer H2O VMR profile, integrated with the same
+def _iwv_mm(vmr_h2o, p_ref_boundaries) -> float:
+    """Zenith IWV (mm) of a layer H2O VMR profile, integrated with the same
     dry-air-column formula the forward model uses."""
     air_column = np.abs(np.diff(np.asarray(p_ref_boundaries))) / (MMW_DRY_AIR * G_EARTH)
     return float(np.sum(np.asarray(vmr_h2o) * air_column)) * MMW_H2O * 10.0  # molec/cm² → mm
 
 
-def _scale_h2o_to_pwv(vmr_ref_centers, p_ref_boundaries, pwv_mm):
-    """Return ``vmr_ref_centers`` with H2O rescaled to a target PWV.
-    No-op if PWV is None or H2O is absent.
+def _scale_h2o_to_iwv(vmr_ref_centers, p_ref_boundaries, iwv_mm):
+    """Return ``vmr_ref_centers`` with H2O rescaled to a target IWV.
+    No-op if IWV is None or H2O is absent.
     """
-    if pwv_mm is None or "h2o" not in vmr_ref_centers:
+    if iwv_mm is None or "h2o" not in vmr_ref_centers:
         return vmr_ref_centers
 
     vmr_h2o = np.asarray(vmr_ref_centers["h2o"])
-    pwv_ref_mm = _pwv_mm(vmr_h2o, p_ref_boundaries)
-    if pwv_ref_mm <= 0:
-        logger.warning("Reference H2O column integrates to PWV=%.3g mm — skipping scaling.", pwv_ref_mm)
+    iwv_ref_mm = _iwv_mm(vmr_h2o, p_ref_boundaries)
+    if iwv_ref_mm <= 0:
+        logger.warning("Reference H2O column integrates to IWV=%.3g mm — skipping scaling.", iwv_ref_mm)
         return vmr_ref_centers
 
-    scale = pwv_mm / pwv_ref_mm
-    logger.info("Scaled H2O reference by %.3f: reference PWV=%.3f mm → target PWV=%.3f mm.",
-                scale, pwv_ref_mm, pwv_mm)
+    scale = iwv_mm / iwv_ref_mm
+    logger.info("Scaled H2O reference by %.3f: reference IWV=%.3f mm → target IWV=%.3f mm.",
+                scale, iwv_ref_mm, iwv_mm)
     return {**vmr_ref_centers, "h2o": vmr_h2o * scale}
 
 
 def _scale_h2o_to_rh(vmr_ref_centers, t_ref_boundaries, p_ref_boundaries, vmr_ref_boundaries,
                      rh_pct, temp_k=None):
     """Return ``vmr_ref_centers`` with H2O rescaled to the relative humidity
-    measured at the site, the fallback when no PWV is available.
+    measured at the site, the fallback when no IWV is available.
 
     RH and the air temperature ``temp_k`` (the reference temperature at the site
     when None) give the water-vapour pressure ``e = RH * e_s(T)``, with saturation
@@ -576,10 +575,10 @@ def _scale_h2o_to_rh(vmr_ref_centers, t_ref_boundaries, p_ref_boundaries, vmr_re
     scale = e_pa / (p_pa - e_pa) / float(vmr_ref_boundaries["h2o"][0])
 
     vmr_h2o = np.asarray(vmr_ref_centers["h2o"])
-    pwv_ref_mm = _pwv_mm(vmr_h2o, p_ref_boundaries)
+    iwv_ref_mm = _iwv_mm(vmr_h2o, p_ref_boundaries)
     logger.info("Scaled H2O reference by %.3f to match surface RH=%.1f%% at T=%.1f K%s: "
-                "reference PWV=%.3f mm → %.3f mm.", scale, rh_pct, t_k,
-                " (reference T)" if temp_k is None else "", pwv_ref_mm, pwv_ref_mm * scale)
+                "reference IWV=%.3f mm → %.3f mm.", scale, rh_pct, t_k,
+                " (reference T)" if temp_k is None else "", iwv_ref_mm, iwv_ref_mm * scale)
     return {**vmr_ref_centers, "h2o": vmr_h2o * scale}
 
 
@@ -602,7 +601,7 @@ def _reference_profile_path(fc: FitConfig, observation: Observation):
 
 def build_reference_atmosphere(fc: FitConfig, z_centers, z_boundaries, observation: Observation):
     """The reference atmosphere of an observation on the layer grid: T, P and VMRs at
-    its time and site, with H2O scaled to its PWV, or failing that to its relative
+    its time and site, with H2O scaled to its IWV, or failing that to its relative
     humidity at the site. A night's is that of its median time and conditions
     (:meth:`~enuma.observation.Observation.median`)."""
     ref = observation.median()
@@ -619,11 +618,11 @@ def build_reference_atmosphere(fc: FitConfig, z_centers, z_boundaries, observati
     vmr_ref_boundaries = {s: v[n:] for s, v in vmr_ref.items()}
     if winds is not None:
         winds = (winds[0][:n], winds[1][:n])
-    if ref.pwv_mm is not None:
-        vmr_ref_centers = _scale_h2o_to_pwv(vmr_ref_centers, p_ref_boundaries, ref.pwv_mm)
+    if ref.iwv_mm is not None:
+        vmr_ref_centers = _scale_h2o_to_iwv(vmr_ref_centers, p_ref_boundaries, ref.iwv_mm)
     else:
         if ref.rh_pct is None:
-            logger.warning("No PWV or relative humidity in the observation; skipping H2O scaling.")
+            logger.warning("No IWV or relative humidity in the observation; skipping H2O scaling.")
         vmr_ref_centers = _scale_h2o_to_rh(vmr_ref_centers, t_ref_boundaries, p_ref_boundaries,
                                            vmr_ref_boundaries, ref.rh_pct, ref.ambient_temp_k)
     return t_ref_centers, p_ref_centers, p_ref_boundaries, vmr_ref_centers, winds

@@ -1,8 +1,3 @@
-"""Every fit entry point: :func:`fit_spectrum` (one exposure), :func:`fit_timeseries`
-(one night) and :func:`fit_nights` (one or several nights with the learned stellar
-template); the fit they set up and solve (:class:`FitProblem`), and the NumPyro model
-they share (:func:`telluric_model`)."""
-
 import dataclasses
 import itertools
 import logging
@@ -20,13 +15,8 @@ import numpyro.handlers as handlers
 from enuma.model.setup import load_opacities, setup_model
 from enuma.model.forward import lsf_gamma_ratio, model_flux
 from enuma.config import FitConfig
-from enuma.io.results import (
-    save_best_fit_params_json,
-    save_best_fit_spectrum_txt,
-    save_line_corrections_csv,
-    save_timeseries_model_npz,
-    save_timeseries_sites_npz,
-)
+from enuma.io.data_loader import prepare_spectra
+from enuma.io.results import save_best_fit_spectrum, save_model_params
 from enuma.inference.sites import (
     PER_ORDER_SITES,
     draw_sites,
@@ -85,9 +75,10 @@ class FitResult(NamedTuple):
     sites: Dict[str, jnp.ndarray]
     #: Loss (−ln posterior up to a constant) at the start and after every iteration.
     losses: List[float]
-    #: The input data dict, as passed to the fit.
+    #: The data dict the fit used: the input as
+    #: :func:`~enuma.io.data_loader.prepare_spectra` returns it, masked and normalised.
     data: dict
-    #: Boolean pixel mask actually used in the likelihood, i.e. the loader mask
+    #: Boolean pixel mask actually used in the likelihood, i.e. the data's mask
     #: with saturated pixels (``saturation_mask_threshold``) removed.
     obs_mask: jnp.ndarray
     #: Model context (grids, opacities, reference atmosphere, GP factors, airmass).
@@ -113,8 +104,7 @@ class FitResult(NamedTuple):
     stellar_history: Optional[list] = None
     #: What the spectrum constrains of the T and H2O profiles about the best fit
     #: (posterior σ per layer, averaging kernels, DOFS), a
-    #: :class:`~enuma.inference.profile_modes.ProfileInfo`; ``None`` when the result
-    #: is rebuilt from a saved best fit.
+    #: :class:`~enuma.inference.profile_modes.ProfileInfo`.
     profile_info: Optional[ProfileInfo] = None
     #: What the spectrum constrains of the line corrections about the best fit (the
     #: retrieval σ of each), a :class:`~enuma.inference.lines.LineInfo`; ``None``
@@ -196,7 +186,8 @@ class MultiNightResult(NamedTuple):
 
 
 def likelihood_mask(data: dict, fit_config: FitConfig) -> np.ndarray:
-    """The pixels the likelihood uses: the loader's mask without the saturated pixels,
+    """The pixels the likelihood uses: the mask of the prepared data
+    (:func:`~enuma.io.data_loader.prepare_spectra`) without the saturated pixels,
     whose flux is below ``fit_config.saturation_mask_threshold``."""
     return np.asarray(data["mask"]) & (data["flux"] >= fit_config.saturation_mask_threshold)
 
@@ -214,14 +205,6 @@ def telluric_model(*, context: ModelContext, config: ModelConfig,
     fixed_values = fixed_values or {}
     sites = draw_sites(layout, context, config, dry_species, fixed_values)
     params = sites_to_params(sites, dry_species)
-
-    # Continuum smoothness: soft prior on adjacent-node differences. 
-    # cont = params.continuum_coeffs
-    # numpyro.sample(
-    #     "cont_smoothness",
-    #     dist.Normal(0.0, 0.05).expand(list(cont.shape[:-1]) + [cont.shape[-1] - 1]),
-    #     obs=jnp.diff(cont, axis=-1),
-    # )
 
     flux = model_flux(params, context, config, layout)
     scale = obs_err if obs_err is not None else 0.01
@@ -256,7 +239,8 @@ class FitProblem(NamedTuple):
               template_rv: Optional[float] = None, profile_ctx: Optional[ModelContext] = None,
               pinned: Optional[Dict[str, jnp.ndarray]] = None) -> "FitProblem":
         """Load the observation, build the context, choose the profile modes and
-        partition the sites.
+        partition the sites. ``data`` is a dict as
+        :func:`~enuma.io.data_loader.prepare_spectra` returns it.
 
         The T and H2O profiles are fitted on the modes the data constrain
         (:func:`~enuma.inference.profile_modes.fit_profile_modes`), and the line
@@ -546,22 +530,22 @@ def fit_spectrum(
     data: dict,
     fit_config: FitConfig = FitConfig(),
     *,
-    output_dir: str = "./",
+    output_dir: Optional[str] = None,
 ) -> FitResult:
     """Fit a telluric model to a single multi-order exposure.
 
     Args:
-        data: dict from ``load_fits_spectra`` (wave, flux, err, mask, observation).
+        data: dict from :func:`~enuma.io.data_loader.load_fits_spectra`, or built by
+            hand: ``wave``, ``flux`` and ``err`` ``(O, P)``, an optional ``mask`` and
+            the ``observation``. The fit masks and normalises it with
+            :func:`~enuma.io.data_loader.prepare_spectra`.
         fit_config: controls species, what to fit, polynomial degrees, GP
             priors, and optimiser settings.
-        output_dir: directory, created if needed, that receives ``best_fit.json``
-            (the best-fit parameters; see
-            :func:`~enuma.io.results.save_best_fit_params_json`), ``best_fit.txt``
-            (columns ``wavelength_nm flux_model flux_telluric mask``; see
-            :func:`~enuma.io.results.save_best_fit_spectrum_txt`), with line
-            corrections ``best_fit_lines.csv`` (one row per line; see
-            :func:`~enuma.io.results.save_line_corrections_csv`), and the diagnostic
-            plots.
+        output_dir: directory, created if needed, that receives
+            ``model_params.pkl`` (the best fit; see
+            :func:`~enuma.io.results.save_model_params`), ``best_fit.npz`` (the
+            best-fit spectrum; see :func:`~enuma.io.results.save_best_fit_spectrum`)
+            and the diagnostic plots. ``None`` (the default) writes nothing.
 
     Returns:
         A :class:`FitResult`.
@@ -569,6 +553,10 @@ def fit_spectrum(
     if fit_config.stellar_model == "gp":
         raise ValueError("stellar_model='gp' learns the stellar spectrum from a time "
                          "series; use fit_timeseries (one night) or fit_nights (several).")
+    data = prepare_spectra(data)
+    if data["flux"].ndim != 2:
+        raise ValueError("fit_spectrum fits one exposure, 'flux' (O, P); got "
+                         f"{data['flux'].shape}. Fit N exposures with fit_timeseries.")
     logger.info(
         "species=%s, fit_species=%s, backend=%s",
         list(fit_config.species), list(resolve_fit_species(fit_config)),
@@ -576,23 +564,18 @@ def fit_spectrum(
     )
     result = _fit(data, fit_config, 0)
 
-    out = Path(output_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    save_best_fit_params_json(result.params, out / "best_fit.json", species=fit_config.species,
-                              context=result.context, profile_info=result.profile_info)
-    save_best_fit_spectrum_txt(result.params, result.context, result.config,
-                               out / "best_fit.txt", mask=result.obs_mask)
-    if result.context.line_tables is not None:
-        save_line_corrections_csv(result, out / "best_fit_lines.csv")
-    
-    result.plot(output_dir)
-
+    if output_dir is not None:
+        out = Path(output_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        save_model_params(result, out / "model_params.pkl")
+        save_best_fit_spectrum(result, out / "best_fit.npz")
+        result.plot(output_dir)
     return result
 
 
 def fit_timeseries(data: dict, 
                    fit_config: FitConfig = FitConfig(),
-                   output_dir: str = "./",
+                   output_dir: Optional[str] = None,
                    ) -> FitResult:
     """Jointly fit one night of multi-exposure spectra.
 
@@ -603,18 +586,20 @@ def fit_timeseries(data: dict,
     dry-species columns lets the airmass variation over the night constrain them.
 
     Args:
-        data: night dict from :func:`~enuma.io.data_loader.load_h5_spectra` or
-            :func:`~enuma.io.data_loader.load_fits_spectra` (3-D flux): ``wave``
-            ``(O, P)`` shared by all exposures; ``flux``/``err``/``mask``
-            ``(N, O, P)``; ``observation``, whose ``airmass`` and, optionally,
-            ``mjd`` and ``baryrv`` are ``(N,)``. Without ``baryrv``, the barycentric
-            RV is derived from the target coordinates, the MJDs and the observatory.
+        data: night dict from :func:`~enuma.io.data_loader.load_fits_spectra` (3-D
+            flux), or built by hand: ``wave`` ``(O, P)`` shared by all exposures;
+            ``flux``/``err`` and the optional ``mask`` ``(N, O, P)``; ``observation``,
+            whose ``airmass`` and, optionally, ``mjd`` and ``baryrv`` are ``(N,)``.
+            Without ``baryrv``, the barycentric RV is derived from the target
+            coordinates, the MJDs and the observatory. The fit masks and normalises
+            it with :func:`~enuma.io.data_loader.prepare_spectra`.
         fit_config: fit configuration; see :class:`~enuma.config.FitConfig`.
-        output_dir: directory, created if needed, that receives ``sites.npz`` (the
-            best-fit parameters; see :func:`~enuma.io.results.save_timeseries_sites_npz`),
-            ``model.npz`` (the observed, full-model and telluric cubes; see
-            :func:`~enuma.io.results.save_timeseries_model_npz`) and the time-series
-            diagnostic plots.
+        output_dir: directory, created if needed, that receives
+            ``model_params.pkl`` (the best fit; see
+            :func:`~enuma.io.results.save_model_params`), ``best_fit.npz`` (the
+            best-fit spectra; see :func:`~enuma.io.results.save_best_fit_spectrum`)
+            and the time-series diagnostic plots. ``None`` (the default) writes
+            nothing.
 
     Returns:
         A :class:`FitResult` whose per-exposure parameters carry a leading ``(N,)``
@@ -626,8 +611,12 @@ def fit_timeseries(data: dict,
         ``stellar`` and ``stellar_history``.
     """
     if fit_config.stellar_model == "gp":
-        result = fit_nights([data], fit_config).nights[0]
+        result = fit_nights([data], fit_config).nights[0]      # prepares and checks the data
     else:
+        data = prepare_spectra(data)
+        if data["flux"].ndim != 3:
+            raise ValueError("fit_timeseries fits N exposures, 'flux' (N, O, P); got "
+                             f"{data['flux'].shape}. Fit one exposure with fit_spectrum.")
         n_exp = int(np.asarray(data["flux"]).shape[0])
         airmass = data["observation"].airmass
         _pe = lambda flag: "per-exposure" if flag else "shared"
@@ -639,13 +628,12 @@ def fit_timeseries(data: dict,
         )
         result = _fit(data, fit_config, n_exp)
 
-    out = Path(output_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    save_timeseries_sites_npz(result, out / "sites.npz")
-    save_timeseries_model_npz(result, out / "model.npz")
-
-    result.plot(output_dir)
-
+    if output_dir is not None:
+        out = Path(output_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        save_model_params(result, out / "model_params.pkl")
+        save_best_fit_spectrum(result, out / "best_fit.npz")
+        result.plot(output_dir)
     return result
 
 
@@ -704,8 +692,9 @@ def fit_nights(datasets: Sequence[dict], fit_config: FitConfig = FitConfig(), *,
 
     All nights must observe the same star with the same instrument setting. Each
     night keeps its own telluric and instrument parameters; the stellar spectrum
-    is one template, in the star's rest frame, shared by every night. Orders that
-    overlap in wavelength are first masked apart with
+    is one template, in the star's rest frame, shared by every night. Every night is
+    first masked and normalised (:func:`~enuma.io.data_loader.prepare_spectra`), and
+    orders that overlap in wavelength are masked apart with
     :func:`~enuma.inference.stellar.mask_order_overlaps`, and the results carry that
     mask. The fit then runs the loop of ``docs/stellar.rst``:
 
@@ -746,7 +735,11 @@ def fit_nights(datasets: Sequence[dict], fit_config: FitConfig = FitConfig(), *,
     fc = fit_config
     if fc.fit_windows:
         raise NotImplementedError("fit_windows is not supported with the learned template.")
-    datasets = list(datasets)
+    datasets = [prepare_spectra(d) for d in datasets]
+    for i, d in enumerate(datasets):
+        if d["flux"].ndim != 3:
+            raise ValueError(f"Night {i} must hold N exposures, 'flux' (N, O, P); got "
+                             f"{d['flux'].shape}. Fit one exposure with fit_spectrum.")
     if initial is not None and len(initial) != len(datasets):
         raise ValueError("Pass one initial fit per night.")
 
