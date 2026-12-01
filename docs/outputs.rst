@@ -22,24 +22,25 @@ The fit result
    * - ``params``
      - Best-fit parameters as a :class:`~enuma.state.ModelParameters` (see below).
    * - ``sites``
-     - The same values as a flat dict, e.g. ``{"t_latent": ..., "dry_vmr_co2":
-       ..., "wave_coeffs": ...}``. Convenient for saving with ``np.savez``.
+     - ``params`` as a flat dict, e.g. ``{"t_latent": ..., "dry_vmr_co2":
+       ..., "wave_coeffs": ...}``, computed from it. Convenient for saving
+       with ``np.savez``.
    * - ``losses``
      - Loss (−ln posterior up to a constant) at the start and after every iteration.
    * - ``data``, ``obs_mask``
-     - The data dict the fit used, masked and normalised by
+     - The :class:`~enuma.observation.Spectra` the fit used, masked and normalised by
        :func:`~enuma.io.data_loader.prepare_spectra`, and the pixel mask actually
        used (its mask minus saturated pixels).
    * - ``context``, ``config``
      - Model context (grids, opacities, reference atmosphere) and static model
        configuration. Pass them with ``params`` to
        :func:`~enuma.model.forward.forward_model` to recompute the model.
+       ``config.n_exp`` is the number of exposures (0 for a single exposure), and
+       ``config.per_exposure`` lists the parameters fitted per exposure.
    * - ``fit_config``
      - The :class:`~enuma.config.FitConfig` used.
-   * - ``dry_species``, ``layout``
-     - Dry species with a column parameter, and the per-exposure layout
-       (``layout.n_exp`` exposures; ``layout.per_exposure`` lists the parameters
-       fitted per exposure).
+   * - ``dry_species``
+     - Dry species with a column parameter.
    * - ``param_history``
      - Parameter traces over the optimisation, used by the convergence plot.
    * - ``profile_info``
@@ -63,7 +64,7 @@ To recompute the best-fit model:
     transmission = telluric_only(result.params, result.context, result.config)
 
     # for time series: (N, O, P)
-    model = forward_model_batched(res.params, res.context, res.config, res.layout)
+    model = forward_model_batched(result.params, result.context, result.config)
 
 ``telluric_only`` returns the pure telluric transmission (no continuum, no star).
 Dividing the observed spectrum by it gives the telluric-corrected spectrum.
@@ -182,6 +183,21 @@ diagnostic plots; by default they write nothing. To save a result later, call
 :func:`~enuma.io.results.save_model_params`,
 :func:`~enuma.io.results.save_best_fit_spectrum` and ``result.plot(output_dir)``.
 
+To keep the fits of several spectra in one directory, give each fit a ``suffix``. It
+ends every file name, before the extension: ``suffix="zetCMa"`` writes
+``model_params_zetCMa.pkl``, ``best_fit_zetCMa.npz`` and plots such as
+``fit_instrument_zetCMa.png``. ``result.plot(output_dir, suffix)`` takes one too.
+
+.. code-block:: python
+
+    from enuma import FitConfig, fit_spectrum, load_fits_spectra
+
+    fc = FitConfig(fit_species=("h2o", "co2", "ch4", "co"))
+    for star in ("zetCMa", "betCMa"):
+        data = load_fits_spectra(f"{star}.fits", wave_range=(2050, 2500),
+                                 observatory="paranal")
+        fit_spectrum(data, fc, output_dir="fit_out", suffix=star)
+
 ``model_params.pkl``
     The best fit: the fields of the ``FitResult`` as a pickled dict, its arrays NumPy
     arrays, except:
@@ -191,18 +207,17 @@ diagnostic plots; by default they write nothing. To save a result later, call
       (``context``): the T and H2O mode bases (``temp_basis``, ``h2o_basis``) and
       their latents' prior σ (``temp_latent_sd``, ``h2o_latent_sd``), each
       exposure's barycentric RV term (``baryrv``, km/s) and the stellar template on
-      the model grid (``stellar_template``, ``stellar_dv_kms``); and, with line
+      the model grid (``stellar_template``); and, with line
       corrections (:ref:`method-lines`), the rows in the line list of the corrected
       lines (``line_rows``). The opacity grids and line tables are large and are
       loaded again;
-    * ``sites`` and ``obs_mask``, which follow from ``params`` and the data, and
-      ``param_history``.
+    * ``obs_mask``, which follows from the data, and ``param_history``.
 
     :func:`~enuma.io.results.load_model_params` rebuilds the ``FitResult`` from it and
     the data the fit was given, loaded as for the fit: with the same ``wave_range``
-    and observation keywords. It prepares and masks the data as the fit did, checks
+    and metadata keywords. It prepares and masks the data as the fit did, checks
     that it has the fit's exposures and orders, and sets the model up again for its
-    wavelengths and observation, loading the opacity grids, line tables and
+    wavelengths and metadata, loading the opacity grids, line tables and
     reference atmosphere as the fit did (a pickle runs code as it loads: load only
     files you trust):
 
@@ -217,8 +232,7 @@ diagnostic plots; by default they write nothing. To save a result later, call
     The result is the fit's, with its posterior σ (``profile_info``, ``line_info``),
     but without ``param_history``: ``result.plot()``,
     :func:`~enuma.inference.lines.line_table` and
-    :func:`~enuma.model.forward.telluric_at_airmass` work on it as on the fit's own. The
-    CLI ``plot`` command does this and redraws the diagnostic plots.
+    :func:`~enuma.model.forward.telluric_at_airmass` work on it as on the fit's own.
 
     A fit with the learned template (:func:`~enuma.inference.fit.fit_nights`) also
     masked where orders overlap, weighing the S/N of every night. The loader masks
@@ -239,7 +253,7 @@ The wavelengths of ``best_fit.npz`` are those of
 :func:`~enuma.model.forward.corrected_wave`: each pixel's observed wavelength shifted
 by the fitted wave-shift polynomial (``wave_coeffs``, in pixels) times the pixel's
 width, the grid the model is resampled onto. The observed grid itself is
-``data["wave"]``.
+``data.wave``.
 
 
 Diagnostic plots

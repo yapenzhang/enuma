@@ -36,6 +36,7 @@ tellurics. Since every order has its own row of nodes, overlapping orders are fi
 masked apart (:func:`mask_order_overlaps`).
 """
 
+import dataclasses
 import logging
 import math
 import time
@@ -70,7 +71,8 @@ from enuma.model.forward import (
 from enuma.model.opacity import opacity_wave_grid
 from enuma.model.setup import opacities_for, per_coefficient
 from enuma.model.stellar import apply_stellar, fetch_phoenix_spectrum, normalize_template
-from enuma.state import Layout, ModelConfig, ModelContext, ModelParameters
+from enuma.observation import Spectra
+from enuma.state import ModelConfig, ModelContext, ModelParameters
 
 __all__ = [
     "StellarGrid",
@@ -260,7 +262,7 @@ def build_stellar_grid(model_waves: Sequence[np.ndarray], obs_waves: Sequence[np
                        wave, real)
 
 
-def mask_order_overlaps(datasets: Union[dict, Sequence[dict]],
+def mask_order_overlaps(datasets: Union[Spectra, Sequence[Spectra]],
                         fit_config: FitConfig = FitConfig(), *,
                         model_wave: Optional[np.ndarray] = None):
     """Mask where orders overlap, so the learned template can give each order its own
@@ -290,26 +292,26 @@ def mask_order_overlaps(datasets: Union[dict, Sequence[dict]],
     Applying it twice changes nothing.
 
     Args:
-        datasets: a night dict, or a sequence of them as for
-            :func:`~enuma.inference.fit.fit_nights`. All nights are masked at the same
-            wavelengths, since they share the template.
+        datasets: the :class:`~enuma.observation.Spectra` of a night, or a sequence
+            of them as for :func:`~enuma.inference.fit.fit_nights`. All nights are
+            masked at the same wavelengths, since they share the template.
         fit_config: the fit's configuration. Its node spacing, LSF kernel,
             wavelength-shift bounds and RV apply.
         model_wave: the opacity wavelength grid (nm); read from the opacity files
             when omitted.
 
     Returns:
-        Copies of the nights, as one dict or a list like ``datasets``, with the extra
-        pixels masked in ``mask``.
+        Copies of the nights, as one ``Spectra`` or a list like ``datasets``, with the
+        extra pixels masked in ``mask``.
     """
     fc = fit_config
-    single = isinstance(datasets, dict)
+    single = isinstance(datasets, Spectra)
     nights = [datasets] if single else list(datasets)
-    shapes = {np.shape(d["wave"]) for d in nights}
+    shapes = {d.wave.shape for d in nights}
     if len(shapes) != 1:
         raise NotImplementedError("All nights must share the instrument setting (same "
                                   f"order/pixel layout); got shapes {sorted(shapes)}.")
-    waves = [np.asarray(d["wave"]) for d in nights]
+    waves = [d.wave for d in nights]
     lnw = np.stack([np.log(w) for w in waves])                    # (nights, O, P)
     O, P = lnw.shape[1:]
 
@@ -320,14 +322,14 @@ def mask_order_overlaps(datasets: Union[dict, Sequence[dict]],
     snr2 = np.zeros(lnw.shape)                 # Σ (flux/err)² over the exposures
     u = []                                     # ln(1 + v/c) of every exposure
     for i, d in enumerate(nights):
-        flux = np.asarray(d["flux"]).reshape(-1, O, P)
-        err = np.asarray(d["err"]).reshape(-1, O, P)
-        mask = np.asarray(d.get("mask", np.ones(flux.shape, bool)), bool).reshape(-1, O, P)
+        flux = d.flux.reshape(-1, O, P)
+        err = d.err.reshape(-1, O, P)
+        mask = d.mask.reshape(-1, O, P)
         ok = mask & np.isfinite(flux) & np.isfinite(err) & (err > 0)
         valid[i] = ok.any(axis=0)
         snr2[i] = (np.where(ok, np.where(ok, flux, 0.0) / np.where(ok, err, 1.0), 0.0)
                    ** 2).sum(axis=0)
-        bary = np.atleast_1d(d["observation"].barycentric_rv(len(flux)))
+        bary = np.atleast_1d(d.meta.barycentric_rv(len(flux)))
         u.append(np.log1p((fc.rv_kms + bary) / C_KMS))
 
     # Sizes as in build_stellar_grid. The gap the template needs leaves room for the
@@ -395,10 +397,8 @@ def mask_order_overlaps(datasets: Union[dict, Sequence[dict]],
                     "S/N²) to give each order its own template nodes.",
                     int((cut & valid).sum(axis=(1, 2)).max()), n_pairs,
                     100 * float(snr2[cut].sum()) / total)
-    out = []
-    for d, c in zip(nights, cut):
-        mask = np.asarray(d.get("mask", np.ones(np.shape(d["flux"]), bool)), bool)
-        out.append({**d, "mask": mask & ~c.reshape((1,) * (mask.ndim - 2) + c.shape)})
+    out = [dataclasses.replace(d, mask=d.mask & ~c.reshape((1,) * (d.mask.ndim - 2) + c.shape))
+           for d, c in zip(nights, cut)]
     return out[0] if single else out
 
 
@@ -487,9 +487,9 @@ def _matern_band(real: jnp.ndarray, h: jnp.ndarray, ell: jnp.ndarray, block: int
 # Normal equations: A_n read off the forward model, one JVP per node group
 # ---------------------------------------------------------------------------
 
-@partial(jax.jit, static_argnames=("config", "layout", "spec"))
+@partial(jax.jit, static_argnames=("config", "spec"))
 def normal_equations(params: ModelParameters, ctx: ModelContext, config: ModelConfig,
-                     layout: Layout, obs_flux: jnp.ndarray, obs_w: jnp.ndarray,
+                     obs_flux: jnp.ndarray, obs_w: jnp.ndarray,
                      beta0: jnp.ndarray, geom: NightGeometry, spec: ProbeSpec):
     """Accumulate one night's normal equations at the expansion point ``beta0``.
 
@@ -527,7 +527,7 @@ def normal_equations(params: ModelParameters, ctx: ModelContext, config: ModelCo
     ci4 = jnp.arange(n_chunk)[None, :, None, None]
     pi4 = jnp.arange(C)[None, None, :, None]
 
-    mapped = exposure_inputs(params, ctx, config, layout)
+    mapped = exposure_inputs(params, ctx, config)
     mapped["obs"] = obs_flux
     mapped["w"] = obs_w
 
@@ -594,9 +594,9 @@ def normal_equations(params: ModelParameters, ctx: ModelContext, config: ModelCo
     return band, b, chi2, overflow
 
 
-@partial(jax.jit, static_argnames=("config", "layout"))
+@partial(jax.jit, static_argnames=("config",))
 def refit_continuum(params: ModelParameters, ctx: ModelContext, config: ModelConfig,
-                    layout: Layout, obs_flux: jnp.ndarray, obs_w: jnp.ndarray,
+                    obs_flux: jnp.ndarray, obs_w: jnp.ndarray,
                     prior_sigma: float = 0.1) -> jnp.ndarray:
     """MAP per-exposure continuum weights with everything else fixed.
 
@@ -608,7 +608,7 @@ def refit_continuum(params: ModelParameters, ctx: ModelContext, config: ModelCon
     Returns ``(N, O, n_weights)``.
     """
     ones = jnp.ones_like(params.continuum_coeffs)
-    g = forward_model_batched(params._replace(continuum_coeffs=ones), ctx, config, layout)
+    g = forward_model_batched(params._replace(continuum_coeffs=ones), ctx, config)
     Bm = ctx.cont_bspline_matrix                                     # (P, k)
     lam = 1.0 / prior_sigma ** 2
     M = jnp.einsum("pk,nop,pl->nokl", Bm, obs_w * g * g, Bm,
@@ -724,7 +724,6 @@ class _Night(NamedTuple):
     """One night as the star step uses it."""
     context: ModelContext     # template mode, without the template
     config: ModelConfig
-    layout: Layout
     flux: jnp.ndarray         # (N, O, P) observed flux, 0 where masked
     w: jnp.ndarray            # (N, O, P) inverse variances, 0 where masked
     geom: NightGeometry
@@ -775,7 +774,7 @@ def _night_on_grid(problem, wave: np.ndarray, model_wave: np.ndarray, flux: jnp.
     window = 8 * math.ceil((grid.block + (_CHUNK_PIXELS - 1) * step * 1.25 + 8) / 8)
     spec = ProbeSpec(block=grid.block, chunk=_CHUNK_PIXELS, window=window,
                      n_pad=grid.n_pad, n_model=int(model_wave.size), h_ln=float(h_ln))
-    return _Night(problem.context, problem.config, problem.layout, flux, w, geom, spec)
+    return _Night(problem.context, problem.config, flux, w, geom, spec)
 
 
 def _reference_on_nodes(fc: FitConfig, grid: StellarGrid, vsini_kms: float) -> np.ndarray:
@@ -840,8 +839,8 @@ class TemplateSolver:
 
     Args:
         problems: per night, the :class:`~enuma.inference.fit.FitProblem` in template
-            mode, of which the solver uses ``context``, ``config``, ``layout``,
-            ``obs_flux``, ``obs_err`` and ``obs_mask``, as
+            mode, of which the solver uses ``context``, ``config``, ``obs_flux``,
+            ``obs_err`` and ``obs_mask``, as
             :func:`~enuma.inference.fit.fit_nights` builds them.
         waves: per night, the observed ``(O, P)`` wavelengths (nm).
         params: per night, the starting tellurics; their wavelength-solution shifts
@@ -923,7 +922,7 @@ class TemplateSolver:
         t0 = time.time()
         G = b = chi2_0 = None
         for night, p in zip(self.nights, params):
-            Gn, bn, cn, overflow = normal_equations(p, night.context, night.config, night.layout,
+            Gn, bn, cn, overflow = normal_equations(p, night.context, night.config,
                                                     night.flux, night.w, self.beta,
                                                     night.geom, night.spec)
             if bool(overflow):
@@ -977,8 +976,7 @@ class TemplateSolver:
         """Night ``i``'s continuum weights refitted to the current template, which they
         enter linearly (:func:`refit_continuum`)."""
         night = self.nights[i]
-        return refit_continuum(params, self.context(i), night.config, night.layout,
-                               night.flux, night.w)
+        return refit_continuum(params, self.context(i), night.config, night.flux, night.w)
 
     def context(self, i: int) -> ModelContext:
         """Night ``i``'s model context, carrying the current template on its model grid."""

@@ -14,6 +14,7 @@ import jax
 import matplotlib.pyplot as plt
 import numpy as np
 
+from enuma._paths import add_suffix
 from enuma.model.forward import forward_model_batched
 from enuma.plotting.timeseries import night_wave
 
@@ -75,11 +76,11 @@ def plot_static_residuals(result, output_path: str = "static_residuals.pdf"):
     ``result`` is a :class:`~enuma.inference.fit.FitResult` from a time-series fit.
     """
     wave = night_wave(result)                                      # (O, P)
-    obs = np.asarray(result.data["flux"])                          # (N, O, P)
-    err = np.asarray(result.data["err"])
+    obs = result.data.flux                          # (N, O, P)
+    err = result.data.err
     msk = np.asarray(jax.device_get(result.obs_mask)).astype(bool)
     full = np.asarray(jax.device_get(forward_model_batched(
-        result.params, result.context, result.config, result.layout)))
+        result.params, result.context, result.config)))
     with np.errstate(divide="ignore", invalid="ignore"), warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         resid = np.where(msk & (full != 0), obs / full - 1.0, np.nan)
@@ -137,17 +138,22 @@ def plot_stellar_history(history, output_path: str = "stellar_history.pdf"):
     logger.info("Saved stellar-template history → %s", output_path)
 
 
-def plot_stellar_diagnostics(result, output_dir: str) -> None:
+def plot_stellar_diagnostics(result, output_dir: str, suffix: str = "") -> None:
     """Write the learned-template diagnostics to ``output_dir`` and save the
-    template itself as ``stellar_template.npz``.
+    template itself as ``stellar_template.npz``, every file name ending in
+    ``_<suffix>`` when ``suffix`` is given (``stellar_template_<suffix>.npz``).
 
     ``result`` is a :class:`~enuma.inference.fit.FitResult` with ``stellar`` set.
     """
     out = pathlib.Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
-    plot_stellar_template(result, output_path=str(out / "stellar_template.pdf"))
-    plot_static_residuals(result, output_path=str(out / "static_residuals.pdf"))
+
+    def path(name: str) -> str:
+        return add_suffix(out / name, suffix)
+
+    plot_stellar_template(result, output_path=path("stellar_template.pdf"))
+    plot_static_residuals(result, output_path=path("static_residuals.pdf"))
     if result.stellar_history:
-        plot_stellar_history(result.stellar_history, output_path=str(out / "stellar_history.pdf"))
-    result.stellar.save(str(out / "stellar_template.npz"))
+        plot_stellar_history(result.stellar_history, output_path=path("stellar_history.pdf"))
+    result.stellar.save(path("stellar_template.npz"))
     logger.info("Saved learned-template diagnostics → %s", out)

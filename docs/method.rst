@@ -161,17 +161,21 @@ Line corrections do not yet combine with ``wind_enabled`` or ``fit_windows``.
 .. What a fit needs to compute a line is tabulated once, offline, from the line list
 .. behind the grids:
 
-.. .. code-block:: console
+.. .. code-block:: python
 
-..     $ python -m enuma build-lines --input-dir /path/to/input_data
+..     from enuma.model.lines import build_line_table
 
-.. ``--input-dir`` holds the line list in HITRAN format (``hitran_numbering_atm_*.par``),
-.. ``molparam.csv`` and the partition sums ``q<id>.txt``. The command writes
-.. ``data/lines/<species>.hdf5`` (``--line-dir``) for H2O, CO2, CH4, N2O, CO, O3 and O2
-.. (``--species``). For each line it holds the line's parameters, its peak optical depth,
+..     for species in ("h2o", "co2", "ch4", "n2o", "co", "o3", "o2"):
+..         build_line_table(species, "/path/to/input_data")
+
+.. The input directory holds the line list in HITRAN format
+.. (``hitran_numbering_atm_*.par``), ``molparam.csv`` and the partition sums
+.. ``q<id>.txt``. :func:`~enuma.model.lines.build_line_table` writes
+.. ``data/lines/<species>.hdf5`` (``line_dir``) for H2O, CO2, CH4, N2O, CO, O3 and O2.
+.. For each line it holds the line's parameters, its peak optical depth,
 .. its prior σ and its strength at every node of the grid. The strength needs the whole
 .. line list, since the grid merges weak lines into a stronger neighbour; the rest of the
-.. line at a node follows from its parameters. The command applies the conventions of
+.. line at a node follows from its parameters. It applies the conventions of
 .. the pyROX run that made the grids, fixed in :mod:`enuma.model.lines`:
 
 .. * each isotopologue on its own (those numbered 0 to 9), with the listed strengths,

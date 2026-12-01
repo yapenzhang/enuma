@@ -40,7 +40,7 @@ from enuma.inference.profile_modes import (
 )
 from enuma.inference.sites import LINE_SITES, partition_sites
 from enuma.model.lines import CorrectedLines, subset_lines
-from enuma.state import Layout, ModelConfig, ModelContext, ModelParameters, params_to_sites, sites_to_params
+from enuma.state import ModelConfig, ModelContext, ModelParameters, params_to_sites, sites_to_params
 
 __all__ = [
     "LineInfo",
@@ -62,8 +62,7 @@ def line_singular_values(params: ModelParameters, ctx: ModelContext, config: Mod
     (see the module docstring), for ``n_exp`` exposures like this one sharing the
     corrections."""
     tables = ctx.line_tables
-    K = _line_columns_K(params_to_sites(params), names, ctx, config,
-                        tuple(params.dry_vmr_scalars))
+    K = _line_columns_K(params_to_sites(params), names, ctx, config)
     use = np.asarray(mask, bool).ravel()
     weight = np.zeros(use.size)
     weight[use] = 1.0 / np.asarray(err).ravel()[use]
@@ -91,7 +90,7 @@ def line_singular_values(params: ModelParameters, ctx: ModelContext, config: Mod
     return lam
 
 
-def select_lines(ctx: ModelContext, config: ModelConfig, layout: Layout, obs_err, obs_mask,
+def select_lines(ctx: ModelContext, config: ModelConfig, obs_err, obs_mask,
                  fit_config: FitConfig, dry_species: Tuple[str, ...]
                  ) -> Tuple[ModelContext, ModelConfig]:
     """``(ctx, config)`` with only the line corrections the data measure: those with
@@ -106,7 +105,7 @@ def select_lines(ctx: ModelContext, config: ModelConfig, layout: Layout, obs_err
     tables = ctx.line_tables
     if tables is None:
         return ctx, config
-    fixed, init = partition_sites(ctx, config, fit_config, dry_species, layout)
+    fixed, init = partition_sites(ctx, config, fit_config, dry_species)
     names = tuple(name for name in LINE_SITES if name in init)
     n_s, n_w = tables.prior_strength.shape[0], tables.prior_width.shape[0]
     keep_s = np.full(n_s, _STRENGTH in names)
@@ -114,9 +113,9 @@ def select_lines(ctx: ModelContext, config: ModelConfig, layout: Layout, obs_err
     shape_sites = sum(name in names for name in (_WIDTH, _SHIFT))
     lam_min, cap = fit_config.line_min_singular_value, fit_config.line_max_parameters
     if names and (lam_min is not None or keep_s.sum() + shape_sites * keep_w.sum() > cap):
-        params = sites_to_params({**fixed, **init}, dry_species)
-        p, c, e, m = _middle_exposure(params, ctx, config, layout, obs_err, obs_mask)
-        lam = line_singular_values(p, c, config, e, m, names, max(layout.n_exp, 1))
+        params = sites_to_params({**fixed, **init})
+        p, c, e, m = _middle_exposure(params, ctx, config, obs_err, obs_mask)
+        lam = line_singular_values(p, c, config, e, m, names, max(config.n_exp, 1))
         lam_s = lam.get(_STRENGTH, np.zeros(n_s))
         lam_w = np.maximum(lam.get(_WIDTH, np.zeros(n_w)), lam.get(_SHIFT, np.zeros(n_w)))
         # A line's width and shift only with its strength: they count as measured no better
@@ -169,9 +168,9 @@ def line_posterior(result) -> LineInfo:
     names = [name for name in LINE_SITES if name in free]
     out = {name: (np.zeros(0), np.zeros(0)) for name in LINE_SITES}
     if names:
-        state = _build_state_vector(ctx, result.config, result.layout, free, result.dry_species)
-        p, c, e, m = _middle_exposure(result.params, ctx, result.config, result.layout,
-                                      np.asarray(result.data["err"]), result.obs_mask)
+        state = _build_state_vector(ctx, result.config, free, result.dry_species)
+        p, c, e, m = _middle_exposure(result.params, ctx, result.config,
+                                      result.data.err, result.obs_mask)
         KtSeK = _normal_equations(p, c, result.config, e, m, state.names)[0]
         for name in names:
             prior = np.diag(state.Sa_sqrt)[state.spans[name]]

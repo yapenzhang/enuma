@@ -12,7 +12,7 @@ from enuma.model.lines import line_optical_depth
 from enuma.model.profile import _iwv_mm
 from enuma.model.stellar import apply_stellar
 from enuma.model.voigt import voigt_profile
-from enuma.state import DRY_PREFIX, Layout, ModelConfig, ModelContext, ModelParameters
+from enuma.state import DRY_PREFIX, ModelConfig, ModelContext, ModelParameters
 
 __all__ = [
     "LSF_PROFILE_CHOICES",
@@ -261,7 +261,7 @@ def integrated_water_vapour(ctx: ModelContext, params: ModelParameters) -> float
     """Zenith integrated water vapour (IWV) of the model's H2O profile
     (:func:`get_layer_properties`), in mm. It is integrated over the layers as the
     reference profile is scaled to
-    :attr:`Observation.iwv_mm <enuma.observation.Observation.iwv_mm>` at setup, so the two
+    :attr:`ObsMetaData.iwv_mm <enuma.observation.ObsMetaData.iwv_mm>` at setup, so the two
     compare directly. A single exposure; NumPy, on the host."""
     if "h2o" not in ctx.vmr_ref_centers:
         raise ValueError("The model has no H2O; add 'h2o' to FitConfig.species.")
@@ -320,7 +320,7 @@ def _optical_depth(ctx: ModelContext, params: ModelParameters,
     When ``config.wind_enabled`` the per-layer GDAS line-of-sight wind Doppler-
     shifts each layer's opacity before the column is summed, applied to first
     order as ``tau ≈ A − (1/Δv)·dB/ds`` (see ``enuma.model.profile`` /
-    ``Observation.wind_los_kms`` for the wind profile and projection).
+    ``ObsMetaData.wind_los_kms`` for the wind profile and projection).
     """
     p_centers, t_centers, n_col_air, gas_mixing = get_layer_properties(ctx, params)
     corner_idx, corner_weights = _mesh_weights(ctx, p_centers, t_centers)
@@ -439,7 +439,7 @@ def _transmission(params: ModelParameters, ctx: ModelContext,
 
     if config.stellar_enabled:
         stellar = apply_stellar(
-            ctx.stellar_template, ctx.stellar_dv_kms,
+            ctx.stellar_template, ctx.model_dv_kms,
             net_stellar_rv(ctx, params), params.vsini,
             half_width=config.stellar_rot_half_width,
             epsilon=config.stellar_epsilon,
@@ -485,13 +485,13 @@ _EXPOSURE_CTX = ("airmass", "baryrv", "wind_v_los")
 
 
 def exposure_inputs(params: ModelParameters, ctx: ModelContext,
-                    config: ModelConfig, layout: Layout) -> dict:
+                    config: ModelConfig) -> dict:
     """The per-exposure fields of a night by name, each with a leading ``(N,)`` axis,
     for :func:`jax.lax.map` / :func:`jax.lax.scan` over exposures."""
     def stack(value, site_name):
         """Pass a per-exposure leaf through; broadcast a shared leaf to ``(N, …)``."""
         v = jnp.asarray(value)
-        return v if site_name in layout.per_exposure else jnp.broadcast_to(v, (layout.n_exp,) + v.shape)
+        return v if site_name in config.per_exposure else jnp.broadcast_to(v, (config.n_exp,) + v.shape)
 
     mapped = {name: stack(getattr(params, name), name) for name in _EXPOSURE_PARAMS[:-1]}
     mapped["dry_vmr_scalars"] = {s: stack(v, f"{DRY_PREFIX}{s}") for s, v in params.dry_vmr_scalars.items()}
@@ -509,18 +509,18 @@ def exposure_slice(params: ModelParameters, ctx: ModelContext,
             ctx._replace(**{name: ex[name] for name in _EXPOSURE_CTX if name in ex}))
 
 
-def exposures(params: ModelParameters, ctx: ModelContext, config: ModelConfig, layout: Layout,
+def exposures(params: ModelParameters, ctx: ModelContext, config: ModelConfig,
               indices: Optional[Sequence[int]] = None
               ) -> Iterator[Tuple[ModelParameters, ModelContext]]:
     """Single-exposure ``(params, ctx)`` of every exposure of a night, or of those at
     ``indices``, one after the other: for loops on the host."""
-    mapped = exposure_inputs(params, ctx, config, layout)
-    for i in range(layout.n_exp) if indices is None else indices:
+    mapped = exposure_inputs(params, ctx, config)
+    for i in range(config.n_exp) if indices is None else indices:
         yield exposure_slice(params, ctx, jax.tree_util.tree_map(lambda a: a[i], mapped))
 
 
 def forward_model_batched(params: ModelParameters, ctx: ModelContext,
-                          config: ModelConfig, layout: Layout) -> jnp.ndarray:
+                          config: ModelConfig) -> jnp.ndarray:
     """Modelled flux for a timeseries, ``(N, n_orders, n_pixels)``.
 
     Reuses the single-exposure :func:`forward_model` unchanged, mapped over the N
@@ -529,15 +529,14 @@ def forward_model_batched(params: ModelParameters, ctx: ModelContext,
     def one(ex):
         return forward_model(*exposure_slice(params, ctx, ex), config)
 
-    return jax.lax.map(one, exposure_inputs(params, ctx, config, layout))
+    return jax.lax.map(one, exposure_inputs(params, ctx, config))
 
 
-def model_flux(params: ModelParameters, ctx: ModelContext, config: ModelConfig,
-               layout: Layout = Layout()) -> jnp.ndarray:
-    """Modelled flux of a single exposure (``layout.n_exp == 0``: :func:`forward_model`)
+def model_flux(params: ModelParameters, ctx: ModelContext, config: ModelConfig) -> jnp.ndarray:
+    """Modelled flux of a single exposure (``config.n_exp == 0``: :func:`forward_model`)
     or of a night (:func:`forward_model_batched`)."""
-    if layout.n_exp:
-        return forward_model_batched(params, ctx, config, layout)
+    if config.n_exp:
+        return forward_model_batched(params, ctx, config)
     return forward_model(params, ctx, config)
 
 
@@ -554,18 +553,18 @@ def telluric_at_airmass(result, airmass, *, iwv_mm=None) -> np.ndarray:
         iwv_mm: the zenith integrated water vapour (mm) to scale the fitted H2O profile
             to, by one factor that keeps its shape: a scalar, or an array that
             broadcasts with ``airmass``, such as the IWV the science headers record
-            (``Observation.iwv_mm``). It is on the scale of
+            (``ObsMetaData.iwv_mm``). It is on the scale of
             :func:`integrated_water_vapour`, which gives the IWV of the fitted
             profile. ``None`` keeps the fitted profile.
 
     Returns:
-        The transmission on the pixels of the fitted spectrum (``data["wave"]``):
+        The transmission on the pixels of the fitted spectrum (``data.wave``):
         ``(O, P)`` for a scalar ``airmass`` and ``iwv_mm``, else with their broadcast
         shape in front, e.g. ``(M, O, P)`` for ``M`` airmasses.
     """
-    if result.layout.n_exp:
+    if result.config.n_exp:
         raise ValueError("telluric_at_airmass takes the fit of a single exposure; this "
-                         f"is a series of {result.layout.n_exp} exposures.")
+                         f"is a series of {result.config.n_exp} exposures.")
     params, context, config = result.params, result.context, result.config
 
     airmass = np.asarray(airmass, dtype=float)

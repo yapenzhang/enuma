@@ -1,3 +1,6 @@
+"""
+Configuration entry point for every user knob.
+"""
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
@@ -6,16 +9,14 @@ __all__ = ["FitConfig"]
 
 @dataclass(frozen=True)
 class FitConfig:
-    """Configuration for a telluric fit: the single entry point for every user knob.
-
-    ``FitConfig`` is a frozen dataclass; build one with keyword arguments and derive
-    variants with ``dataclasses.replace(fc, fit_continuum=False)``. The fields fall into
-    these groups:
+    """Configuration for a telluric fit. Build one with keyword arguments and derive
+    variants with ``dataclasses.replace(fc, fit_continuum=False)``, for example. 
+    The fields fall into these groups:
 
     * **Species and free parameters**: ``species``, ``fit_species``, and the
       ``fit_*`` toggles that make each parameter group free or pinned.
     * **Time series**: the ``*_per_exposure`` flags, which choose whether a parameter
-      group is fitted per exposure or shared across a night
+      is fitted per exposure or shared across a night
       (:func:`~enuma.inference.fit.fit_timeseries` only).
     * **Model sizes**: polynomial degrees and continuum B-spline nodes.
     * **Instrument priors**: widths of the wavelength-shift and resolution
@@ -32,13 +33,6 @@ class FitConfig:
       knobs, which learn the stellar spectrum from the data.
     * **Line corrections**: the ``fit_line_*`` toggles and ``line_*`` knobs, which
       correct the strength, width and position of single lines of the line list.
-
-    Names are case-insensitive (canonicalised to lower case), and sequences are
-    converted to tuples on construction.
-
-    What was observed (the observatory, the target, the time, the airmass and the
-    conditions at the site) is not configuration: it travels with the data as its
-    :class:`~enuma.observation.Observation`.
     """
 
     # ---- Species and free parameters ----
@@ -246,7 +240,7 @@ class FitConfig:
     #: Fit a strength correction ``ln(S / S_list)`` for every line of the line tables
     #: that is strong enough (``line_strength_tau_min``) and that the spectrum measures
     #: (``line_min_singular_value``). The tables are built once, with
-    #: ``enuma build-lines``.
+    #: :func:`~enuma.model.lines.build_line_table`.
     fit_line_strengths: bool = False
     #: Fit a correction ``ln(γ / γ_list)`` of the collisional half-width of the strong
     #: lines (``line_width_tau_min``), with their strength: needs ``fit_line_strengths``.
@@ -284,9 +278,7 @@ class FitConfig:
 
     def __post_init__(self):
         """Canonicalise (lower-case names, tuple-convert sequences) and validate the
-        config-only invariants in place, so every ``FitConfig`` is canonical once
-        constructed. Model-layer choice membership (GP kernel, LSF profile,
-        reference-profile source) is checked in ``setup_model``.
+        config-only invariants in place.
         """
         _set = object.__setattr__
         _set(self, "species", tuple(x.lower() for x in self.species))

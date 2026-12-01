@@ -32,15 +32,11 @@ dependencies = [
 dev = [
     "pytest",
     "pytest-benchmark",
-    "pyyaml",
 ]
 
 [project.urls]
 "Homepage" = "https://github.com/yapenzhang/enuma"
 "Documentation" = "https://enuma.readthedocs.io/"
-
-[project.scripts]
-enuma = "enuma.cli:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

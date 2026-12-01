@@ -4,7 +4,7 @@ Get started
 ###########
 
 *enuma* fits telluric absorption in high-resolution spectra by optimising a
-differentiable physical model. The typical workflow is: load observations, build a
+differentiable physical model. The typical workflow is: load observations, build a configuration
 :class:`~enuma.config.FitConfig`, run :func:`~enuma.inference.fit.fit_spectrum` (single exposure) or
 :func:`~enuma.inference.fit.fit_timeseries` (a sequence of exposures), and inspect or plot the
 resulting :class:`~enuma.inference.fit.FitResult`.
@@ -43,17 +43,17 @@ what the fitted parameters, saved files and diagnostic plots contain.
 Input data
 **********
 
-Every fit takes a plain ``dict``: the spectra as NumPy arrays, and their
-``observation``. A single exposure and a time series dataset differ only in the
-shapes: ``O`` is the number of spectral orders, ``P`` the number of pixels per
-order, and ``N`` the number of exposures.
+Every fit takes a :class:`~enuma.observation.Spectra`: the spectra as NumPy
+arrays, and their metadata ``meta``. A single exposure and a time-series dataset
+differ only in the shapes: ``O`` is the number of spectral orders, ``P`` the number
+of pixels per order, and ``N`` the number of exposures.
 The wavelengths are in vacuum and nanometers (nm) throughout.
 
 .. list-table::
    :header-rows: 1
    :widths: 14 22 26 38
 
-   * - Key
+   * - Field
      - Single exposure
      - Time series
      - Meaning
@@ -72,14 +72,21 @@ The wavelengths are in vacuum and nanometers (nm) throughout.
    * - ``mask``
      - ``(O, P)``, bool, optional
      - ``(N, O, P)``, bool, optional
-     - ``True`` for the pixels to fit. The fit also leaves out the invalid ones
-       (:ref:`preparing-data`).
-   * - ``observation``
-     - :class:`~enuma.observation.Observation`
-     - :class:`~enuma.observation.Observation`
+     - ``True`` for the pixels to fit; every pixel when not given. The fit also
+       leaves out the invalid ones (:ref:`preparing-data`).
+   * - ``meta``
+     - :class:`~enuma.observation.ObsMetaData`
+     - :class:`~enuma.observation.ObsMetaData`
      - Where, when and what was observed, and the conditions at the site (below).
 
-The :class:`~enuma.observation.Observation` holds every observation parameter of
+A ``Spectra`` checks on construction that these shapes agree, that ``meta`` has one
+value per exposure, and that every wavelength is finite. ``n_exp`` is its number of
+exposures (0 for a single exposure),
+:meth:`~enuma.observation.Spectra.exposure` gives one exposure of a night with its
+metadata, to fit it on its own, and :meth:`~enuma.observation.Spectra.take_orders`
+keeps some orders only.
+
+The :class:`~enuma.observation.ObsMetaData` holds observation metadata of
 the spectra; ``None`` marks what is unknown:
 
 .. list-table::
@@ -123,18 +130,16 @@ the spectra; ``None`` marks what is unknown:
      - Onsite relative humidity (%) and air temperature (K). They scale the
        reference H2O when ``iwv_mm`` is absent.
 
-:meth:`Observation.exposure(i) <enuma.observation.Observation.exposure>` gives the
-observation of one exposure of a night, to fit that exposure on its own. A night
-has one reference atmosphere, built for its median time and conditions
-(:meth:`Observation.median() <enuma.observation.Observation.median>`).
+A night has one reference atmosphere, built for its median time and conditions
+(:meth:`ObsMetaData.median() <enuma.observation.ObsMetaData.median>`).
 
 Loading spectra
 ---------------
 
-:func:`~enuma.io.data_loader.load_fits_spectra` reads this dict from a FITS file
+:func:`~enuma.io.data_loader.load_fits_spectra` reads the spectra from a FITS file
 with ``FLUX``, ``FLUX_ERR`` and ``WAVE`` extensions (names configurable with
 ``ext_flux``/``ext_err``/``ext_wave``). A 2-D ``FLUX`` gives a single exposure; a
-3-D ``FLUX`` gives a time series. The observation comes from, each overriding the
+3-D ``FLUX`` gives a time series. The metadata come from, each overriding the
 one before:
 
 #. the primary header, assuming ESO cards: ``RA``/``DEC``, the IWV (``TEL AMBI IWV
@@ -142,11 +147,11 @@ one before:
    RHUM`` and ``TEL AMBI TEMP``), which for a time series hold for every exposure;
    for a single exposure, also the airmass (the mean of ``TEL AIRM START/END``) and
    ``MJD-OBS``;
-#. every extension named after a per-exposure field of the observation, in upper
+#. every extension named after a per-exposure field of the metadata, in upper
    or lower case: ``MJD``, ``AIRMASS``, ``BARYRV``, ``IWV_MM``, ``RH_PCT`` and
    ``AMBIENT_TEMP_K``, with one value per exposure in the units of the table above;
 #. the keywords: the ``observatory``, which no file names, and any other
-   :class:`~enuma.observation.Observation` field, e.g. ``airmass=1.4`` for a
+   :class:`~enuma.observation.ObsMetaData` field, e.g. ``airmass=1.4`` for a
    missing or wrong value.
 
 A time series needs the airmass of every exposure: an ``AIRMASS`` extension, or
@@ -156,29 +161,29 @@ the ``airmass`` keyword. The loader also keeps only the orders lying fully insid
 error as the file records them, NaNs included; the fit masks and normalises them
 (:ref:`preparing-data`).
 
-Building the dict yourself
---------------------------
+Building the spectra yourself
+-----------------------------
 
-For other formats, build the dict directly. The flux and error can be in any
+For other formats, build the ``Spectra`` directly. The flux and error can be in any
 units and hold NaNs, and ``mask`` is optional: the fit masks and normalises the
 data itself (:ref:`preparing-data`).
 
 .. code-block:: python
 
-    from enuma import Observation
+    from enuma import ObsMetaData, Spectra
 
-    data = {
-        "wave": wave,                     # (O, P) nm
-        "flux": flux,                     # (N, O, P)
-        "err": err,                       # (N, O, P)
-        "mask": mask,                     # optional (N, O, P) bool, False to leave out
-        "observation": Observation(
+    data = Spectra(
+        wave=wave,                        # (O, P) nm
+        flux=flux,                        # (N, O, P)
+        err=err,                          # (N, O, P)
+        mask=mask,                        # optional (N, O, P) bool, False to leave out
+        meta=ObsMetaData(
             observatory="paranal",
             airmass=airmass,              # (N,)
             mjd=mjd,                      # (N,)
             ra=ra_deg, dec=dec_deg,
         ),
-    }
+    )
 
 .. _preparing-data:
 
@@ -190,14 +195,13 @@ Every fit (:func:`~enuma.inference.fit.fit_spectrum`,
 first passes its data, loaded or built by hand, through
 :func:`~enuma.io.data_loader.prepare_spectra`, which
 
-* checks the shapes, and that every wavelength is finite;
 * masks the pixels whose flux or error is not finite or whose error is not above
   ``min_err`` (``1e-10``), besides those ``mask`` leaves out;
 * normalises each order of each exposure, flux and error alike, by the 95th
   percentile of its valid flux, so that the continuum is about 1, as the
   continuum prior and the saturation mask assume.
 
-The fit result's ``data`` holds the prepared dict. Call ``prepare_spectra(data)``
+The fit result's ``data`` holds the prepared spectra. Call ``prepare_spectra(data)``
 to see what the fit sees.
 
 
@@ -212,7 +216,7 @@ profile. Pass any astropy site name
 (``astropy.coordinates.EarthLocation.get_site_names()``, e.g. ``"paranal"``,
 ``"keck"``, ``"gemini_south"``) or an ``EarthLocation`` to the loader
 (``load_fits_spectra(..., observatory="paranal")``) or to the
-:class:`~enuma.observation.Observation`. When astropy can't resolve the site (e.g.
+:class:`~enuma.observation.ObsMetaData`. When astropy can't resolve the site (e.g.
 offline), pass its coordinates instead: ``observatory=(lat_deg, lon_deg, alt_m)``.
 
 
@@ -331,14 +335,12 @@ exposure).
 .. Limiting CPU usage
 .. ------------------
 
-.. On CPU, JAX uses every core by default. To cap it, call
-.. :func:`enuma.backend.set_num_threads` before the first computation, or export
-.. ``ENUMA_NUM_THREADS`` before starting Python (the CLI also takes ``--threads``):
+.. On CPU, JAX uses every core by default. To cap it, export ``ENUMA_NUM_THREADS``
+.. before starting Python:
 
-.. .. code-block:: python
+.. .. code-block:: console
 
-..     import enuma
-..     enuma.set_num_threads(4)  # at most ~400% CPU
+..     $ ENUMA_NUM_THREADS=4 python fit.py   # at most ~400% CPU
 
 
 .. _timeseries:
@@ -413,7 +415,7 @@ independently except for the stellar parameters. A sensible starting point is:
   **resolution** and **wavelength solution**, to reduce the number of free
   parameters.
 
-The barycentric velocity of each exposure is the observation's ``baryrv`` when
+The barycentric velocity of each exposure is ``meta.baryrv`` when
 present (e.g. from a ``BARYRV`` extension). Otherwise it is computed from the target
 coordinates in the header, the per-exposure MJDs and the observatory. It only
 matters when a stellar template is fitted.
@@ -440,13 +442,13 @@ evaluate its telluric model at the airmass of each science exposure with
     
     # airmass can be scalars or arrays
     # output shape: (O, P) for one airmass; (N, O, P) for N of them
-    transmission = telluric_at_airmass(fit, sci["observation"].airmass)
-    corrected = sci["flux"] / transmission
+    transmission = telluric_at_airmass(fit, sci.meta.airmass)
+    corrected = sci.flux / transmission
 
 The fitted atmosphere and instrument stay as fitted; only the airmass changes. The
 forward model runs again at each airmass: ``exp(-τ·X)`` before the LSF convolution.
 The result is the telluric transmission alone on the pixels of the standard's spectrum
-(``std["wave"]``) under its fitted wavelength solution. 
+(``std.wave``) under its fitted wavelength solution.
 
 **Water vapour.** Water changes within minutes. Pass ``iwv_mm`` to scale the fitted
 H2O profile to a different zenith integrated water vapour (IWV, mm), such as the 
@@ -458,61 +460,6 @@ the standard star is not necessarily the same as the recorded IWV value in the h
     from enuma.model.forward import integrated_water_vapour
 
     iwv_fit = integrated_water_vapour(fit.context, fit.params)
-    # iwv_fit may not equal std["observation"].iwv_mm, so maaybe scale it to the science header
-    iwv_sci = iwv_fit * sci["observation"].iwv_mm / std["observation"].iwv_mm
-    transmission = telluric_at_airmass(fit, sci["observation"].airmass, iwv_mm=iwv_sci)
-
- 
-
-Command-line interface
-**********************
-
-The package ships a small ``argparse``-based CLI for fitting a single exposure
-from a FITS file without writing Python.
-
-.. code-block:: console
-
-    # Run a fit and write model_params.pkl + best_fit.npz + the diagnostic PDFs.
-    $ python -m enuma fit zetCMa.fits \
-        --observatory paranal \
-        --species h2o,co2,ch4,co \
-        --fit-species h2o,co2,ch4 \
-        --wave-range 2050,2500 \
-        --out-dir ./fit_out
-
-    # Time the forward model on the input spectrum (warmup + N iters).
-    $ python -m enuma bench zetCMa.fits --observatory paranal --species h2o,co2 --iters 50
-
-    # Regenerate the plots from a saved best fit.
-    $ python -m enuma plot zetCMa.fits --observatory paranal \
-        --params fit_out/model_params.pkl --out-dir ./fit_out
-
-    # Build the line tables for line-list corrections, once (see the method page).
-    $ python -m enuma build-lines --input-dir /path/to/input_data
-
-Other flags include ``--fit-windows '2050,2080;2150,2180'``, ``--lsf-kernel
-kernel.txt``, ``--airmass``, and the stellar options ``--stellar-teff``,
-``--stellar-logg``, ``--stellar-feh``, ``--vsini``, ``--rv``, ``--no-fit-rv`` and
-``--no-fit-vsini``. Verbosity: ``-v`` for INFO, ``-vv`` for DEBUG (default WARNING).
-Add ``--device gpu`` to force GPU.
-Run ``python -m enuma fit --help`` for the full list.
-
-
-A YAML config mirrors :class:`~enuma.config.FitConfig` field-for-field, plus the
-:class:`~enuma.observation.Observation` fields (``observatory``, ``airmass``, …),
-which add to or override the FITS header; CLI flags override the YAML:
-
-.. code-block:: yaml
-
-    # config.yaml
-    species: ["h2o", "co2", "ch4"]
-    fit_species: ["h2o", "co2"]
-    observatory: paranal
-    reference_profile_source: gdas
-    max_iterations: 50
-    airmass: 1.4              # override a missing/wrong header value
-
-.. code-block:: console
-
-    $ python -m enuma fit zetCMa.fits --config config.yaml --out-dir ./fit_out
-
+    # iwv_fit may not equal std.meta.iwv_mm, so maaybe scale it to the science header
+    iwv_sci = iwv_fit * sci.meta.iwv_mm / std.meta.iwv_mm
+    transmission = telluric_at_airmass(fit, sci.meta.airmass, iwv_mm=iwv_sci)

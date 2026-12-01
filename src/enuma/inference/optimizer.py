@@ -56,8 +56,8 @@ _MAX_REJECTIONS = 10
 
 def _split_kwargs(model_kwargs: dict) -> Tuple[tuple, dict]:
     """``model_kwargs`` as :func:`_loss_and_grad` takes them: the hashable ones (configs,
-    layouts, name tuples, None), compile-time constants of the loss, as sorted ``(name,
-    value)`` pairs; and the arrays, and containers of them, its traced arguments.
+    name tuples, None), compile-time constants of the loss, as sorted ``(name, value)``
+    pairs; and the arrays, and containers of them, its traced arguments.
 
     The arrays go in as arguments rather than closed over. ``jax.jit`` embeds closed-over
     arrays in the program as constants, and XLA then evaluates at compile time whatever

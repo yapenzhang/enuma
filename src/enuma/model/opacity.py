@@ -38,7 +38,7 @@ class OpacityGridInfo(NamedTuple):
 
 def _decode_threads() -> int:
     """Threads that decompress opacity chunks: ``$NPROC`` when the CPU threads are
-    capped (:func:`enuma.backend.set_num_threads`), else one per CPU."""
+    capped (``ENUMA_NUM_THREADS``), else one per CPU."""
     return max(1, int(os.environ.get("NPROC") or os.cpu_count() or 1))
 
 

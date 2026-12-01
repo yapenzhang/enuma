@@ -1,11 +1,15 @@
 import logging
 import os
+from typing import Union
 
 __all__ = [
     "set_device",
-    "set_num_threads",
+    "set_log_level",
 ]
 
+logger = logging.getLogger("enuma.backend")
+
+_LOG_HANDLER = "enuma"
 _THREADS_ENV_VAR = "ENUMA_NUM_THREADS"
 _BLAS_THREAD_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
                      "VECLIB_MAXIMUM_THREADS")
@@ -19,7 +23,9 @@ def _export_thread_limit(n: int):
         os.environ.setdefault(var, str(n))
 
 
-# Applied before jax/numpy are imported so the BLAS limits bind as well.
+# ENUMA_NUM_THREADS=n, exported before starting Python, caps the CPU threads of XLA
+# and of numpy's BLAS (the ``top`` CPU% ceiling is 100*n). Applied before jax/numpy
+# are imported so that both limits bind.
 if os.environ.get(_THREADS_ENV_VAR):
     _export_thread_limit(int(os.environ[_THREADS_ENV_VAR]))
 
@@ -45,22 +51,27 @@ def set_device(device: str = "cpu"):
 
     jax.config.update("jax_platform_name", device)
     numpyro.set_platform(device)
-    print(f"Configured to use platform: {jax.default_backend().upper()}")
+    logger.info("JAX set to run on %s.", device.upper())
 
 
-def set_num_threads(n: int):
-    """Cap the number of CPU threads JAX/XLA uses (the ``top`` CPU% ceiling is ``100*n``).
+def set_log_level(level: Union[str, int] = "INFO"):
+    """Set which of enuma's messages are printed: ``"DEBUG"``, ``"INFO"`` (the
+    default from import on), ``"WARNING"`` or ``"ERROR"``, or a ``logging`` level.
 
-    Must be called BEFORE the first JAX computation; importing ``enuma`` is fine.
-    Alternatively export ``ENUMA_NUM_THREADS=n`` before starting Python, which
-    also caps numpy's BLAS threads.
+    The messages go to standard error with the time and the module, through a handler
+    of the ``enuma`` logger. They do not reach the root logger's handlers, so a
+    ``logging.basicConfig`` of your own neither repeats them nor changes their level.
     """
-    n = int(n)
-    if n < 1:
-        raise ValueError(f"n must be >= 1, got {n}")
-    from jax._src import xla_bridge
-    if getattr(xla_bridge, "_backends", None):
-        raise RuntimeError(
-            "set_num_threads() must be called before the first JAX computation; "
-            f"export {_THREADS_ENV_VAR}={n} before starting Python instead.")
-    _export_thread_limit(n)
+    package_logger = logging.getLogger("enuma")
+    if not any(h.get_name() == _LOG_HANDLER for h in package_logger.handlers):
+        handler = logging.StreamHandler()
+        handler.set_name(_LOG_HANDLER)
+        handler.setFormatter(logging.Formatter(
+            "%(asctime)s [%(name)s] %(levelname)s %(message)s", datefmt="%H:%M:%S"))
+        package_logger.addHandler(handler)
+        package_logger.propagate = False
+    package_logger.setLevel(level.upper() if isinstance(level, str) else level)
+
+
+# enuma reports its progress unless told otherwise.
+set_log_level("INFO")

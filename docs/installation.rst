@@ -74,12 +74,16 @@ Line tables
 ***********
 
 Fits that correct the line list (:ref:`method-lines`) also read
-``data/lines/<species>.hdf5``. Build them once from the line list behind the opacity
+``data/lines/<species>.hdf5``. Build them once with
+:func:`~enuma.model.lines.build_line_table`, from the line list behind the opacity
 grids (the HITRAN-format ``.par`` file, ``molparam.csv`` and the partition sums):
 
-.. code-block:: console
+.. code-block:: python
 
-    $ python -m enuma build-lines --input-dir /path/to/input_data
+    from enuma.model.lines import build_line_table
+
+    for species in ("h2o", "co2", "ch4", "n2o", "co", "o3", "o2"):
+        build_line_table(species, "/path/to/input_data")
 
 They take 25 MB for H2O, CO2, CH4, N2O, CO, O3 and O2, and are built in about 25 s.
 :attr:`FitConfig.line_dir <enuma.config.FitConfig.line_dir>` points a fit at another

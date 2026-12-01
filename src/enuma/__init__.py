@@ -17,13 +17,13 @@ template), ``enuma.io`` (loading + persistence), plus the top-level
 ``enuma.plotting``.
 """
 
-from enuma.backend import set_device, set_num_threads
+from enuma.backend import set_device, set_log_level
 from enuma.io.data_loader import (
     load_fits_spectra,
     prepare_spectra,
 )
 from enuma.model.setup import setup_model
-from enuma.observation import Observation, get_observatory
+from enuma.observation import ObsMetaData, Spectra, get_observatory
 from enuma.config import FitConfig
 from enuma.inference.fit import (
     FitResult,
@@ -35,7 +35,7 @@ from enuma.inference.fit import (
 from enuma.inference.stellar import mask_order_overlaps
 from enuma.model.forward import forward_model, forward_model_batched, telluric_at_airmass
 from enuma.io.results import load_model_params, save_best_fit_spectrum, save_model_params
-from enuma.state import Layout, ModelConfig, ModelContext, ModelParameters
+from enuma.state import ModelConfig, ModelContext, ModelParameters
 from enuma.model.stellar import (
     build_stellar_template,
     fetch_phoenix_spectrum,
@@ -45,10 +45,11 @@ from enuma.model.stellar import (
 __all__ = [
     # High-level
     "set_device",
-    "set_num_threads",
+    "set_log_level",
     "load_fits_spectra",
     "prepare_spectra",
-    "Observation",
+    "Spectra",
+    "ObsMetaData",
     "FitConfig",
     "FitResult",
     "fit_spectrum",
@@ -70,7 +71,6 @@ __all__ = [
     "setup_model",
     "forward_model",
     "forward_model_batched",
-    "Layout",
     "ModelParameters",
     "ModelContext",
     "ModelConfig",

@@ -1,13 +1,6 @@
-"""What was observed, when, and from where.
-
-:class:`Observation` holds every observation parameter of one exposure or one night:
-the observatory, the target, the time, the airmass, the conditions at the site and the
-barycentric RV. The loaders of :mod:`enuma.io.data_loader` read it from the file into
-``data["observation"]``; build one yourself for other formats. Its methods derive the
-rest with astropy: the observatory's location, the barycentric RV, and the
-line-of-sight winds.
 """
-
+Observation metadata and spectra classes.
+"""
 import dataclasses
 import logging
 from typing import NamedTuple, Optional
@@ -18,33 +11,30 @@ from astropy.coordinates import AltAz, EarthLocation, SkyCoord
 from astropy.time import Time
 
 __all__ = [
-    "PER_EXPOSURE_FIELDS",
-    "Observation",
+    "ObsMetaData",
+    "Spectra",
     "SiteLocation",
     "get_observatory",
 ]
 
 logger = logging.getLogger("enuma.observation")
 
-#: The :class:`Observation` fields with one value per exposure: ``(N,)`` for a night.
-PER_EXPOSURE_FIELDS = ("mjd", "airmass", "baryrv", "iwv_mm", "rh_pct", "ambient_temp_k")
-_SCALAR_FIELDS = ("ra", "dec")
-
-
 class SiteLocation(NamedTuple):
-    """Geodetic location of the observatory (:meth:`Observation.site`)."""
+    """Geodetic location of the observatory (:meth:`ObsMetaData.site`)."""
+    #: Latitude (deg) of the observatory.
     lat_deg: float
+    #: Longitude (deg) of the observatory.
     lon_deg: float
+    #: Altitude (m) of the observatory.
     alt_m: float
 
 
 def get_observatory(observatory) -> Optional[EarthLocation]:
     """An observatory as an astropy ``EarthLocation``.
 
-    ``observatory`` is a site name astropy can resolve (see
-    ``EarthLocation.get_site_names()``), an ``EarthLocation``, or ``(lat_deg, lon_deg,
-    alt_m)``, such as a :class:`SiteLocation`. ``None``, or a name astropy cannot
-    resolve, gives ``None``, the latter with a warning.
+    Args:
+        ``observatory``: a site name astropy can resolve (see ``EarthLocation.get_site_names()``), 
+        an ``EarthLocation``, or ``(lat_deg, lon_deg, alt_m)``.
     """
     if observatory is None:
         return None
@@ -62,29 +52,30 @@ def get_observatory(observatory) -> Optional[EarthLocation]:
         return None
 
 
-@dataclasses.dataclass(frozen=True, eq=False)
-class Observation:
-    """The observation parameters of one exposure or one night; ``None`` where unknown.
+#: The :class:`ObsMetaData` fields with one value per exposure: ``(N,)`` for a night.
+PER_EXPOSURE_FIELDS = ("mjd", "airmass", "baryrv", "iwv_mm", "rh_pct", "ambient_temp_k")
 
-    Every field but ``observatory``, ``ra`` and ``dec`` is per exposure
-    (:data:`PER_EXPOSURE_FIELDS`): one value for a single exposure, an ``(N,)`` array
-    for a night of ``N`` exposures. The reference atmosphere of a night is built for
-    its :meth:`median` values. Derive variants with ``dataclasses.replace``, e.g. to
-    correct a header value: ``dataclasses.replace(observation, airmass=1.4)``.
+@dataclasses.dataclass(frozen=True, eq=False)
+class ObsMetaData:
+    """The observation parameters of one exposure or N exposures.
+
+    Every field but ``observatory``, ``ra`` and ``dec`` is per exposure: an ``(N,)`` array.
+    The reference atmosphere of a time-series is built for its :meth:`median` values. 
+    Change values with ``dataclasses.replace``, e.g. to correct a header value: 
+    ``dataclasses.replace(meta, airmass=1.4)``.
     """
 
     #: Observatory: an astropy site name (``EarthLocation.get_site_names()``, e.g.
     #: ``"paranal"``, ``"keck"``), an ``EarthLocation``, or ``(lat_deg, lon_deg,
     #: alt_m)`` when astropy cannot resolve the site (e.g. offline). Required: it sets
     #: the surface altitude of the model atmosphere, the barycentric RV, and the
-    #: location of the ``gdas`` profile.
+    #: location of the GDAS atmospheric profile.
     observatory: object = None
     #: Target right ascension (ICRS, deg).
     ra: Optional[float] = None
     #: Target declination (ICRS, deg).
     dec: Optional[float] = None
-    #: Observation time (MJD, UTC). It selects the GDAS profile, dates the CO2, CH4
-    #: and N2O abundances, and gives the barycentric RV.
+    #: Observation time (MJD, UTC). It selects the GDAS profile and gives the barycentric RV.
     mjd: object = None
     #: Airmass. A single exposure without one is fitted at airmass 1, with a warning.
     airmass: object = None
@@ -94,22 +85,21 @@ class Observation:
     #: Integrated water vapour (IWV) at the site (mm), which the reference H2O
     #: profile is scaled to.
     iwv_mm: object = None
-    #: Relative humidity at the site (%). Without ``iwv_mm`` it scales the reference
-    #: H2O profile, at ``ambient_temp_k``.
+    #: Relative humidity at the site (%). It scales the reference H2O profile 
+    #: in the absence of IWV.
     rh_pct: object = None
-    #: Air temperature at the site (K); the reference temperature when ``None``.
+    #: Ambient temperature at the site (K); if ``None``, the reference temperature is used.
     ambient_temp_k: object = None
 
     def __post_init__(self):
-        """Canonicalise in place: the per-exposure values to float64 arrays (a float for
-        a single exposure), the coordinates to floats."""
+        """Convert the fields to float arrays."""
         _set = object.__setattr__
         for name in PER_EXPOSURE_FIELDS:
             value = getattr(self, name)
             if value is not None:
                 value = np.asarray(value, dtype=float)
                 _set(self, name, float(value) if value.ndim == 0 else value)
-        for name in _SCALAR_FIELDS:
+        for name in ["ra", "dec"]:
             value = getattr(self, name)
             if value is not None:
                 _set(self, name, float(value))
@@ -117,15 +107,14 @@ class Observation:
             raise ValueError("An observatory given by its coordinates is (lat_deg, lon_deg, "
                              f"alt_m); got {self.observatory}.")
 
-    def exposure(self, i: int) -> "Observation":
-        """The observation of exposure ``i`` of a night, to fit it on its own."""
+    def exposure(self, i: int) -> "ObsMetaData":
+        """The metadata of exposure ``i`` of a time-series."""
         return dataclasses.replace(self, **{name: np.asarray(getattr(self, name))[i]
                                             for name in PER_EXPOSURE_FIELDS
                                             if getattr(self, name) is not None})
 
-    def median(self) -> "Observation":
-        """The night as a single exposure, each per-exposure value its median over the
-        night (a single exposure as it is): the time and conditions the reference
+    def median(self) -> "ObsMetaData":
+        """The median metadata over the time-series: the time and conditions the reference
         atmosphere is built for."""
         return dataclasses.replace(self, **{name: np.median(getattr(self, name))
                                             for name in PER_EXPOSURE_FIELDS
@@ -144,11 +133,8 @@ class Observation:
     def barycentric_rv(self, n_exp: int = 0) -> np.ndarray:
         """The barycentric RV term ``-v_bary`` (km/s): ``baryrv`` when given, else
         derived from ``ra``, ``dec``, ``mjd`` and the observatory, else zero (with a
-        warning).
-
-        A scalar for a single exposure (``n_exp=0``), else ``(n_exp,)``. The net
-        stellar shift is ``baryrv + rv_systemic`` (formed in
-        :func:`enuma.model.forward.forward_model`).
+        warning). A scalar for a single exposure (``n_exp=0``), else ``(n_exp,)``. 
+        The net stellar shift is ``baryrv + rv_systemic``.
         """
         if self.baryrv is not None:
             return np.asarray(self.baryrv)
@@ -206,3 +192,71 @@ class Observation:
                  * (u_ms[None, :] * np.sin(az)[:, None] + v_ms[None, :] * np.cos(az)[:, None])
                  ) / 1000.0
         return v_los if n_exp else v_los[0]
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class Spectra:
+    """The spectra of one exposure or of ``N`` exposures, with their :class:`ObsMetaData`.
+    ``wave``, ``flux`` and ``err`` are float arrays and ``mask`` a bool
+    array, and their shapes are checked against each other and against the
+    per-exposure fields of ``meta``. Derive variants with ``dataclasses.replace``, e.g.
+    ``dataclasses.replace(spectra, mask=mask)``.
+    """
+
+    #: Wavelength (nm, vacuum) of each pixel, ``(O, P)``, shared by every exposure.
+    #: ``O`` is the number of orders and ``P`` the number of pixels per order. 
+    wave: np.ndarray
+    #: Flux, in any units: ``(O, P)`` for one exposure, ``(N, O, P)`` for a time-series.
+    flux: np.ndarray
+    #: Flux uncertainty, on the scale and of the shape of ``flux``.
+    err: np.ndarray
+    #: Where, when and what was observed, and the conditions at the site.
+    meta: ObsMetaData
+    #: ``True`` for the pixels to fit, of the shape of ``flux``; every pixel when ``None``.
+    mask: Optional[np.ndarray] = None
+
+    def __post_init__(self):
+        """Convert the arrays in place, and check that they and ``meta`` describe the same
+        orders, pixels and exposures."""
+        _set = object.__setattr__
+        for name in ("wave", "flux", "err"):
+            _set(self, name, np.asarray(getattr(self, name), dtype=float))
+        wave, flux = self.wave.shape, self.flux.shape
+        if len(wave) != 2 or len(flux) not in (2, 3) or flux[-2:] != wave:
+            raise ValueError("wave must be (O, P), and flux (O, P) for one exposure or "
+                             f"(N, O, P) for N; got wave {wave} and flux {flux}.")
+        _set(self, "mask", np.ones(flux, bool) if self.mask is None
+             else np.asarray(self.mask, dtype=bool))
+        for name in ("err", "mask"):
+            if getattr(self, name).shape != flux:
+                raise ValueError(f"{name} {getattr(self, name).shape} must match flux {flux}.")
+        if not isinstance(self.meta, ObsMetaData):
+            raise TypeError(f"meta must be an ObsMetaData; got {type(self.meta).__name__}.")
+        for name in PER_EXPOSURE_FIELDS:
+            value = getattr(self.meta, name)
+            if value is None:
+                continue
+            if not self.n_exp and np.size(value) != 1:
+                raise ValueError(f"meta.{name} must be a scalar value for one exposure; got "
+                                 f"shape {np.shape(value)}.")
+            if self.n_exp and np.shape(value) != (self.n_exp,):
+                raise ValueError(f"meta.{name} {np.shape(value)} must be (N,) = "
+                                 f"({self.n_exp},).")
+
+    @property
+    def n_exp(self) -> int:
+        """The number of exposures of a time-series; 0 for a single exposure."""
+        return self.flux.shape[0] if self.flux.ndim == 3 else 0
+
+    def exposure(self, i: int) -> "Spectra":
+        """Exposure ``i`` of a time-series, with its metadata, to fit it on its own."""
+        if not self.n_exp:
+            raise ValueError("These are the spectra of one exposure, not of a time-series.")
+        return dataclasses.replace(self, flux=self.flux[i], err=self.err[i],
+                                   mask=self.mask[i], meta=self.meta.exposure(i))
+
+    def take_orders(self, order_idx) -> "Spectra":
+        """The spectra of the orders at the indices ``order_idx`` (an array) only."""
+        return dataclasses.replace(self, **{
+            name: np.take(getattr(self, name), order_idx, axis=-2)
+            for name in ("wave", "flux", "err", "mask")})

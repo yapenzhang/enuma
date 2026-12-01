@@ -4,8 +4,9 @@
 high-resolution spectra. The forward model compute the line-by-line transmission spectrum 
 through a layered atmosphere with flexible temperature and mixing ratio profiles informed by meterological data. 
 The model is end-to-end differentiable; it is fitted to the maximum a posteriori by a Levenberg-Marquardt iteration.
+The detailed documentation can be found at this [link](https://enuma.readthedocs.io).
 
-The package contains mostly AI-generated code.
+The package contains mostly AI-generated code, but has been review by huamn.
 
 ## Install
 
@@ -32,12 +33,11 @@ pip install -U "jax[cuda13]"
 ```python
 from enuma import FitConfig, fit_spectrum, load_fits_spectra
 
-data = load_fits_spectra("zetCMa.fits", wave_range=(2050, 2500),
-                         observatory="paranal")   # required: an astropy site name
+data = load_fits_spectra("zetCMa.fits", observatory="paranal")
 
 fc = FitConfig(
     species=("h2o", "co2", "ch4", "co", "n2o"),
-    fit_species=("h2o", "co2", "ch4", "co"),  # fit columns of these only
+    fit_species=("h2o", "co2", "ch4"),  # fit columns of these only
 )
 
 # writes model_params.pkl, best_fit.npz and the diagnostic plots into fit_out/
@@ -70,44 +70,10 @@ transmission = telluric_at_airmass(result, [1.15, 1.32], iwv_mm=2.1)
 ```
 
 See [`examples/quick_start.py`](examples/quick_start.py) for a worked example. To fit a
-whole night of exposures jointly, use `fit_timeseries`; see
-[`examples/fit_kelt9_timeseries.py`](examples/fit_kelt9_timeseries.py) and the
+whole night of exposures jointly, use `fit_timeseries`; see the
 documentation.
 
-## CLI
-
-The package ships a small `argparse`-based CLI for running.
-
-```bash
-# Run a fit and write model_params.pkl + best_fit.npz + the diagnostic PDFs.
-python -m enuma fit zetCMa.fits \
-    --observatory paranal \
-    --species h2o,co2,ch4,co \
-    --fit-species h2o,co2,ch4 \
-    --out-dir ./fit_out
-
-# Regenerate the plots from a saved best fit.
-python -m enuma plot zetCMa.fits --observatory paranal --params fit_out/model_params.pkl --out-dir ./fit_out
-```
-
-A YAML config mirrors `FitConfig` field-for-field, plus the `Observation` fields
-(`observatory`, `airmass`, ...), which add to or override the FITS header; CLI flags
-override the YAML:
-
-```yaml
-# config.yaml
-species: ["h2o", "co2", "ch4"]
-fit_species: ["h2o", "co2"]
-observatory: paranal
-airmass: 1.4              # override a missing header value
-```
-
-```bash
-python -m enuma fit zetCMa.fits --config config.yaml --out-dir ./fit_out
-```
-
-<!-- Verbosity: `-v` for INFO, `-vv` for DEBUG (default WARNING). Add `--device gpu`
-to force GPU. The package computes in float64, the opacity grids in float32. -->
+<!-- The package computes in float64, the opacity grids in float32. -->
 <!-- 
 ## What `FitConfig` controls
 

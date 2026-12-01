@@ -16,8 +16,8 @@ from enuma.model.profile import (
     mean_pressure_centres,
 )
 from enuma.model.stellar import build_stellar_from_config
-from enuma.observation import Observation
-from enuma.state import ModelConfig, ModelContext
+from enuma.observation import ObsMetaData
+from enuma.state import DRY_PREFIX, ModelConfig, ModelContext
 
 __all__ = [
     "load_opacities",
@@ -179,31 +179,51 @@ def _load_lsf_kernel(path: str, model_dv_kms: float) -> np.ndarray:
     return kernel / total
 
 
-def _airmass(observation: Observation, n_exp: int) -> np.ndarray:
+def _airmass(obs_meta: ObsMetaData, n_exp: int) -> np.ndarray:
     """The context's airmass: ``(N,)`` for a night, which needs one per exposure;
     ``(1,)`` for a single exposure, 1.0 (with a warning) when unknown."""
     if n_exp:
-        if observation.airmass is None:
+        if obs_meta.airmass is None:
             raise ValueError("A night needs the airmass of every exposure "
-                             "(Observation.airmass, shape (N,)).")
-        return np.asarray(observation.airmass)
-    if observation.airmass is None:
-        logger.warning("No airmass in the observation; using 1.0.")
+                             "(ObsMetaData.airmass, shape (N,)).")
+        return np.asarray(obs_meta.airmass)
+    if obs_meta.airmass is None:
+        logger.warning("No airmass in the observation metadata; using 1.0.")
         return np.array([1.0])
-    return np.array([float(observation.airmass)])
+    return np.array([float(obs_meta.airmass)])
 
 
-def setup_model(fit_config: FitConfig, obs_wave, observation: Observation, *,
+def _per_exposure_sites(fit_config: FitConfig) -> frozenset:
+    """The sites with one value per exposure in a night: the continuum always; the T and
+    H2O profiles, the dry-species columns, the resolution and the wavelength solution as
+    the ``*_per_exposure`` knobs of ``fit_config`` say."""
+    fc = fit_config
+    names = {"continuum_coeffs"}
+    if fc.temperature_per_exposure:
+        names.add("t_latent")
+    if fc.h2o_per_exposure:
+        names.add("h2o_latent")
+    if fc.dry_vmr_per_exposure:
+        names |= {f"{DRY_PREFIX}{s}" for s in fc.species if s != "h2o"}
+    if fc.resolution_per_exposure:
+        names.add("resolution_coeffs")
+    if fc.wave_per_exposure:
+        names.add("wave_coeffs")
+    return frozenset(names)
+
+
+def setup_model(fit_config: FitConfig, obs_wave, obs_meta: ObsMetaData, *,
                 n_exp: int = 0, opacities: Optional[Tuple[dict, np.ndarray]] = None,
                 ) -> Tuple[ModelContext, ModelConfig]:
     """Build the (context, config) pair consumed by ``forward_model``, for a single
     exposure (``n_exp=0``) or a night of ``n_exp`` exposures on the ``obs_wave`` grid.
 
-    The reference atmosphere is that of the ``observation``'s site, time and
-    conditions. The per-exposure terms (airmass, barycentric RV, line-of-sight winds)
-    carry a leading ``(N,)`` axis for a night. ``opacities`` are grids from
-    :func:`load_opacities` that several setups share, sliced to ``obs_wave``; without
-    them, the grids for ``obs_wave`` are loaded.
+    The reference atmosphere is that of the site, time and conditions of
+    ``obs_meta``. The per-exposure terms (airmass, barycentric RV, line-of-sight winds)
+    carry a leading ``(N,)`` axis for a night, as do the parameters
+    ``config.per_exposure`` names (the ``*_per_exposure`` knobs of ``fit_config``).
+    ``opacities`` are grids from :func:`load_opacities` that several setups share,
+    sliced to ``obs_wave``; without them, the grids for ``obs_wave`` are loaded.
 
     Everything is computed with NumPy (the reference atmosphere in float64) and put on
     the device at once at the end: run op by op, JAX would compile each operation on
@@ -215,10 +235,10 @@ def setup_model(fit_config: FitConfig, obs_wave, observation: Observation, *,
     if fc.wind_enabled and fc.reference_profile_source != "gdas":
         raise ValueError("wind_enabled=True requires reference_profile_source='gdas' "
                          "(winds are read from the GDAS analysis).")
-    site = observation.site()
+    site = obs_meta.site()
     if site is None:
         raise ValueError(
-            "Observatory location is unavailable. Set the observation's observatory "
+            "Observatory location is unavailable. Set the observatory of the ObsMetaData "
             "(e.g. load_fits_spectra(..., observatory='paranal')) to a site name astropy can "
             "resolve, an EarthLocation, or (lat_deg, lon_deg, alt_m).")
 
@@ -235,9 +255,9 @@ def setup_model(fit_config: FitConfig, obs_wave, observation: Observation, *,
     order_size = meta.order_size
 
     z_boundaries = build_altitude_grid(fc, site.alt_m)
-    z_centers = mean_pressure_centres(fc, z_boundaries, observation)
+    z_centers = mean_pressure_centres(fc, z_boundaries, obs_meta)
     t_ref_centers, p_ref_centers, p_ref_boundaries, vmr_ref_centers, winds = build_reference_atmosphere(
-        fc, z_centers, z_boundaries, observation)
+        fc, z_centers, z_boundaries, obs_meta)
     temp_prior_chol, h2o_prior_chol = build_profile_priors(fc, z_centers, t_ref_centers)
 
     # Model grid velocity step (the opacity grid is uniform in velocity) and the
@@ -256,7 +276,7 @@ def setup_model(fit_config: FitConfig, obs_wave, observation: Observation, *,
     knots = np.concatenate(([0.0] * 3, np.linspace(0.0, 1.0, fc.continuum_n_nodes - 2), [1.0] * 3))
     cont_bspline_matrix = _bspline_basis(np.linspace(0.0, 1.0, obs_wave.shape[1]), knots, 3)
 
-    stellar_template, stellar_dv_kms = build_stellar_from_config(fc, model_wave, fc.cache_dir)
+    stellar_template = build_stellar_from_config(fc, model_wave, fc.cache_dir)
 
     # The lines the fit may correct: those of the line tables on the model grid that are
     # strong enough; the lines with a width and a shift are computed in every layer. The
@@ -273,14 +293,14 @@ def setup_model(fit_config: FitConfig, obs_wave, observation: Observation, *,
 
     # The per-exposure terms. A night always carries its barycentric RV: the learned
     # template of fit_nights is shifted by it with stellar_enabled off.
-    airmass = _airmass(observation, n_exp)
-    baryrv = (observation.barycentric_rv(n_exp)
+    airmass = _airmass(obs_meta, n_exp)
+    baryrv = (obs_meta.barycentric_rv(n_exp)
               if n_exp or fc.stellar_enabled else np.zeros_like(airmass))
-    wind_v_los = (observation.wind_los_kms(wind_u_centers, wind_v_centers, n_exp)
+    wind_v_los = (obs_meta.wind_los_kms(wind_u_centers, wind_v_centers, n_exp)
                   if fc.wind_enabled else np.zeros_like(z_centers))
 
     # Every array in float64 (the order starts int32, the opacity grids float32), the
-    # two velocity steps weakly typed scalars, as Python floats put on the device.
+    # velocity step a weakly typed scalar, as a Python float put on the device.
     context = ModelContext(opacity_grids=opacity_grids, line_tables=line_tables, **jax.device_put(dict(
         z_boundaries=z_boundaries,
         z_centers=z_centers,
@@ -307,7 +327,6 @@ def setup_model(fit_config: FitConfig, obs_wave, observation: Observation, *,
         airmass=airmass,
         baryrv=baryrv,
         stellar_template=stellar_template,
-        stellar_dv_kms=float(stellar_dv_kms),
         wind_u_centers=wind_u_centers,
         wind_v_centers=wind_v_centers,
         wind_v_los=wind_v_los,
@@ -332,5 +351,7 @@ def setup_model(fit_config: FitConfig, obs_wave, observation: Observation, *,
         stellar_vsini_init=float(fc.vsini),
         wind_enabled=bool(fc.wind_enabled),
         line_corrections=line_tables is not None,
+        n_exp=int(n_exp),
+        per_exposure=_per_exposure_sites(fc) if n_exp else frozenset(),
     )
     return context, config

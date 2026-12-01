@@ -10,7 +10,6 @@ from enuma.config import FitConfig
 from enuma.model.forward import resolution_loc
 from enuma.state import (
     DRY_PREFIX,
-    Layout,
     ModelConfig,
     ModelContext,
     ModelParameters,
@@ -25,7 +24,6 @@ __all__ = [
     "dry_species_of",
     "iter_sites",
     "registry",
-    "per_exposure_sites",
     "default_params",
     "partition_sites",
     "draw_sites",
@@ -35,19 +33,19 @@ __all__ = [
 @dataclass(frozen=True)
 class Param:
     name: str
-    # ``init``/``prior`` are lazy in ``(context, config, layout)``: ``layout``
+    # ``init``/``prior`` are lazy in ``(context, config)``: ``config.lead(name)``
     # prepends the per-exposure ``(N,)`` axis for the sites that carry one.
-    init: Callable[[ModelContext, ModelConfig, Layout], jnp.ndarray]      # default guess
-    prior: Callable[[ModelContext, ModelConfig, Layout], dist.Distribution]
-    is_free: Callable[[FitConfig], bool]                                 # FitConfig toggle
+    init: Callable[[ModelContext, ModelConfig], jnp.ndarray]      # default guess
+    prior: Callable[[ModelContext, ModelConfig], dist.Distribution]
+    is_free: Callable[[FitConfig], bool]                         # FitConfig toggle
     # Shape (orders, coefficients), the element (o, k) acting on order o alone.
     per_order: bool = False
 
-    def normal(self, context: ModelContext, config: ModelConfig,
-               layout: Layout = Layout()) -> Tuple[np.ndarray, np.ndarray]:
+    def normal(self, context: ModelContext,
+               config: ModelConfig) -> Tuple[np.ndarray, np.ndarray]:
         """Mean and σ of the (possibly expanded) normal prior, read off its parameters
         in NumPy: the distribution's ``variance`` would compile JAX ops for every shape."""
-        prior = self.prior(context, config, layout)
+        prior = self.prior(context, config)
         base = getattr(prior, "base_dist", prior)
         return np.asarray(base.loc), np.asarray(base.scale)
 
@@ -69,26 +67,26 @@ def resolve_fit_species(fit_config: FitConfig) -> Tuple[str, ...]:
 
 _T_LATENT = Param(
     "t_latent",
-    init=lambda c, cfg, L: _filled(0.0, L.lead("t_latent") + (c.temp_basis.shape[1],)),
-    prior=lambda c, cfg, L: dist.Normal(0.0, c.temp_latent_sd).expand(
-        list(L.lead("t_latent") + (c.temp_basis.shape[1],))),
+    init=lambda c, cfg: _filled(0.0, cfg.lead("t_latent") + (c.temp_basis.shape[1],)),
+    prior=lambda c, cfg: dist.Normal(0.0, c.temp_latent_sd).expand(
+        list(cfg.lead("t_latent") + (c.temp_basis.shape[1],))),
     is_free=lambda f: f.fit_temperature,
 )
 _H2O_LATENT = Param(
     "h2o_latent",
-    init=lambda c, cfg, L: _filled(0.0, L.lead("h2o_latent") + (c.h2o_basis.shape[1],)),
-    prior=lambda c, cfg, L: dist.Normal(0.0, c.h2o_latent_sd).expand(
-        list(L.lead("h2o_latent") + (c.h2o_basis.shape[1],))),
+    init=lambda c, cfg: _filled(0.0, cfg.lead("h2o_latent") + (c.h2o_basis.shape[1],)),
+    prior=lambda c, cfg: dist.Normal(0.0, c.h2o_latent_sd).expand(
+        list(cfg.lead("h2o_latent") + (c.h2o_basis.shape[1],))),
     is_free=lambda f: "h2o" in resolve_fit_species(f),
 )
 _RESOLUTION = Param(
     "resolution_coeffs",
-    init=lambda c, cfg, L: _filled(
+    init=lambda c, cfg: _filled(
         resolution_loc(cfg),
-        L.lead("resolution_coeffs") + (c.obs_wave.shape[0], cfg.n_resolution_coeffs)),
-    prior=lambda c, cfg, L: dist.Normal(
+        cfg.lead("resolution_coeffs") + (c.obs_wave.shape[0], cfg.n_resolution_coeffs)),
+    prior=lambda c, cfg: dist.Normal(
         resolution_loc(cfg), np.asarray(cfg.resolution_prior)).expand(
-        list(L.lead("resolution_coeffs") + (c.obs_wave.shape[0], cfg.n_resolution_coeffs))),
+        list(cfg.lead("resolution_coeffs") + (c.obs_wave.shape[0], cfg.n_resolution_coeffs))),
     is_free=lambda f: f.fit_resolution,
     per_order=True,
 )
@@ -100,24 +98,24 @@ _RESOLUTION = Param(
 _LSF_GAMMA_PRIOR_SIGMA = 0.5
 _LSF_GAMMA = Param(
     "lsf_gamma_ratio",
-    init=lambda c, cfg, L: jnp.asarray(cfg.lsf_voigt_gamma_ratio),
-    prior=lambda c, cfg, L: dist.Normal(cfg.lsf_voigt_gamma_ratio, _LSF_GAMMA_PRIOR_SIGMA),
+    init=lambda c, cfg: jnp.asarray(cfg.lsf_voigt_gamma_ratio),
+    prior=lambda c, cfg: dist.Normal(cfg.lsf_voigt_gamma_ratio, _LSF_GAMMA_PRIOR_SIGMA),
     is_free=lambda f: f.lsf_profile == "voigt" and f.fit_resolution,
 )
 _WAVE = Param(
     "wave_coeffs",
-    init=lambda c, cfg, L: _filled(0.0, L.lead("wave_coeffs") + (c.obs_wave.shape[0], cfg.n_wave_coeffs)),
-    prior=lambda c, cfg, L: dist.Normal(0.0, np.asarray(cfg.wave_prior_pix)).expand(
-        list(L.lead("wave_coeffs") + (c.obs_wave.shape[0], cfg.n_wave_coeffs))),
+    init=lambda c, cfg: _filled(0.0, cfg.lead("wave_coeffs") + (c.obs_wave.shape[0], cfg.n_wave_coeffs)),
+    prior=lambda c, cfg: dist.Normal(0.0, np.asarray(cfg.wave_prior_pix)).expand(
+        list(cfg.lead("wave_coeffs") + (c.obs_wave.shape[0], cfg.n_wave_coeffs))),
     is_free=lambda f: f.fit_wave_solution,
     per_order=True,
 )
 _CONTINUUM = Param(
     "continuum_coeffs",
-    init=lambda c, cfg, L: _filled(
-        1.0, L.lead("continuum_coeffs") + (c.obs_wave.shape[0], c.cont_bspline_matrix.shape[1])),
-    prior=lambda c, cfg, L: dist.Normal(1.0, 0.1).expand(
-        list(L.lead("continuum_coeffs") + (c.obs_wave.shape[0], c.cont_bspline_matrix.shape[1]))),
+    init=lambda c, cfg: _filled(
+        1.0, cfg.lead("continuum_coeffs") + (c.obs_wave.shape[0], c.cont_bspline_matrix.shape[1])),
+    prior=lambda c, cfg: dist.Normal(1.0, 0.1).expand(
+        list(cfg.lead("continuum_coeffs") + (c.obs_wave.shape[0], c.cont_bspline_matrix.shape[1]))),
     is_free=lambda f: f.fit_continuum,
     per_order=True,
 )
@@ -133,14 +131,14 @@ _RV_PRIOR_SIGMA_KMS = 10.0       # rv prior width about the seed
 _VSINI_PRIOR_SIGMA_KMS = 10.0    # vsini prior width about the seed
 _RV_SYSTEMIC = Param(
     "rv_systemic",
-    init=lambda c, cfg, L: jnp.asarray(cfg.stellar_rv_init),
-    prior=lambda c, cfg, L: dist.Normal(cfg.stellar_rv_init, _RV_PRIOR_SIGMA_KMS),
+    init=lambda c, cfg: jnp.asarray(cfg.stellar_rv_init),
+    prior=lambda c, cfg: dist.Normal(cfg.stellar_rv_init, _RV_PRIOR_SIGMA_KMS),
     is_free=lambda f: f.stellar_enabled and f.fit_rv,
 )
 _VSINI = Param(
     "vsini",
-    init=lambda c, cfg, L: jnp.asarray(cfg.stellar_vsini_init),
-    prior=lambda c, cfg, L: dist.TruncatedNormal(
+    init=lambda c, cfg: jnp.asarray(cfg.stellar_vsini_init),
+    prior=lambda c, cfg: dist.TruncatedNormal(
         cfg.stellar_vsini_init, _VSINI_PRIOR_SIGMA_KMS, low=0.0),
     is_free=lambda f: f.stellar_enabled and f.fit_vsini,
 )
@@ -155,8 +153,8 @@ def _line_site(name: str, sigma: str, is_free) -> Param:
 
     return Param(
         name,
-        init=lambda c, cfg, L: _filled(0.0, np.shape(scale(c))),
-        prior=lambda c, cfg, L: dist.Normal(0.0, scale(c)),
+        init=lambda c, cfg: _filled(0.0, np.shape(scale(c))),
+        prior=lambda c, cfg: dist.Normal(0.0, scale(c)),
         is_free=is_free,
     )
 
@@ -174,8 +172,8 @@ def _dry_site(species: str) -> Param:
     name = f"{DRY_PREFIX}{species}"
     return Param(
         name,
-        init=lambda c, cfg, L: _filled(0.0, L.lead(name) + (1,)),
-        prior=lambda c, cfg, L: dist.Normal(0.0, 0.05).expand(list(L.lead(name) + (1,))),
+        init=lambda c, cfg: _filled(0.0, cfg.lead(name) + (1,)),
+        prior=lambda c, cfg: dist.Normal(0.0, 0.05).expand(list(cfg.lead(name) + (1,))),
         is_free=lambda f, s=species: s in resolve_fit_species(f),
     )
 
@@ -203,67 +201,43 @@ def registry(dry_species: Tuple[str, ...]) -> Dict[str, Param]:
 PER_ORDER_SITES = frozenset(site.name for site in iter_sites(()) if site.per_order)
 
 
-def per_exposure_sites(fit_config: FitConfig, dry_species: Tuple[str, ...]) -> frozenset:
-    """Site names that carry a leading per-exposure ``(N,)`` axis in a night fit.
-
-    The continuum is always per exposure; the temperature/H2O profiles, the
-    dry-species columns, and the instrument LSF / wavelength solution are per
-    exposure or shared per the ``FitConfig`` knobs (``temperature_per_exposure`` /
-    ``h2o_per_exposure`` / ``dry_vmr_per_exposure`` / ``resolution_per_exposure`` /
-    ``wave_per_exposure``). A single-exposure fit never calls this — it uses the
-    default empty ``Layout``.
-    """
-    names = {"continuum_coeffs"}
-    if fit_config.temperature_per_exposure:
-        names.add("t_latent")
-    if fit_config.h2o_per_exposure:
-        names.add("h2o_latent")
-    if fit_config.dry_vmr_per_exposure:
-        names |= {f"{DRY_PREFIX}{s}" for s in dry_species}
-    if fit_config.resolution_per_exposure:
-        names.add("resolution_coeffs")
-    if fit_config.wave_per_exposure:
-        names.add("wave_coeffs")
-    return frozenset(names)
-
-
 def default_params(context: ModelContext, config: ModelConfig,
                    dry_species: Tuple[str, ...]) -> ModelParameters:
-    """The initial-guess parameters (each site at its default init value)."""
-    sites = {s.name: s.init(context, config, Layout()) for s in iter_sites(dry_species)}
-    return sites_to_params(sites, dry_species)
+    """The initial-guess parameters (each site at its default init value), shaped for
+    ``config``: one exposure, or a night with ``config.per_exposure`` per exposure."""
+    sites = {s.name: s.init(context, config) for s in iter_sites(dry_species)}
+    return sites_to_params(sites)
 
 
 def partition_sites(
     context: ModelContext, config: ModelConfig, fit_config: FitConfig,
-    dry_species: Tuple[str, ...], layout: Layout = Layout(),
+    dry_species: Tuple[str, ...],
 ) -> Tuple[Dict[str, jnp.ndarray], Dict[str, jnp.ndarray]]:
     """Split the registry sites into (fixed constants, free-site initialisers).
 
-    Each site's init value comes from ``Param.init(context, config, layout)`` and
-    the free/fixed decision from ``Param.is_free`` — so the policy lives in one
-    place (:func:`iter_sites`) and the same partitioner serves the single-exposure
-    (default ``Layout()``) and time-series (batched) paths.
+    Each site's init value comes from ``Param.init(context, config)`` and the
+    free/fixed decision from ``Param.is_free`` — so the policy lives in one place
+    (:func:`iter_sites`) and the same partitioner serves a single exposure and a night,
+    whose ``config`` gives the per-exposure sites their leading ``(N,)`` axis.
     """
     fixed, free_init = {}, {}
     for site in iter_sites(dry_species):
-        init = site.init(context, config, layout)
+        init = site.init(context, config)
         # A site without elements (no line to correct) has nothing to fit.
         target = free_init if site.is_free(fit_config) and np.size(init) else fixed
         target[site.name] = init
     return fixed, free_init
 
 
-def draw_sites(layout: Layout, context: ModelContext, config: ModelConfig,
-               dry_species: Tuple[str, ...],
+def draw_sites(context: ModelContext, config: ModelConfig, dry_species: Tuple[str, ...],
                fixed_values: Dict[str, jnp.ndarray]) -> Dict[str, jnp.ndarray]:
-    """Sample (or pin) every registry site for one ``layout``.
+    """Sample (or pin) every registry site.
 
     A site in ``fixed_values`` is pinned to its constant (so FitConfig toggles map
     to constants the fit never sees); otherwise it is sampled from its prior. The
-    ``layout`` decides per-site shape, so the single-exposure and time-series
+    ``config`` decides per-site shape, so the single-exposure and time-series
     models share this one drawing loop. Returns ``{site_name: value}``.
     """
     return {s.name: (fixed_values[s.name] if s.name in fixed_values
-                     else numpyro.sample(s.name, s.prior(context, config, layout)))
+                     else numpyro.sample(s.name, s.prior(context, config)))
             for s in iter_sites(dry_species)}

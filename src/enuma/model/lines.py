@@ -683,7 +683,7 @@ def _read_line_tables(species: Sequence[str], model_wave: np.ndarray, tau_min: f
         with h5py.File(path, "r") as f:
             if int(f.attrs["grid_size"]) != full.size:
                 raise ValueError(f"The line table {path} was built for another opacity grid; "
-                                 "rebuild it (enuma build-lines).")
+                                 "rebuild it (enuma.model.lines.build_line_table).")
             p_nodes, t_nodes = f["P"][:], f["T"][:]
             if axes is None:
                 axes = (p_nodes, t_nodes)
@@ -715,7 +715,8 @@ def _read_line_tables(species: Sequence[str], model_wave: np.ndarray, tau_min: f
             reference[s_index] = (f["reference/log10_pressure"][:], f["reference/log10_vmr"][:])
     if not columns:
         raise ValueError("No line of the line tables lies on the model grid: build them "
-                         "(enuma build-lines) or turn the line corrections off.")
+                         "(enuma.model.lines.build_line_table) or turn the line "
+                         "corrections off.")
     return ({key: np.concatenate([c[key] for c in columns]) for key in columns[0]},
             reference, *axes)
 

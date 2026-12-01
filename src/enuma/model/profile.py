@@ -26,7 +26,7 @@ import numpy as np
 from enuma._paths import ENV_VAR, cache_root, data_root
 from enuma.config import FitConfig
 from enuma.constants import G_EARTH, M_DRY_AIR, M_H2O, M_O3, MMW_DRY_AIR, MMW_H2O
-from enuma.observation import Observation
+from enuma.observation import ObsMetaData
 
 __all__ = [
     "REFERENCE_PROFILE_CHOICES",
@@ -512,10 +512,10 @@ def mean_pressure_altitudes(z_profile, p_profile, z_boundaries) -> np.ndarray:
     return np.interp(-np.log(p_mean), -log_p, z)
 
 
-def mean_pressure_centres(fc: FitConfig, z_boundaries, observation: Observation) -> np.ndarray:
+def mean_pressure_centres(fc: FitConfig, z_boundaries, obs_meta: ObsMetaData) -> np.ndarray:
     """:func:`mean_pressure_altitudes` of the layers bounded by ``z_boundaries`` (cm) in
     the observation's reference atmosphere, its pressure taken every few metres."""
-    ref = observation.median()
+    ref = obs_meta.median()
     z_b = np.asarray(z_boundaries, float)
     z = np.unique(np.concatenate([z_b, np.linspace(z_b[0], z_b[-1], 8001)]))
     _, p, _, _ = get_standard_atmosphere(
@@ -582,29 +582,29 @@ def _scale_h2o_to_rh(vmr_ref_centers, t_ref_boundaries, p_ref_boundaries, vmr_re
     return {**vmr_ref_centers, "h2o": vmr_h2o * scale}
 
 
-def _reference_profile_path(fc: FitConfig, observation: Observation):
+def _reference_profile_path(fc: FitConfig, obs_meta: ObsMetaData):
     """The profile file of a date/site-specific source: ``reference_profile_nc_path``,
     else auto-fetched for the time and site of a single-exposure observation."""
     source, nc_path = fc.reference_profile_source, fc.reference_profile_nc_path
     if source == "mipas" or nc_path is not None:
         return nc_path
-    site = observation.site()
-    if observation.mjd is None or site is None:
+    site = obs_meta.site()
+    if obs_meta.mjd is None or site is None:
         raise ValueError(
             f"reference_profile_source='{source}' requires either "
             "reference_profile_nc_path or the observation's MJD and observatory.")
     if source == "gdas":
-        return fetch_gdas_profile(observation.mjd, site.lat_deg, site.lon_deg,
+        return fetch_gdas_profile(obs_meta.mjd, site.lat_deg, site.lon_deg,
                                   cache_dir=fc.cache_dir)
     raise NotImplementedError(f"Auto-fetch for source='{source}' is not implemented.")
 
 
-def build_reference_atmosphere(fc: FitConfig, z_centers, z_boundaries, observation: Observation):
+def build_reference_atmosphere(fc: FitConfig, z_centers, z_boundaries, obs_meta: ObsMetaData):
     """The reference atmosphere of an observation on the layer grid: T, P and VMRs at
     its time and site, with H2O scaled to its IWV, or failing that to its relative
     humidity at the site. A night's is that of its median time and conditions
-    (:meth:`~enuma.observation.Observation.median`)."""
-    ref = observation.median()
+    (:meth:`~enuma.observation.ObsMetaData.median`)."""
+    ref = obs_meta.median()
     profile_path = _reference_profile_path(fc, ref)
     n = len(z_centers)
     t_ref, p_ref, vmr_ref, winds = get_standard_atmosphere(

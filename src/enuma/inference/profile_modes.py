@@ -63,7 +63,6 @@ from enuma.model.forward import exposures, forward_model
 from enuma.model.profile import prior_chol
 from enuma.state import (
     DRY_PREFIX,
-    Layout,
     ModelConfig,
     ModelContext,
     ModelParameters,
@@ -109,10 +108,11 @@ class _StateVector(NamedTuple):
     n_exp: int                      # exposures sharing the shared elements; 1 for one exposure
 
 
-def _build_state_vector(ctx: ModelContext, config: ModelConfig, layout: Layout,
+def _build_state_vector(ctx: ModelContext, config: ModelConfig,
                         free: FrozenSet[str], dry_species: Tuple[str, ...]) -> _StateVector:
     """The ``free`` sites as the elements of ``x``, with their prior ``S_a^½``."""
     roots = dict(zip((site for _, site in _PROFILES), _profile_roots(ctx)))
+    one = config._replace(n_exp=0)          # the sites' shapes at one exposure
     names, blocks, shared = [], [], []
     for site in iter_sites(dry_species):
         if site.name not in free:
@@ -120,11 +120,11 @@ def _build_state_vector(ctx: ModelContext, config: ModelConfig, layout: Layout,
         if site.name in roots:
             root = roots[site.name]
         else:
-            _, sd = site.normal(ctx, config)
-            root = np.diag(np.broadcast_to(sd, np.shape(site.init(ctx, config, Layout()))).ravel())
+            _, sd = site.normal(ctx, one)
+            root = np.diag(np.broadcast_to(sd, np.shape(site.init(ctx, one))).ravel())
         names.append(site.name)
         blocks.append(root)
-        shared.append(np.full(root.shape[0], not (layout.n_exp and site.name in layout.per_exposure)))
+        shared.append(np.full(root.shape[0], not (config.n_exp and site.name in config.per_exposure)))
     index = np.arange(sum(root.shape[0] for root in blocks))
     Sa_sqrt, spans, start = np.zeros((index.size, index.size)), {}, 0
     for name, root in zip(names, blocks):
@@ -134,15 +134,15 @@ def _build_state_vector(ctx: ModelContext, config: ModelConfig, layout: Layout,
         start = end
     return _StateVector(tuple(names), spans, Sa_sqrt,
                         np.concatenate(shared) if shared else np.zeros(0, bool),
-                        max(layout.n_exp, 1))
+                        max(config.n_exp, 1))
 
 
 # ---------------------------------------------------------------------------
 # Kᵀ S_ε⁻¹ K on the free elements
 # ---------------------------------------------------------------------------
 
-@partial(jax.jit, static_argnames=("config", "names", "shapes", "dry_species"))
-def _weighting_functions(x, tangents, held, ctx, config, names, shapes, dry_species):
+@partial(jax.jit, static_argnames=("config", "names", "shapes"))
+def _weighting_functions(x, tangents, held, ctx, config, names, shapes):
     """``F(x)`` and its derivatives along the rows of ``tangents``, each with the
     model's shape: ``x`` is the ``names`` sites, flattened, with the other sites at
     their values in ``held``. ``ctx`` has identity bases, so the profile sites are the
@@ -151,15 +151,14 @@ def _weighting_functions(x, tangents, held, ctx, config, names, shapes, dry_spec
 
     def forward(x):
         vals = [x[a:b].reshape(s) for a, b, s in zip(edges[:-1], edges[1:], shapes)]
-        return forward_model(sites_to_params({**held, **dict(zip(names, vals))}, dry_species),
-                             ctx, config)
+        return forward_model(sites_to_params({**held, **dict(zip(names, vals))}), ctx, config)
 
     fx, k_jvp = jax.linearize(forward, x)
     return fx, jax.lax.map(k_jvp, tangents, batch_size=_JVP_BATCH)
 
 
 def _site_columns_K(sites: Dict[str, jnp.ndarray], names: Tuple[str, ...],
-                    ctx_layers: ModelContext, config: ModelConfig, dry_species: Tuple[str, ...]):
+                    ctx_layers: ModelContext, config: ModelConfig):
     """``F`` and the columns of ``K`` along the ``names`` sites, by site: one per element
     of a site that acts on every order; one per coefficient of a per-order site, its
     derivative along that coefficient of every order at once."""
@@ -181,7 +180,7 @@ def _site_columns_K(sites: Dict[str, jnp.ndarray], names: Tuple[str, ...],
         jax.devices()[0])
     # compute F(x) and jacobians
     fx, kt = _weighting_functions(x, tangents, held, ctx_layers, config, names,
-                                  tuple(p.shape for p in pieces), dry_species)
+                                  tuple(p.shape for p in pieces))
     # split K at the block boundaries of the sites
     split = np.cumsum([b.shape[0] for b in blocks])[:-1]
     return np.asarray(fx), dict(zip(names, np.split(np.asarray(kt), split)))
@@ -248,7 +247,7 @@ def _line_tangents(ctx: ModelContext, config: ModelConfig, names: Tuple[str, ...
 
 
 def _line_columns_K(sites: Dict[str, jnp.ndarray], names: Tuple[str, ...], ctx: ModelContext,
-                    config: ModelConfig, dry_species: Tuple[str, ...]) -> sparse.csr_matrix:
+                    config: ModelConfig) -> sparse.csr_matrix:
     """The columns of ``K`` along the line sites ``names``, as the rows of a sparse
     ``(elements, pixels)`` matrix over the flattened spectrum: one JVP per colour of
     :func:`_line_tangents`, in a linearisation of their own, with every other site
@@ -260,7 +259,7 @@ def _line_columns_K(sites: Dict[str, jnp.ndarray], names: Tuple[str, ...], ctx: 
          {k: np.asarray(v) for k, v in sites.items() if k not in names}),
         jax.devices()[0])
     _, kt = _weighting_functions(x, directions, held, ctx, config, names,
-                                 tuple(p.shape for p in pieces), dry_species)
+                                 tuple(p.shape for p in pieces))
     kt = np.asarray(kt).reshape(tangents.shape[0], -1)
     return sparse.csr_matrix((kt[colour[rows], cols], (rows, cols)),
                              shape=(tangents.shape[1], kt.shape[1]))
@@ -300,8 +299,7 @@ def _normal_equations(params: ModelParameters, ctx: ModelContext, config: ModelC
     for group in ([k for k in names if k not in _STELLAR + LINE_SITES and k != "continuum_coeffs"],
                   [k for k in names if k in _STELLAR]):
         if group:
-            f, cols = _site_columns_K(sites, tuple(group), ctx_k, config,
-                                      tuple(params.dry_vmr_scalars))
+            f, cols = _site_columns_K(sites, tuple(group), ctx_k, config)
             fx = f if fx is None else fx
             columns.update(cols)
     if fx is None:                                  # only the continuum is free
@@ -345,7 +343,7 @@ def _normal_equations(params: ModelParameters, ctx: ModelContext, config: ModelC
     if lines:
         # The line corrections: sparse columns, against themselves, the sites that act
         # on every order, and each order's own.
-        K_l = _line_columns_K(sites, lines, ctx_k, config, tuple(params.dry_vmr_scalars))
+        K_l = _line_columns_K(sites, lines, ctx_k, config)
         K_l = (K_l.tocsc()[:, np.flatnonzero(use.ravel())] @ sparse.diags(1.0 / sigma_e)).tocsr()
         l = np.concatenate([span[name] for name in lines])
         KtSeK[np.ix_(l, l)] = (K_l @ K_l.T).toarray()
@@ -367,18 +365,18 @@ def _normal_equations(params: ModelParameters, ctx: ModelContext, config: ModelC
 
 
 def _middle_exposure(params: ModelParameters, ctx: ModelContext, config: ModelConfig,
-                     layout: Layout, err, mask):
+                     err, mask):
     """``(params, ctx, err, mask)`` of the single exposure, or of the middle exposure of
     a night, whose ``Kᵀ S_ε⁻¹ K`` stands in for that of every exposure."""
-    if not layout.n_exp:
+    if not config.n_exp:
         return params, ctx, err, mask
-    i = layout.n_exp // 2
-    p_i, c_i = next(exposures(params, ctx, config, layout, [i]))
+    i = config.n_exp // 2
+    p_i, c_i = next(exposures(params, ctx, config, [i]))
     return p_i, c_i, err[i], mask[i]
 
 
 def gauss_newton_blocks(params: ModelParameters, ctx: ModelContext, config: ModelConfig,
-                        layout: Layout, err, mask, names: Tuple[str, ...]
+                        err, mask, names: Tuple[str, ...]
                         ) -> List[Tuple[np.ndarray, np.ndarray]]:
     """``Kᵀ S_ε⁻¹ K`` of every exposure on the ``names`` sites at ``params``, along the
     fit's own coordinates: the profiles' mode latents, the other sites as they are.
@@ -390,15 +388,15 @@ def gauss_newton_blocks(params: ModelParameters, ctx: ModelContext, config: Mode
     alone. For a night each ``KᵀS_ε⁻¹K`` is a function to call for the matrix, so that
     the matrices of the exposures need not all be held at once.
     """
-    if not layout.n_exp:
+    if not config.n_exp:
         KtSeK = _normal_equations(params, ctx, config, err, mask, names, layers=False)[0]
         return [(np.arange(KtSeK.shape[0]), KtSeK)]
     sites = params_to_sites(params)
-    own = [name in layout.per_exposure for name in names]
-    size = [int(np.size(sites[name])) // (layout.n_exp if o else 1) for name, o in zip(names, own)]
-    start = np.cumsum([0] + [n * (layout.n_exp if o else 1) for n, o in zip(size, own)])
+    own = [name in config.per_exposure for name in names]
+    size = [int(np.size(sites[name])) // (config.n_exp if o else 1) for name, o in zip(names, own)]
+    start = np.cumsum([0] + [n * (config.n_exp if o else 1) for n, o in zip(size, own)])
     blocks = []
-    for i, (p_i, c_i) in enumerate(exposures(params, ctx, config, layout)):
+    for i, (p_i, c_i) in enumerate(exposures(params, ctx, config)):
         index = np.concatenate([a + (i * n if o else 0) + np.arange(n)
                                 for a, n, o in zip(start[:-1], size, own)])
         blocks.append((index, partial(
@@ -495,7 +493,7 @@ def profile_basis(KtSeK: np.ndarray, Sa_sqrt: np.ndarray,
     return basis * np.sign(peak), lam
 
 
-def fit_profile_modes(ctx: ModelContext, config: ModelConfig, layout: Layout, obs_err, obs_mask,
+def fit_profile_modes(ctx: ModelContext, config: ModelConfig, obs_err, obs_mask,
                       fit_config: FitConfig, dry_species: Tuple[str, ...]) -> ModelContext:
     """``ctx`` with the bases of the free profiles restricted to the modes the data
     measure (``fit_config.profile_min_singular_value``), their latents the mode
@@ -507,13 +505,13 @@ def fit_profile_modes(ctx: ModelContext, config: ModelConfig, layout: Layout, ob
     is the middle exposure's. A pinned profile keeps ``S_a^½`` as its basis (its
     latents stay zero).
     """
-    fixed, init = partition_sites(ctx, config, fit_config, dry_species, layout)
+    fixed, init = partition_sites(ctx, config, fit_config, dry_species)
     free = frozenset(init)
     if not any(site in free for _, site in _PROFILES):
         return ctx
-    params = sites_to_params({**fixed, **init}, dry_species)
-    state = _build_state_vector(ctx, config, layout, free, dry_species)
-    p, c, e, m = _middle_exposure(params, ctx, config, layout, obs_err, obs_mask)
+    params = sites_to_params({**fixed, **init})
+    state = _build_state_vector(ctx, config, free, dry_species)
+    p, c, e, m = _middle_exposure(params, ctx, config, obs_err, obs_mask)
     KtSeK = _normal_equations(p, c, config, e, m, state.names)[0]
     bases = [ctx.temp_basis, ctx.h2o_basis]
     scales = [ctx.temp_latent_sd, ctx.h2o_latent_sd]
@@ -565,7 +563,7 @@ class ProfileInfo(NamedTuple):
 
 def _free_sites(result) -> FrozenSet[str]:
     _, init = partition_sites(result.context, result.config, result.fit_config,
-                              result.dry_species, result.layout)
+                              result.dry_species)
     return frozenset(init)
 
 
@@ -589,9 +587,9 @@ def profile_posterior(result) -> ProfileInfo:
     dry, dry_prior = {}, {}
     if (any(site in free for _, site in _PROFILES)
             or any(site.startswith(DRY_PREFIX) for site in free)):
-        state = _build_state_vector(ctx, result.config, result.layout, free, result.dry_species)
-        p, c, e, m = _middle_exposure(result.params, ctx, result.config, result.layout,
-                                      jnp.asarray(result.data["err"]), result.obs_mask)
+        state = _build_state_vector(ctx, result.config, free, result.dry_species)
+        p, c, e, m = _middle_exposure(result.params, ctx, result.config,
+                                      jnp.asarray(result.data.err), result.obs_mask)
         KtSeK = _normal_equations(p, c, result.config, e, m, state.names)[0]
         for a, (_, site) in enumerate(_PROFILES):
             if site in free:
@@ -641,7 +639,7 @@ def profile_evidence(result, profile: str, sigmas: Sequence[float],
     model error, so read it as a diagnostic of the model, not as an estimator of the
     hyperparameters.
     """
-    if result.layout.n_exp:
+    if result.config.n_exp:
         raise NotImplementedError("profile_evidence takes a single-exposure fit.")
     labels = {"t": 0, "h2o": 1}
     if profile not in labels:
@@ -651,10 +649,10 @@ def profile_evidence(result, profile: str, sigmas: Sequence[float],
     free = _free_sites(result)
     if _PROFILES[a][1] not in free:
         raise ValueError(f"The {_PROFILES[a][0]} profile is pinned in this fit.")
-    state = _build_state_vector(ctx, result.config, result.layout, free, result.dry_species)
+    state = _build_state_vector(ctx, result.config, free, result.dry_species)
     KtSeK, KtSe_dy, chi2 = _normal_equations(
-        result.params, ctx, result.config, jnp.asarray(result.data["err"]), result.obs_mask,
-        state.names, flux=jnp.asarray(result.data["flux"]), noise_floor=noise_floor)
+        result.params, ctx, result.config, jnp.asarray(result.data.err), result.obs_mask,
+        state.names, flux=jnp.asarray(result.data.flux), noise_floor=noise_floor)
     fitted = [b for b, (_, site) in enumerate(_PROFILES) if site in free]
     keep = np.any([state.spans[_PROFILES[b][1]] for b in fitted], axis=0)
     # At the best fit the other parameters are stationary, so retrieving them jointly

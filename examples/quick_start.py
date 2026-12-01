@@ -11,21 +11,18 @@ import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 from enuma import FitConfig, fit_spectrum, load_fits_spectra
-from enuma.cli import _setup_logging
 
 _DATA_DIR = pathlib.Path(__file__).resolve().parent.parent / "tests"
 
-# import enuma
-# enuma.set_device("cpu")
-# enuma.set_num_threads(1)
 
 def main() -> int:
-    _setup_logging(1)
     out = pathlib.Path("bench_fit_out")
     out.mkdir(parents=True, exist_ok=True)
 
     data = load_fits_spectra(str(_DATA_DIR / "zetCMa_PRIMARY_CRIRES_SPEC1D.fits"),
-                             observatory="paranal", wave_range=(2050, 2500))
+                             observatory="paranal", 
+                             wave_range=(2050, 2500)
+                             )
     fit_config = FitConfig(
         fit_species=("h2o", "co2", "n2o", "ch4", "co"),
         reference_profile_source="gdas",

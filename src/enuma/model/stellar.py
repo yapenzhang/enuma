@@ -149,21 +149,19 @@ def normalize_template(wave_nm: np.ndarray, flux: np.ndarray,
 
 
 def build_stellar_template(wave_nm: np.ndarray, flux: np.ndarray,
-                           model_wave) -> tuple:
+                           model_wave) -> jnp.ndarray:
     """Resample the normalised template onto the model grid ``model_wave``."""
     flux_norm = normalize_template(wave_nm, flux)
-    mw = np.asarray(model_wave)
-    template = np.interp(mw, wave_nm, flux_norm, left=1.0, right=1.0)
-    dv_kms = float(np.median(C_KMS * np.gradient(mw) / mw))
-    return jnp.asarray(template), dv_kms
+    template = np.interp(np.asarray(model_wave), wave_nm, flux_norm, left=1.0, right=1.0)
+    return jnp.asarray(template)
 
 
 def build_stellar_from_config(fc: FitConfig, model_wave, cache_dir: str = None):
     """Fetch + resample the PHOENIX-NewEra template selected by ``fc`` onto
-    ``model_wave``. Returns ``(template, dv_kms)``; a no-op pair when stellar is off.
+    ``model_wave``; a placeholder ``np.zeros(1)`` when stellar is off.
     """
     if not fc.stellar_enabled:
-        return np.zeros(1), 0.0
+        return np.zeros(1)
     if fc.stellar_grid not in STELLAR_GRID_CHOICES:
         raise ValueError(f"Unknown stellar_grid '{fc.stellar_grid}'. Choices: {STELLAR_GRID_CHOICES}")
     if fc.stellar_teff is None or fc.stellar_logg is None:
@@ -175,10 +173,10 @@ def build_stellar_from_config(fc: FitConfig, model_wave, cache_dir: str = None):
         grid=fc.stellar_grid,
         wave_min_nm=float(mw[0]) - pad, wave_max_nm=float(mw[-1]) + pad,
         cache_dir=cache_dir)
-    stellar_template, stellar_dv_kms = build_stellar_template(s_wave, s_flux, model_wave)
+    stellar_template = build_stellar_template(s_wave, s_flux, model_wave)
     logger.info("Stellar template: PHOENIX NewEra Teff=%.0f logg=%.2f [M/H]=%.2f",
                 fc.stellar_teff, fc.stellar_logg, fc.stellar_feh)
-    return stellar_template, float(stellar_dv_kms)
+    return stellar_template
 
 
 # ---------------------------------------------------------------------------

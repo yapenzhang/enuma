@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from typing import Union
 
 ENV_VAR = "ENUMA_DATA_DIR"
 
@@ -10,6 +11,16 @@ def data_root() -> Path:
     if env:
         return Path(env).expanduser()
     return Path(__file__).resolve().parents[2] / "data"
+
+
+def add_suffix(path: Union[str, os.PathLike], suffix: str) -> str:
+    """``path`` with ``_<suffix>`` before its extension (``best_fit.npz`` becomes
+    ``best_fit_<suffix>.npz``), or ``path`` itself when ``suffix`` is empty."""
+    path = str(path)
+    if not suffix:
+        return path
+    stem, ext = os.path.splitext(path)
+    return f"{stem}_{suffix}{ext}"
 
 
 CACHE_ENV_VAR = "ENUMA_CACHE"

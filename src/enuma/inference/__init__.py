@@ -19,7 +19,6 @@ from enuma.inference.sites import (
     dry_species_of,
     iter_sites,
     partition_sites,
-    per_exposure_sites,
     registry,
     resolve_fit_species,
 )
@@ -46,7 +45,6 @@ __all__ = [
     "dry_species_of",
     "iter_sites",
     "partition_sites",
-    "per_exposure_sites",
     "resolve_fit_species",
     "draw_sites",
     "telluric_model",

@@ -1,10 +1,10 @@
 .. _core:
 
-Core state, config & CLI
-========================
+Core state, config & backend
+============================
 
-The top-level data structures, the fit configuration, the observation, physical
-constants, the JAX device backend, and the command-line interface.
+The top-level data structures, the fit configuration, the spectra and their
+metadata, physical constants, and the backend settings: the JAX device and logging.
 
 
 State
@@ -21,8 +21,8 @@ Configuration
    :no-inheritance-diagram:
 
 
-Observation
------------
+Spectra and metadata
+--------------------
 
 .. automodapi:: enuma.observation
    :no-inheritance-diagram:
@@ -39,11 +39,4 @@ Backend
 -------
 
 .. automodapi:: enuma.backend
-   :no-inheritance-diagram:
-
-
-Command-line interface
-----------------------
-
-.. automodapi:: enuma.cli
    :no-inheritance-diagram:
