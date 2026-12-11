@@ -1,5 +1,4 @@
 import logging
-import os
 from typing import Union
 
 __all__ = [
@@ -10,27 +9,8 @@ __all__ = [
 logger = logging.getLogger("enuma.backend")
 
 _LOG_HANDLER = "enuma"
-_THREADS_ENV_VAR = "ENUMA_NUM_THREADS"
-_BLAS_THREAD_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
-                     "VECLIB_MAXIMUM_THREADS")
 
-
-def _export_thread_limit(n: int):
-    # XLA sizes its CPU thread pool from NPROC when the backend initializes;
-    # BLAS reads its variables when numpy is first imported.
-    os.environ["NPROC"] = str(n)
-    for var in _BLAS_THREAD_VARS:
-        os.environ.setdefault(var, str(n))
-
-
-# ENUMA_NUM_THREADS=n, exported before starting Python, caps the CPU threads of XLA
-# and of numpy's BLAS (the ``top`` CPU% ceiling is 100*n). Applied before jax/numpy
-# are imported so that both limits bind.
-if os.environ.get(_THREADS_ENV_VAR):
-    _export_thread_limit(int(os.environ[_THREADS_ENV_VAR]))
-
-import jax  # noqa: E402
-import numpyro  # noqa: E402
+import jax
 
 # enuma computes in float64, except the opacity grids and their contraction into the
 # optical depth, which stay float32 (enuma.model.forward._optical_depth).
@@ -41,7 +21,7 @@ logging.getLogger("jax._src.xla_bridge").setLevel(logging.WARNING)
 
 
 def set_device(device: str = "cpu"):
-    """Globally configure JAX and NumPyro to use 'cpu' or 'cuda'.
+    """Globally configure JAX to use 'cpu' or 'cuda'.
 
     Must be called BEFORE any JAX arrays are created or compiled.
     """
@@ -49,8 +29,7 @@ def set_device(device: str = "cpu"):
     if device not in ('cpu', 'cuda'):
         raise ValueError("Device must be 'cpu' or 'cuda'")
 
-    jax.config.update("jax_platform_name", device)
-    numpyro.set_platform(device)
+    jax.config.update("jax_platforms", device)
     logger.info("JAX set to run on %s.", device.upper())
 
 

@@ -36,7 +36,6 @@ __all__ = [
     "block_logdet",
     "block_inverse_diag",
     "block_matvec",
-    "block_to_dense",
     "jacobi_scale",
 ]
 
@@ -155,18 +154,6 @@ def block_matvec(diag: jnp.ndarray, sub: jnp.ndarray, x: jnp.ndarray) -> jnp.nda
     y = y.at[1:].add(mv("kij,kj->ki", sub, x[:-1]))
     y = y.at[:-1].add(mv("kji,kj->ki", sub, x[1:]))
     return y
-
-
-def block_to_dense(diag: jnp.ndarray, sub: jnp.ndarray) -> jnp.ndarray:
-    """Assemble the dense ``(K·B, K·B)`` matrix (for tests and small problems)."""
-    K, B, _ = diag.shape
-    M = jnp.zeros((K * B, K * B), dtype=diag.dtype)
-    for k in range(K):
-        M = M.at[k * B:(k + 1) * B, k * B:(k + 1) * B].set(diag[k])
-    for k in range(K - 1):
-        M = M.at[(k + 1) * B:(k + 2) * B, k * B:(k + 1) * B].set(sub[k])
-        M = M.at[k * B:(k + 1) * B, (k + 1) * B:(k + 2) * B].set(sub[k].T)
-    return M
 
 
 def jacobi_scale(diag: jnp.ndarray, sub: jnp.ndarray):

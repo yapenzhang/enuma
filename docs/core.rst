@@ -3,8 +3,8 @@
 Core state, config & backend
 ============================
 
-The top-level data structures, the fit configuration, the spectra and their
-metadata, physical constants, and the backend settings: the JAX device and logging.
+The top-level data structures, the fit configuration and its priors, the spectra
+and their metadata, physical constants, and the backend settings: the JAX device and logging.
 
 
 State
@@ -18,6 +18,13 @@ Configuration
 -------------
 
 .. automodapi:: enuma.config
+   :no-inheritance-diagram:
+
+
+Priors
+------
+
+.. automodapi:: enuma.priors
    :no-inheritance-diagram:
 
 

@@ -2,6 +2,7 @@ data/opacities/
 data/lines/
 docs/_build/
 tests/
+notes/
 **/*.egg-info/
 **/__pycache__/
 .DS_Store

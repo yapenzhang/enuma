@@ -9,20 +9,19 @@ diagnostics (see :mod:`enuma.plotting.timeseries`).
 
 import logging
 import math
-from typing import Optional
 
 import jax
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
-from astropy.io import fits
 
 from enuma.model.forward import (
+    continuum_flux,
     corrected_wave,
     expand_tp_profiles,
     forward_model,
-    instrument_coeffs,
     legendre_polyval,
+    resolving_power,
     telluric_only,
 )
 from enuma.state import ModelConfig, ModelContext, ModelParameters
@@ -77,6 +76,8 @@ def plot_fit_results(
     output_path: str = "best_fit_spectrum.png",
     profile_output_path: str = "fit_atm_profile.png",
     profile_info = None,
+    model=None,
+    telluric=None,
 ):
     """Visualise the telluric fit: a spectrum/residual figure (``output_path``)
     and a VMR + temperature profile figure (``profile_output_path``).
@@ -85,24 +86,30 @@ def plot_fit_results(
         profile_info: the fit's :class:`~enuma.inference.profile_modes.ProfileInfo`;
             when given, the profile figure shades the ±1σ prior about the reference
             and the ±1σ posterior about the fit for T and H2O.
+        model, telluric: the best-fit model and telluric transmission
+            (:func:`~enuma.model.forward.forward_model`,
+            :func:`~enuma.model.forward.telluric_only`) when already computed.
     """
-    flux_opt = jax.device_get(forward_model(optimized_params, context, config))
+    flux_opt = np.asarray(model if model is not None
+                          else forward_model(optimized_params, context, config))
     # Telluric transmission (stellar disabled); obs / telluric ≈ telluric-corrected spectrum.
-    flux_tell = jax.device_get(telluric_only(optimized_params, context, config))
-    wave_nm = corrected_wave(optimized_params, context, config)
+    flux_tell = np.asarray(telluric if telluric is not None
+                           else telluric_only(optimized_params, context, config))
+    wave_nm = corrected_wave(optimized_params, context)
     obs_flux_np = jax.device_get(obs_flux)
     obs_mask_np = jax.device_get(obs_mask).astype(bool) if obs_mask is not None else None
+    continuum = np.asarray(continuum_flux(optimized_params, context))
 
     _set_plot_style()
 
-    _plot_spectrum_figure(optimized_params, context, wave_nm, obs_flux_np, flux_opt,
+    _plot_spectrum_figure(continuum, wave_nm, obs_flux_np, flux_opt,
                           flux_tell, obs_mask_np, output_path)
 
     _plot_profile_figure(optimized_params, context, fit_species, profile_output_path,
                          profile_info)
 
 
-def _plot_spectrum_figure(optimized_params, context, wave_nm, obs_flux_np, flux_opt,
+def _plot_spectrum_figure(continuum, wave_nm, obs_flux_np, flux_opt,
                           flux_telluric, obs_mask_np, output_path):
     """Multi-row spectrum + residual panels (3 orders per row).
 
@@ -151,8 +158,7 @@ def _plot_spectrum_figure(optimized_params, context, wave_nm, obs_flux_np, flux_
                 residuals = np.where(obs_mask_np[i], residuals, np.nan)
             rx.plot(wave_nm[i], residuals, 'C1-', alpha=0.8, linewidth=1)
 
-            continuum = jnp.dot(context.cont_bspline_matrix, optimized_params.continuum_coeffs[i])
-            fx.plot(wave_nm[i], continuum, 'C2:', label=lab_cont, alpha=0.8, linewidth=1)
+            fx.plot(wave_nm[i], continuum[i], 'C2:', label=lab_cont, alpha=0.8, linewidth=1)
 
             x_min = wave_nm[i][0] if x_min is None else min(x_min, wave_nm[i][0])
             x_max = wave_nm[i][-1] if x_max is None else max(x_max, wave_nm[i][-1])
@@ -281,10 +287,6 @@ def plot_residuals_diagnostic(
       - d^0: noise / continuum bias / wavelength solution
       - d^1: LSF wing/shape mismatch
       - d^2+: saturation, RT nonlinearity
-
-    Args:
-        comparison_fits: optional path to a 2-column reference spectrum
-            (e.g. molecfit) — overlaid for benchmarking. None disables.
     """
 
     model_flux = jax.device_get(forward_model(optimized_params, context, config))
@@ -351,10 +353,10 @@ def plot_instrument_diagnostics(
     pixels = np.arange(n_pixels_obs)
     x_pix_model = np.linspace(-1.0, 1.0, config.order_size)
     model_wave_np = jax.device_get(context.model_wave)
-    obs_wave_np = corrected_wave(optimized_params, context, config)
+    obs_wave_np = corrected_wave(optimized_params, context)
     order_start_idx = jax.device_get(context.order_start_idx)
-    # The coefficients as the model uses them (bounded about their prior means).
-    wave_coeffs, res_coeffs = (np.asarray(a) for a in instrument_coeffs(optimized_params, config))
+    wave_coeffs = np.asarray(optimized_params.wave_coeffs)
+    res_coeffs = np.asarray(optimized_params.resolution_coeffs)
 
     for i in range(n_orders):
         # Wavelength shift: w_coeffs are already in pixel units (see
@@ -365,7 +367,7 @@ def plot_instrument_diagnostics(
 
         # Spectral resolution R, mapped from the model grid onto observed pixels.
         r_coeffs = res_coeffs[i]
-        R_model = 1e5 * np.exp(legendre_polyval(r_coeffs, x_pix_model))   # log-space R(λ)
+        R_model = np.asarray(resolving_power(r_coeffs, x_pix_model))
         start_idx = int(order_start_idx[i])
         m_wave = model_wave_np[start_idx: start_idx + config.order_size]
         R_obs = np.interp(obs_wave_np[i], m_wave, R_model)
@@ -401,19 +403,15 @@ def plot_param_convergence(param_history, output_path: str = "fit_param_converge
     One panel per fitted site; each thin line is one scalar component's value vs
     iteration. A converged fit shows flat tails; a component that keeps drifting
     (e.g. a wave zero-point in a line-poor order) shows a trace that never
-    settles. ``param_history`` is the ``(iterations, {name: trace})`` tuple
-    returned by :func:`enuma.inference.optimizer.run_map` (``None`` => skipped).
+    settles. ``param_history`` is the ``{name: trace}`` dict returned by
+    :func:`enuma.inference.optimizer.optimize`, each trace the site at the start and
+    after every iteration (``None`` or empty => skipped).
     """
-    if param_history is None:
-        logger.info("No parameter history — skipping %s.", output_path)
-        return
-    rec_steps, traces = param_history
-    rec_steps = np.asarray(rec_steps)
-    if not traces or rec_steps.size == 0:
+    if not param_history:
         logger.info("No parameter history to plot — skipping %s.", output_path)
         return
 
-    names = list(traces.keys())
+    names = list(param_history)
     ncols = min(3, len(names))
     nrows = math.ceil(len(names) / ncols)
     fig, axes = plt.subplots(nrows, ncols, figsize=(4.5 * ncols, 2.6 * nrows), squeeze=False)
@@ -422,9 +420,10 @@ def plot_param_convergence(param_history, output_path: str = "fit_param_converge
     for k, name in enumerate(names):
         ax = axes.flat[k]
         ax.set_visible(True)
-        flat = np.asarray(traces[name]).reshape(rec_steps.size, -1)
+        trace = np.asarray(param_history[name])
+        flat = trace.reshape(trace.shape[0], -1)
         for j in range(flat.shape[1]):
-            ax.plot(rec_steps, flat[:, j], lw=0.7, alpha=0.7, marker=".", ms=3)
+            ax.plot(np.arange(flat.shape[0]), flat[:, j], lw=0.7, alpha=0.7, marker=".", ms=3)
         ax.set_title(f"{name}  (n={flat.shape[1]})", fontsize=9)
         ax.set_xlabel("iteration")
         ax.grid(True, alpha=0.3)

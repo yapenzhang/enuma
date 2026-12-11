@@ -44,7 +44,7 @@ extlinks = {
 # templates_path = ['_templates']
 exclude_patterns = ['_build', 'Thumbs.db', '.DS_Store']
 
-# enuma's runtime dependencies are heavy/compiled (jax, numpyro, cfgrib -> eccodes).
+# enuma's runtime dependencies are heavy/compiled (jax, cfgrib -> eccodes).
 # The default RTD build installs the package (see ``.readthedocs.yaml``), so autodoc
 # imports the real modules. If that install ever becomes too heavy or fails on RTD,
 # uncomment the block below and drop the ``method: pip`` install from

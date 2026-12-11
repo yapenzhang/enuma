@@ -6,21 +6,20 @@ full set (reusing the single-exposure instrument/loss/convergence plots).
 """
 
 import logging
-import pathlib
 import warnings
 from typing import Optional
 
 import jax
-import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
 
-from enuma._paths import add_suffix
+from enuma._paths import add_suffix, output_paths
 from enuma.model.forward import (
     corrected_wave,
     expand_tp_profiles,
+    exposures,
     forward_model_batched,
-    instrument_coeffs,
+    resolving_power,
 )
 from enuma.plotting.spectrum import (
     plot_instrument_diagnostics,
@@ -44,12 +43,12 @@ def night_wave(result) -> np.ndarray:
     """``(O, P)`` wavelengths (nm) of a night's pixels under the fitted wavelength
     solution (:func:`~enuma.model.forward.corrected_wave`), averaged over the exposures
     when it is fitted per exposure: the axis of the plots of night-mean quantities."""
-    wave = corrected_wave(result.params, result.context, result.config)
+    wave = corrected_wave(result.params, result.context)
     return wave.mean(axis=0) if wave.ndim == 3 else wave
 
 
 def plot_timeseries_residuals(result, output_path: str = "timeseries_residuals.pdf",
-                              std_output_path: Optional[str] = None):
+                              std_output_path: Optional[str] = None, model=None):
     """Residual diagnostic for a multi-exposure (time-series) fit.
 
     The plot stacks the residual image ``obs - model`` one spectral order per
@@ -62,15 +61,17 @@ def plot_timeseries_residuals(result, output_path: str = "timeseries_residuals.p
     ``resid_n`` over the exposures against wavelength. By default it is
     ``output_path`` with ``_std`` before the extension.
 
-    ``result`` is a :class:`enuma.inference.fit.FitResult` from a time-series fit.
+    ``result`` is a :class:`enuma.inference.fit.FitResult` from a time-series fit;
+    ``model`` its best-fit model (:func:`~enuma.model.forward.forward_model_batched`)
+    when already computed.
     """
     if std_output_path is None:
         std_output_path = add_suffix(output_path, "std")
     wave = night_wave(result)                            # (O, P)
     obs = result.data.flux                # (N, O, P)
     msk = np.asarray(jax.device_get(result.obs_mask)).astype(bool)  # (N, O, P)
-    full = np.asarray(jax.device_get(forward_model_batched(
-        result.params, result.context, result.config)))
+    full = np.asarray(model if model is not None else forward_model_batched(
+        result.params, result.context, result.config))
     N, O, P = obs.shape
     # Masked / zero-model pixels are nan; columns masked in every exposure give an
     # empty nanmean slice. Both are expected and handled by the nan-aware plotting.
@@ -131,34 +132,22 @@ def plot_timeseries_residuals(result, output_path: str = "timeseries_residuals.p
 def _timeseries_profiles(result) -> dict:
     """Batched per-exposure T and H2O profiles for a time-series :class:`FitResult`.
 
-    Expands each exposure's profile latents with the canonical forward-model formula
-    (:func:`enuma.model.forward.expand_tp_profiles`) vmapped over the N exposures,
-    broadcasting shared (1-D) latents so every exposure shares one profile.
+    Expands each exposure's profile latents, its own or the night's shared ones (the
+    exposures of :func:`enuma.model.forward.exposures`), with the canonical
+    forward-model formula (:func:`enuma.model.forward.expand_tp_profiles`).
     Returns numpy arrays keyed by name; the per-exposure 2D arrays are
     ``(n_layers, N)`` so a column is one exposure (line family) and a row is one
     altitude across the night (heatmap).
     """
     ctx, p = result.context, result.params
-    n_exp = int(np.asarray(jax.device_get(ctx.airmass)).reshape(-1).shape[0])
     z_km = np.asarray(jax.device_get(ctx.z_centers)) / 1e5            # (n_layers,)
     t_ref = np.asarray(jax.device_get(ctx.t_ref_centers))            # (n_layers,)
     vmr_ref_h2o = np.asarray(jax.device_get(ctx.vmr_ref_centers["h2o"]))
 
-    # Latents are (N, n*) per-exposure or (n*,) shared — broadcast the shared case
-    # so every exposure column expands to the same profile.
-    t_lat, h2o_lat = p.t_latent, p.h2o_latent
-    if t_lat.ndim == 1:
-        t_lat = jnp.broadcast_to(t_lat, (n_exp,) + t_lat.shape)
-    if h2o_lat.ndim == 1:
-        h2o_lat = jnp.broadcast_to(h2o_lat, (n_exp,) + h2o_lat.shape)
-
-    def _expand(tl, hl):
-        return expand_tp_profiles(ctx, p._replace(t_latent=tl, h2o_latent=hl))
-
-    t_dev_b, t_prof_b, h2o_dex_b = jax.vmap(_expand)(t_lat, h2o_lat)  # (N, n_layers)
-    t_dev = np.asarray(jax.device_get(t_dev_b)).T                     # (n_layers, N)
-    t_profile = np.asarray(jax.device_get(t_prof_b)).T
-    h2o_dex = np.asarray(jax.device_get(h2o_dex_b)).T
+    expanded = [expand_tp_profiles(c, q) for q, c in exposures(p, ctx, result.config)]
+    # (n_layers, N) each: the T deviation, the T profile and the H2O deviation (dex).
+    t_dev, t_profile, h2o_dex = (np.stack([np.asarray(e[k]) for e in expanded], axis=1)
+                                 for k in range(3))
     h2o_vmr = vmr_ref_h2o[:, None] * (10.0 ** h2o_dex)               # (n_layers, N)
 
     # Layers the fitted profile modes move: at least 5 % of a basis's largest layer
@@ -168,13 +157,12 @@ def _timeseries_profiles(result) -> dict:
         return amp >= 0.05 * amp.max()
     active = _moved(ctx.temp_basis) | _moved(ctx.h2o_basis)
     return dict(z_km=z_km, t_ref=t_ref, vmr_ref_h2o=vmr_ref_h2o, t_dev=t_dev,
-                t_profile=t_profile, h2o_dex=10.0 ** h2o_dex, h2o_vmr=h2o_vmr, active=active)
+                t_profile=t_profile, h2o_dex=h2o_dex, h2o_vmr=h2o_vmr, active=active)
 
 
 def _timeseries_time_axis(result):
     """``(x (N,), x_label)`` — hours since the first exposure (MJD), else index."""
-    # Derive N from airmass (always per-exposure); t_latent may be shared (1-D).
-    n_exp = int(np.asarray(jax.device_get(result.context.airmass)).reshape(-1).shape[0])
+    n_exp = result.config.n_exp
     mjd = result.data.meta.mjd
     if mjd is not None and np.asarray(mjd).size == n_exp:
         mjd = np.asarray(mjd, dtype=float)
@@ -280,7 +268,7 @@ def plot_timeseries_parameters(result, output_path: str = "timeseries_parameters
     active = prof["active"]
 
     airmass = np.asarray(jax.device_get(ctx.airmass)).reshape(-1)
-    h2o_col = np.nanmean(prof["h2o_dex"][active, :], axis=0)          # (N,)
+    h2o_col = np.nanmean(10.0 ** prof["h2o_dex"][active, :], axis=0)  # (N,) ratio
     t_col = 100.0 * np.nanmean(prof["t_dev"][active, :], axis=0)      # (N,) percent
 
     # Dry-species relative columns (10**dex). Restrict to the fitted species when
@@ -291,8 +279,9 @@ def plot_timeseries_parameters(result, output_path: str = "timeseries_parameters
     for s in result.dry_species:
         if keep is not None and s not in keep:
             continue
-        val = np.asarray(jax.device_get(result.sites[f"{DRY_PREFIX}{s}"])).reshape(-1)
-        per_exp = val.size == n_exp
+        site = f"{DRY_PREFIX}{s}"
+        val = np.asarray(jax.device_get(result.sites[site])).reshape(-1)
+        per_exp = site in result.config.per_exposure
         rel = 10.0 ** (val if per_exp else np.full(n_exp, val[0]))
         dry_traces.append((s, rel, per_exp))
 
@@ -337,10 +326,11 @@ def plot_timeseries_parameters(result, output_path: str = "timeseries_parameters
         ax.grid(True, alpha=0.3); ax.minorticks_on()
         ax.set_xlabel(xlabel)
 
-    vsini = float(np.asarray(jax.device_get(p.vsini)))
+    vsini = float(np.exp(np.asarray(jax.device_get(p.ln_vsini))))
     rv_sys = float(np.asarray(jax.device_get(result.sites["rv_systemic"])).reshape(-1)[0])
-    _, res_coeffs = instrument_coeffs(p, result.config)
-    mean_R = 1e5 * float(np.exp(np.mean(np.asarray(res_coeffs)[..., -1])))
+    # R at the centre of every order (and exposure), averaged.
+    res_coeffs = np.asarray(p.resolution_coeffs)
+    mean_R = float(np.mean(resolving_power(np.moveaxis(res_coeffs, -1, 0), 0.0)))
     fig.suptitle(f"Time-series parameters — shared: vsini={vsini:.2f} km/s, "
                  f"systemic RV={rv_sys:.2f} km/s, mean R≈{mean_R:,.0f}", fontsize=12)
     fig.savefig(output_path)
@@ -348,7 +338,8 @@ def plot_timeseries_parameters(result, output_path: str = "timeseries_parameters
     logger.info("Saved time-series parameter timelines → %s", output_path)
 
 
-def plot_timeseries_diagnostics(result, output_dir: str, suffix: str = "") -> None:
+def plot_timeseries_diagnostics(result, output_dir: str, suffix: str = "", *,
+                                model=None) -> None:
     """Write the full time-series diagnostic set to ``output_dir``, every file name
     ending in ``_<suffix>`` when ``suffix`` is given (``residuals_<suffix>.pdf``).
 
@@ -356,16 +347,12 @@ def plot_timeseries_diagnostics(result, output_dir: str, suffix: str = "") -> No
     disentangle image, atmospheric profiles, parameter timelines, instrument
     R(λ)/wave-shift, loss history, and parameter-convergence traces.
 
-    ``result`` is a :class:`enuma.inference.fit.FitResult` from a time-series fit.
+    ``result`` is a :class:`enuma.inference.fit.FitResult` from a time-series fit;
+    ``model`` its best-fit model when already computed.
     """
-    out = pathlib.Path(output_dir)
-    out.mkdir(parents=True, exist_ok=True)
-
-    def path(name: str) -> str:
-        return add_suffix(out / name, suffix)
-
+    path = output_paths(output_dir, suffix)
     plot_timeseries_residuals(result, output_path=path("residuals.pdf"),
-                              std_output_path=path("residuals_std.pdf"))
+                              std_output_path=path("residuals_std.pdf"), model=model)
     plot_timeseries_profiles(result, output_path=path("profiles.pdf"))
     plot_timeseries_parameters(result, output_path=path("parameters.pdf"))
     # The instrument diagnostic is a single-exposure plot (R(λ)/wave shift per
@@ -381,9 +368,6 @@ def plot_timeseries_diagnostics(result, output_dir: str, suffix: str = "") -> No
     )
     plot_instrument_diagnostics(inst_params, result.context, result.config,
                                 output_path=path("instrument.pdf"))
-    if result.losses:
-        plot_loss_history(result.losses, output_path=path("loss_history.pdf"))
-    if result.param_history is not None:
-        plot_param_convergence(result.param_history,
-                               output_path=path("param_convergence.pdf"))
-    logger.info("Saved time-series diagnostics → %s", out)
+    plot_loss_history(result.losses, output_path=path("loss_history.pdf"))
+    plot_param_convergence(result.param_history, output_path=path("param_convergence.pdf"))
+    logger.info("Saved time-series diagnostics → %s", output_dir)

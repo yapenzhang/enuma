@@ -2,19 +2,21 @@
 
 Public API (typical user workflow):
 
-    from enuma import load_fits_spectra, FitConfig, fit_spectrum
+    from enuma import load_fits_spectra, FitConfig, LogNormal, Priors, fit_spectrum
 
     data = load_fits_spectra("path/to/spectrum.fits", observatory="paranal",
                              wave_range=(2050, 2500))
-    result = fit_spectrum(data, FitConfig(fit_species=("h2o", "co2")))
+    fc = FitConfig(fit_species=("h2o", "co2"),
+                   priors=Priors(resolution=LogNormal(60_000)))
+    result = fit_spectrum(data, fc)
     result.plot()
 
 Lower-level building blocks live in role-based subpackages and can be imported
 directly: ``enuma.model`` (forward model + setup, opacities, atmosphere),
-``enuma.inference`` (sites, NumPyro model, MAP optimiser, fits, learned stellar
+``enuma.inference`` (sites, MAP optimiser, fits, learned stellar
 template), ``enuma.io`` (loading + persistence), plus the top-level
-``enuma.state``, ``enuma.config``, ``enuma.observation``, ``enuma.constants``, and
-``enuma.plotting``.
+``enuma.state``, ``enuma.config``, ``enuma.priors``, ``enuma.observation``,
+``enuma.constants``, and ``enuma.plotting``.
 """
 
 from enuma.backend import set_device, set_log_level
@@ -25,6 +27,7 @@ from enuma.io.data_loader import (
 from enuma.model.setup import setup_model
 from enuma.observation import ObsMetaData, Spectra, get_observatory
 from enuma.config import FitConfig
+from enuma.priors import GaussianProcess, LogNormal, Normal, Priors, TemplatePrior
 from enuma.inference.fit import (
     FitResult,
     MultiNightResult,
@@ -51,6 +54,12 @@ __all__ = [
     "Spectra",
     "ObsMetaData",
     "FitConfig",
+    # Priors of the free parameters (FitConfig.priors)
+    "Priors",
+    "Normal",
+    "LogNormal",
+    "GaussianProcess",
+    "TemplatePrior",
     "FitResult",
     "fit_spectrum",
     "fit_timeseries",

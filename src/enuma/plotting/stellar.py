@@ -7,14 +7,13 @@ round-by-round history of the template fit, plus
 """
 
 import logging
-import pathlib
 import warnings
 
 import jax
 import matplotlib.pyplot as plt
 import numpy as np
 
-from enuma._paths import add_suffix
+from enuma._paths import output_paths
 from enuma.model.forward import forward_model_batched
 from enuma.plotting.timeseries import night_wave
 
@@ -65,7 +64,7 @@ def plot_stellar_template(result, output_path: str = "stellar_template.pdf"):
     logger.info("Saved stellar template → %s", output_path)
 
 
-def plot_static_residuals(result, output_path: str = "static_residuals.pdf"):
+def plot_static_residuals(result, output_path: str = "static_residuals.pdf", model=None):
     """Night-mean residual ``obs / model − 1`` per order, with its noise level.
 
     A model that fits to the noise leaves a night-mean residual at the noise of the
@@ -73,14 +72,16 @@ def plot_static_residuals(result, output_path: str = "static_residuals.pdf"):
     structure here. The time-series residual image subtracts exactly this mean, so
     this plot is its complement.
 
-    ``result`` is a :class:`~enuma.inference.fit.FitResult` from a time-series fit.
+    ``result`` is a :class:`~enuma.inference.fit.FitResult` from a time-series fit;
+    ``model`` its best-fit model (:func:`~enuma.model.forward.forward_model_batched`)
+    when already computed.
     """
     wave = night_wave(result)                                      # (O, P)
     obs = result.data.flux                          # (N, O, P)
     err = result.data.err
     msk = np.asarray(jax.device_get(result.obs_mask)).astype(bool)
-    full = np.asarray(jax.device_get(forward_model_batched(
-        result.params, result.context, result.config)))
+    full = np.asarray(model if model is not None else forward_model_batched(
+        result.params, result.context, result.config))
     with np.errstate(divide="ignore", invalid="ignore"), warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         resid = np.where(msk & (full != 0), obs / full - 1.0, np.nan)
@@ -138,22 +139,19 @@ def plot_stellar_history(history, output_path: str = "stellar_history.pdf"):
     logger.info("Saved stellar-template history → %s", output_path)
 
 
-def plot_stellar_diagnostics(result, output_dir: str, suffix: str = "") -> None:
+def plot_stellar_diagnostics(result, output_dir: str, suffix: str = "", *,
+                             model=None) -> None:
     """Write the learned-template diagnostics to ``output_dir`` and save the
     template itself as ``stellar_template.npz``, every file name ending in
     ``_<suffix>`` when ``suffix`` is given (``stellar_template_<suffix>.npz``).
 
-    ``result`` is a :class:`~enuma.inference.fit.FitResult` with ``stellar`` set.
+    ``result`` is a :class:`~enuma.inference.fit.FitResult` with ``stellar`` set;
+    ``model`` its best-fit model when already computed.
     """
-    out = pathlib.Path(output_dir)
-    out.mkdir(parents=True, exist_ok=True)
-
-    def path(name: str) -> str:
-        return add_suffix(out / name, suffix)
-
+    path = output_paths(output_dir, suffix)
     plot_stellar_template(result, output_path=path("stellar_template.pdf"))
-    plot_static_residuals(result, output_path=path("static_residuals.pdf"))
+    plot_static_residuals(result, output_path=path("static_residuals.pdf"), model=model)
     if result.stellar_history:
         plot_stellar_history(result.stellar_history, output_path=path("stellar_history.pdf"))
     result.stellar.save(path("stellar_template.npz"))
-    logger.info("Saved learned-template diagnostics → %s", out)
+    logger.info("Saved learned-template diagnostics → %s", output_dir)

@@ -25,8 +25,8 @@ ATM = 101325.0            # Standard atmosphere (Pa)
 
 # ---------- Molar masses (g/mol) — single source for molecular masses ----------
 # The radiative transfer needs per-molecule masses (``* AMU``, below); the
-# specific-humidity -> VMR conversions (``standard_profile`` and the plotting
-# profile overlays) need only dry-air/species ratios. Both derive from these
+# specific-humidity -> VMR conversions (``enuma.model.profile._load_gdas_profile`` and
+# the plotting profile overlays) need only dry-air/species ratios. Both derive from these
 # molar masses, so the values live in exactly one place.
 M_DRY_AIR = 28.9647       # mean molar mass of dry air (g/mol)
 M_H2O = 18.01528          # molar mass of water vapour (g/mol)

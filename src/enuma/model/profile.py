@@ -1,13 +1,13 @@
 """Reference atmosphere: RFM-format .atm files + optional NOAA GDAS columns.
 
-``get_standard_atmosphere`` interpolates T, P, and per-species VMR onto a target
-altitude grid. Dry species always come from the bundled MIPAS .atm file, with
+``standard_atmosphere`` reads the reference profiles once and interpolates T, P, and
+per-species VMR onto a target altitude grid (``get_standard_atmosphere`` for one grid). Dry species always come from the bundled MIPAS .atm file, with
 CO2/CH4/N2O brought to the observation date; T, P, and H2O can instead come from
 a date/site-specific GDAS analysis column (auto-fetched and cached from the
 public AWS mirror).
 
 The ``FitConfig``-driven builders ``setup_model`` consumes also live here: the
-layer grid (``build_altitude_grid``, ``mean_pressure_centres``), the reference
+layer grid (``build_altitude_grid``), the layer centres and the reference
 T/P/VMR on it for the observation (``build_reference_atmosphere``, with H2O scaled
 to its IWV or, failing that, to its relative humidity at the site), which is the a
 priori profile of the fit, and the GP prior covariance of the T and H2O deviations
@@ -27,15 +27,18 @@ from enuma._paths import ENV_VAR, cache_root, data_root
 from enuma.config import FitConfig
 from enuma.constants import G_EARTH, M_DRY_AIR, M_H2O, M_O3, MMW_DRY_AIR, MMW_H2O
 from enuma.observation import ObsMetaData
+from enuma.priors import GP_KERNEL_CHOICES
 
 __all__ = [
     "REFERENCE_PROFILE_CHOICES",
     "fetch_gdas_profile",
     "read_atm",
+    "molecule_name",
+    "standard_atmosphere",
     "get_standard_atmosphere",
+    "dry_air_column",
     "build_altitude_grid",
     "mean_pressure_altitudes",
-    "mean_pressure_centres",
     "build_reference_atmosphere",
     "GP_KERNEL_CHOICES",
     "prior_chol",
@@ -257,8 +260,6 @@ def _load_gdas_profile(path):
 
     h5py reads the columns :func:`fetch_gdas_profile` caches, which spares importing
     xarray and pandas; xarray reads any other file."""
-    if path is None:
-        return None
     columns = _read_gdas_h5(path)
     if columns is None:
         columns = _read_gdas_xarray(path)
@@ -313,6 +314,12 @@ def read_atm(filename):
     return atm
 
 
+def molecule_name(species: str) -> str:
+    """The molecule of ``species`` as the ``.atm`` files name it: lower-case, the isotope
+    numbers of every part stripped."""
+    return "".join(part.lstrip("0123456789") for part in species.split("_")).lower()
+
+
 def _read_standard_atmosphere(model_name, species_list):
     """Read a MIPAS .atm scenario. Returns (height cm, pressure Ba, temp K,
     {species: log10(VMR)}) in natural order (increasing altitude)."""
@@ -328,10 +335,10 @@ def _read_standard_atmosphere(model_name, species_list):
 
     vmr_log = {}
     for species in species_list:
-        name = "".join(ele.lstrip("0123456789") for ele in species.split("_"))
-        if name.lower() not in atm.keys():
+        name = molecule_name(species)
+        if name not in atm.keys():
             raise ValueError(f"Species '{name}' not found in {model_name}.atm")
-        vmr_log[species] = np.log10(atm[name.lower()]) - 6.0  # ppm → log10(VMR)
+        vmr_log[species] = np.log10(atm[name]) - 6.0  # ppm → log10(VMR)
 
     return height, press, temp, vmr_log
 
@@ -385,8 +392,7 @@ def _noaa_global_mean(gas: str, year: float) -> float:
     return float(np.interp(year, t, v))
 
 
-def get_standard_atmosphere(
-    z_grid,
+def standard_atmosphere(
     species_list,
     *,
     source: str = "mipas",
@@ -394,7 +400,8 @@ def get_standard_atmosphere(
     mipas_model: str = "equ",
     obs_mjd: Optional[float] = None,
 ):
-    """Return a (T, P, VMR-by-species, winds) reference atmosphere on ``z_grid``.
+    """The reference atmosphere as a function of altitude: ``at(z_grid)`` returns its
+    (T, P, VMR-by-species, winds) on ``z_grid`` (cm). The profiles are read once.
 
     ``source`` controls where T, P, and H2O profiles come from:
 
@@ -435,11 +442,13 @@ def get_standard_atmosphere(
         # logger.info("Scaled MIPAS gases to the NOAA global means at %.2f: %s.", year, ", ".join(notes))
 
     if source == "mipas":
-        tp = np.interp(z_grid, mipas_height, mipas_temp)
-        p_ref = 10.0 ** np.interp(z_grid, mipas_height, np.log10(mipas_press))
-        vmr_dict = {s: 10.0 ** np.interp(z_grid, mipas_height, mipas_vmr_log[s])
-                    for s in species_list}
-        return tp, p_ref, vmr_dict, None
+        def mipas_at(z_grid):
+            tp = np.interp(z_grid, mipas_height, mipas_temp)
+            p_ref = 10.0 ** np.interp(z_grid, mipas_height, np.log10(mipas_press))
+            vmr_dict = {s: 10.0 ** np.interp(z_grid, mipas_height, mipas_vmr_log[s])
+                        for s in species_list}
+            return tp, p_ref, vmr_dict, None
+        return mipas_at
 
     # GDAS path: T, P, H2O, O3 from the NetCDF column; other species from MIPAS.
     if profile_nc_path is None:
@@ -453,31 +462,42 @@ def get_standard_atmosphere(
     xp_obs = z_obs_km * 1e5                          # km → cm
     log_p_obs_ba = np.log10(p_obs_hpa * 1e3)         # hPa → Ba (log space)
 
-    # Above the GDAS top, switch to MIPAS (P rescaled to be continuous there).
-    above = z_grid > xp_obs[-1]
-    log_p_mipas = np.log10(mipas_press)
-    log_p_offset = log_p_obs_ba[-1] - np.interp(xp_obs[-1], mipas_height, log_p_mipas)
+    def gdas_at(z_grid):
+        # Above the GDAS top, switch to MIPAS (P rescaled to be continuous there).
+        above = z_grid > xp_obs[-1]
+        log_p_mipas = np.log10(mipas_press)
+        log_p_offset = log_p_obs_ba[-1] - np.interp(xp_obs[-1], mipas_height, log_p_mipas)
 
-    tp = np.where(above, np.interp(z_grid, mipas_height, mipas_temp),
-                  np.interp(z_grid, xp_obs, t_obs))
-    p_ref = 10.0 ** np.where(above, np.interp(z_grid, mipas_height, log_p_mipas) + log_p_offset,
-                             np.interp(z_grid, xp_obs, log_p_obs_ba))
+        tp = np.where(above, np.interp(z_grid, mipas_height, mipas_temp),
+                      np.interp(z_grid, xp_obs, t_obs))
+        p_ref = 10.0 ** np.where(above, np.interp(z_grid, mipas_height, log_p_mipas) + log_p_offset,
+                                 np.interp(z_grid, xp_obs, log_p_obs_ba))
 
-    vmr_dict = {}
-    for species in species_list:
-        log_vmr_mipas = np.interp(z_grid, mipas_height, mipas_vmr_log[species])
-        if species == "h2o":
-            log_vmr = np.where(above, log_vmr_mipas, np.interp(z_grid, xp_obs, np.log10(vmr_h2o_obs)))
-        elif species == "o3":
-            log_vmr = np.where(above, log_vmr_mipas, np.interp(z_grid, xp_obs, np.log10(vmr_o3_obs)))
-        else:
-            log_vmr = log_vmr_mipas
-        vmr_dict[species] = 10.0 ** log_vmr
+        vmr_dict = {}
+        for species in species_list:
+            log_vmr_mipas = np.interp(z_grid, mipas_height, mipas_vmr_log[species])
+            if species == "h2o":
+                log_vmr = np.where(above, log_vmr_mipas, np.interp(z_grid, xp_obs, np.log10(vmr_h2o_obs)))
+            elif species == "o3":
+                log_vmr = np.where(above, log_vmr_mipas, np.interp(z_grid, xp_obs, np.log10(vmr_o3_obs)))
+            else:
+                log_vmr = log_vmr_mipas
+            vmr_dict[species] = 10.0 ** log_vmr
 
-    winds = None
-    if u_obs is not None and v_obs is not None:
-        winds = (np.interp(z_grid, xp_obs, u_obs), np.interp(z_grid, xp_obs, v_obs))
-    return tp, p_ref, vmr_dict, winds
+        winds = None
+        if u_obs is not None and v_obs is not None:
+            winds = (np.interp(z_grid, xp_obs, u_obs), np.interp(z_grid, xp_obs, v_obs))
+        return tp, p_ref, vmr_dict, winds
+    return gdas_at
+
+
+def get_standard_atmosphere(z_grid, species_list, *, source: str = "mipas",
+                            profile_nc_path: str = None, mipas_model: str = "equ",
+                            obs_mjd: Optional[float] = None):
+    """Return a (T, P, VMR-by-species, winds) reference atmosphere on ``z_grid``: that
+    of :func:`standard_atmosphere`, whose arguments the others are."""
+    return standard_atmosphere(species_list, source=source, profile_nc_path=profile_nc_path,
+                               mipas_model=mipas_model, obs_mjd=obs_mjd)(z_grid)
 
 
 # ---------------------------------------------------------------------------
@@ -487,7 +507,7 @@ def get_standard_atmosphere(
 def build_altitude_grid(fc: FitConfig, obs_alt_m: float) -> np.ndarray:
     """The layer boundaries in cm, from the site up to ``z_top_km``. The power-law
     sampling (``z_sampling_exponent``) packs layers near the surface where most of the
-    absorbing mass sits. :func:`mean_pressure_centres` places the layers in them.
+    absorbing mass sits. :func:`build_reference_atmosphere` places the layers in them.
     """
     z_surface = obs_alt_m * 100.0          # m → cm
     z_top_cm = fc.z_top_km * 1e5           # km → cm
@@ -512,22 +532,16 @@ def mean_pressure_altitudes(z_profile, p_profile, z_boundaries) -> np.ndarray:
     return np.interp(-np.log(p_mean), -log_p, z)
 
 
-def mean_pressure_centres(fc: FitConfig, z_boundaries, obs_meta: ObsMetaData) -> np.ndarray:
-    """:func:`mean_pressure_altitudes` of the layers bounded by ``z_boundaries`` (cm) in
-    the observation's reference atmosphere, its pressure taken every few metres."""
-    ref = obs_meta.median()
-    z_b = np.asarray(z_boundaries, float)
-    z = np.unique(np.concatenate([z_b, np.linspace(z_b[0], z_b[-1], 8001)]))
-    _, p, _, _ = get_standard_atmosphere(
-        z, fc.species, source=fc.reference_profile_source,
-        profile_nc_path=_reference_profile_path(fc, ref), obs_mjd=ref.mjd)
-    return mean_pressure_altitudes(z, p, z_b)
+def dry_air_column(p_boundaries):
+    """Dry-air column (molecules/cm²) of every layer between the pressures
+    ``p_boundaries`` (Ba), ``|ΔP| / (m_air g)``; NumPy or JAX arrays alike."""
+    return abs(p_boundaries[:-1] - p_boundaries[1:]) / (MMW_DRY_AIR * G_EARTH)
 
 
 def _iwv_mm(vmr_h2o, p_ref_boundaries) -> float:
     """Zenith IWV (mm) of a layer H2O VMR profile, integrated with the same
     dry-air-column formula the forward model uses."""
-    air_column = np.abs(np.diff(np.asarray(p_ref_boundaries))) / (MMW_DRY_AIR * G_EARTH)
+    air_column = dry_air_column(np.asarray(p_ref_boundaries))
     return float(np.sum(np.asarray(vmr_h2o) * air_column)) * MMW_H2O * 10.0  # molec/cm² → mm
 
 
@@ -599,19 +613,23 @@ def _reference_profile_path(fc: FitConfig, obs_meta: ObsMetaData):
     raise NotImplementedError(f"Auto-fetch for source='{source}' is not implemented.")
 
 
-def build_reference_atmosphere(fc: FitConfig, z_centers, z_boundaries, obs_meta: ObsMetaData):
-    """The reference atmosphere of an observation on the layer grid: T, P and VMRs at
-    its time and site, with H2O scaled to its IWV, or failing that to its relative
-    humidity at the site. A night's is that of its median time and conditions
-    (:meth:`~enuma.observation.ObsMetaData.median`)."""
+def build_reference_atmosphere(fc: FitConfig, z_boundaries, obs_meta: ObsMetaData):
+    """The reference atmosphere of an observation on the layers bounded by
+    ``z_boundaries`` (cm), ``(z_centers, T, P, P at the boundaries, VMRs, winds)``, from
+    the profiles of its time and site (:func:`standard_atmosphere`). Every layer is
+    centred at its mean pressure (:func:`mean_pressure_altitudes`, the profile's pressure
+    taken every few metres), and H2O is scaled to the observation's IWV, or failing that
+    to its relative humidity at the site. A night's is that of its median time and
+    conditions (:meth:`~enuma.observation.ObsMetaData.median`)."""
     ref = obs_meta.median()
-    profile_path = _reference_profile_path(fc, ref)
+    atmosphere = standard_atmosphere(fc.species, source=fc.reference_profile_source,
+                                     profile_nc_path=_reference_profile_path(fc, ref),
+                                     obs_mjd=ref.mjd)
+    z_b = np.asarray(z_boundaries, float)
+    z = np.unique(np.concatenate([z_b, np.linspace(z_b[0], z_b[-1], 8001)]))
+    z_centers = mean_pressure_altitudes(z, atmosphere(z)[1], z_b)
     n = len(z_centers)
-    t_ref, p_ref, vmr_ref, winds = get_standard_atmosphere(
-                        np.concatenate([z_centers, z_boundaries]), fc.species,
-                        source=fc.reference_profile_source,
-                        profile_nc_path=profile_path,
-                        obs_mjd=ref.mjd)
+    t_ref, p_ref, vmr_ref, winds = atmosphere(np.concatenate([z_centers, z_boundaries]))
     t_ref_centers, t_ref_boundaries = t_ref[:n], t_ref[n:]
     p_ref_centers, p_ref_boundaries = p_ref[:n], p_ref[n:]
     vmr_ref_centers = {s: v[:n] for s, v in vmr_ref.items()}
@@ -625,15 +643,12 @@ def build_reference_atmosphere(fc: FitConfig, z_centers, z_boundaries, obs_meta:
             logger.warning("No IWV or relative humidity in the observation; skipping H2O scaling.")
         vmr_ref_centers = _scale_h2o_to_rh(vmr_ref_centers, t_ref_boundaries, p_ref_boundaries,
                                            vmr_ref_boundaries, ref.rh_pct, ref.ambient_temp_k)
-    return t_ref_centers, p_ref_centers, p_ref_boundaries, vmr_ref_centers, winds
+    return z_centers, t_ref_centers, p_ref_centers, p_ref_boundaries, vmr_ref_centers, winds
 
 
 # ---------------------------------------------------------------------------
 # A priori covariance S_a: GP priors on the T and H2O profile deviations
 # ---------------------------------------------------------------------------
-
-GP_KERNEL_CHOICES = ("matern52", "matern32", "rbf", "rq")
-
 
 def _kernel_matrix(z_grid_km, kernel_name: str, length_scale) -> np.ndarray:
     """Unit-amplitude covariance ``K[i,j] = k(|z_i - z_j| / length_scale)`` in float64.
@@ -660,8 +675,6 @@ def prior_chol(z_grid_km, kernel_name: str, sigma, length_scale) -> np.ndarray:
     every layer, with ``sigma`` a scalar or one value per layer."""
     # Diagonal jitter of a prior covariance, relative to each layer's variance.
     _PRIOR_JITTER = 1e-6
-    if kernel_name not in GP_KERNEL_CHOICES:
-        raise ValueError(f"Unknown GP kernel '{kernel_name}'. Choices: {GP_KERNEL_CHOICES}")
     sigma = np.broadcast_to(sigma, np.shape(z_grid_km))
     cov = sigma[:, None] * _kernel_matrix(z_grid_km, kernel_name, length_scale) * sigma[None, :]
     return np.linalg.cholesky(cov + np.diag(_PRIOR_JITTER * sigma ** 2))
@@ -669,18 +682,18 @@ def prior_chol(z_grid_km, kernel_name: str, sigma, length_scale) -> np.ndarray:
 
 def build_profile_priors(fc: FitConfig, z_centers, t_ref_centers):
     """Cholesky factors ``S_a^½`` of the GP prior covariances ``S_a`` of the T and H2O
-    deviations over every layer ``(n_layers, n_layers)``.
+    deviations over every layer ``(n_layers, n_layers)``, from ``fc.priors.temperature``
+    and ``fc.priors.h2o`` (:class:`~enuma.priors.GaussianProcess`).
 
     The model perturbs T relatively, ``T = T_ref (1 + δ)``, but the prior is set in
-    kelvin: ``temp_gp_sigma_k`` is about the temperature error of a GDAS analysis,
-    nearly the same at every height, so ``δ`` has σ ``temp_gp_sigma_k / T_ref``. The H2O
-    deviation is in dex with σ ``h2o_gp_sigma_dex``. The fit projects these priors onto
-    the modes the spectrum constrains
+    kelvin: its σ is about the temperature error of a GDAS analysis, nearly the same at
+    every height, so ``δ`` has σ ``sigma / T_ref``. The H2O deviation is in dex. The fit
+    projects these priors onto the modes the spectrum constrains
     (:func:`enuma.inference.profile_modes.fit_profile_modes`).
     """
     z_km = np.asarray(z_centers) / 1e5
     t_ref = np.asarray(t_ref_centers)
-    temp = prior_chol(z_km, fc.temp_gp_kernel, fc.temp_gp_sigma_k / t_ref,
-                       fc.temp_gp_length_scale_km)
-    h2o = prior_chol(z_km, fc.h2o_gp_kernel, fc.h2o_gp_sigma_dex, fc.h2o_gp_length_scale_km)
+    t_gp, h2o_gp = fc.priors.temperature, fc.priors.h2o
+    temp = prior_chol(z_km, t_gp.kernel, t_gp.sigma / t_ref, t_gp.length_scale_km)
+    h2o = prior_chol(z_km, h2o_gp.kernel, h2o_gp.sigma, h2o_gp.length_scale_km)
     return temp, h2o

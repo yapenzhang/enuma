@@ -9,8 +9,8 @@ line list behind the opacity grids, once, and adds their corrections of strength
 and shift to the optical depth.
 """
 
+from enuma.config import LSF_PROFILE_CHOICES
 from enuma.model.forward import (
-    LSF_PROFILE_CHOICES,
     apply_custom_lsf,
     apply_variable_lsf,
     forward_model,
@@ -18,7 +18,6 @@ from enuma.model.forward import (
     get_layer_properties,
     integrated_water_vapour,
     corrected_wave,
-    instrument_coeffs,
     legendre_polyval,
     telluric_at_airmass,
     telluric_only,
@@ -33,7 +32,6 @@ from enuma.model.profile import (
 )
 from enuma.model.setup import setup_model
 from enuma.model.stellar import (
-    STELLAR_GRID_CHOICES,
     apply_stellar,
     build_stellar_template,
     fetch_phoenix_spectrum,
@@ -48,7 +46,6 @@ __all__ = [
     "integrated_water_vapour",
     "telluric_only",
     "telluric_at_airmass",
-    "instrument_coeffs",
     "corrected_wave",
     "legendre_polyval",
     "LSF_PROFILE_CHOICES",
@@ -66,7 +63,6 @@ __all__ = [
     "get_standard_atmosphere",
     "GP_KERNEL_CHOICES",
     "setup_model",
-    "STELLAR_GRID_CHOICES",
     "apply_stellar",
     "build_stellar_template",
     "fetch_phoenix_spectrum",

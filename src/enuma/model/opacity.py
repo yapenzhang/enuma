@@ -16,6 +16,8 @@ from enuma._paths import ENV_VAR, data_root
 
 __all__ = [
     "OpacityGridInfo",
+    "MeshPosition",
+    "opacity_path",
     "load_pyrox_opacity",
     "get_opacities",
     "opacity_wave_grid",
@@ -25,20 +27,32 @@ logger = logging.getLogger("enuma.model.opacity")
 
 
 class OpacityGridInfo(NamedTuple):
-    """Grid-axis metadata for the (P, T) bilinear σ-interpolator.
+    """The (P, T) mesh of the cross-section grids, which every species shares.
 
-    The cross-section table lives on a mesh that is uniform in T but may be
-    non-uniform in pressure; `forward_model` uses these fields to locate each
-    (p_centers, t_centers) layer in the mesh.
+    The mesh is uniform in T but may be non-uniform in pressure; the forward model
+    locates each layer in it to interpolate the cross sections.
     """
-    T_min: float
-    T_step: float
     logP_nodes: np.ndarray   # (N_P,) ascending log10 P [dyne/cm^2]
+    T_nodes: np.ndarray      # (N_T,) ascending, uniformly spaced T [K]
+
+
+class MeshPosition(NamedTuple):
+    """Where the layers sit in the (P, T) mesh of the opacity grids, clipped to it."""
+    corners: jnp.ndarray     # (4, L) the nodes about each layer, flat indices iP·N_T + iT
+    frac_p: jnp.ndarray      # (L,) weight of the upper pressure node, linear in log P
+    t_lo: jnp.ndarray        # (L,) the temperature node below the layer [K]
+    t_hi: jnp.ndarray        # (L,) the temperature node above it [K]
+
+
+def opacity_path(species: str, opacity_dir: Optional[str] = None) -> Path:
+    """The opacity grid of ``species``, ``<opacity_dir>/<species>.hdf5``; by default in
+    ``opacities/`` of the data directory."""
+    return (Path(opacity_dir) if opacity_dir else data_root() / "opacities") / f"{species}.hdf5"
 
 
 def _decode_threads() -> int:
-    """Threads that decompress opacity chunks: ``$NPROC`` when the CPU threads are
-    capped (``ENUMA_NUM_THREADS``), else one per CPU."""
+    """Threads that decompress opacity chunks: ``$NPROC`` when it is set, else one per
+    CPU."""
     return max(1, int(os.environ.get("NPROC") or os.cpu_count() or 1))
 
 
@@ -146,33 +160,27 @@ def load_pyrox_opacity(
         p_order = np.argsort(P_grid)
         P_grid, sigma_linear_cgs = P_grid[p_order], sigma_linear_cgs[p_order]
 
-    T_step = float(T_grid[1] - T_grid[0])
-    if not np.allclose(np.diff(T_grid), T_step):
+    if not np.allclose(np.diff(T_grid), T_grid[1] - T_grid[0]):
         raise ValueError(f"Temperature grid of {species_name} is not uniformly spaced.")
 
-    grid_info = OpacityGridInfo(
-        T_min=float(T_grid[0]),
-        T_step=T_step,
-        logP_nodes=np.log10(P_grid),
-    )
+    grid_info = OpacityGridInfo(logP_nodes=np.log10(P_grid),
+                                T_nodes=np.asarray(T_grid, np.float64))
 
     # On the CPU the array aliases the float32 buffer rather than copying it.
     grid_values = device_put(sigma_linear_cgs)
     return grid_values, grid_info, wave_grid
 
 
-def get_opacities(species_list: list, wave_range: tuple,
-                  opacity_dir: Optional[str] = None) -> Tuple[Dict, jnp.ndarray]:
-    """Load several species and verify they share one wavelength grid.
-    Returns ``({species: (grid_values, OpacityGridInfo)}, common_wave_grid)``.
+def get_opacities(species_list: list, wave_range: tuple, opacity_dir: Optional[str] = None
+                  ) -> Tuple[Dict[str, jnp.ndarray], OpacityGridInfo, np.ndarray]:
+    """Load several species and verify they share one wavelength grid and one (P, T)
+    mesh. Returns ``({species: grid_values}, mesh, common_wave_grid)``.
     """
-    opac_dir = Path(opacity_dir) if opacity_dir else data_root() / "opacities"
-
     opacity_grids = {}
-    common_wave_grid = None
+    common_wave_grid = common_info = None
     with ThreadPoolExecutor(_decode_threads()) as pool:
         for species in species_list:
-            path = opac_dir / f"{species}.hdf5"
+            path = opacity_path(species, opacity_dir)
             if not path.exists():
                 raise FileNotFoundError(
                     f"Opacity grid for '{species}' not found at {path}. "
@@ -189,24 +197,22 @@ def get_opacities(species_list: list, wave_range: tuple,
                       and np.allclose(wave, common_wave_grid, atol=1e-5)):
                 raise ValueError(f"Wavelength grid for {species} does not match previous species!")
             # forward_model uses one (P, T) mesh for all species.
-            elif not (info.logP_nodes.shape == common_info.logP_nodes.shape
-                      and np.allclose(info.logP_nodes, common_info.logP_nodes)
-                      and np.isclose(info.T_min, common_info.T_min)
-                      and np.isclose(info.T_step, common_info.T_step)):
+            elif not all(a.shape == b.shape and np.allclose(a, b)
+                         for a, b in zip(info, common_info)):
                 raise ValueError(f"(P, T) grid for {species} does not match previous species!")
-            opacity_grids[species] = (grid, info)
+            opacity_grids[species] = grid
 
-    return opacity_grids, common_wave_grid
+    return opacity_grids, common_info, common_wave_grid
 
 
 def opacity_wave_grid(species_list: list, opacity_dir: Optional[str] = None) -> np.ndarray:
     """The opacity grids' wavelength grid (nm), read from the first species file
     found without loading its cross-sections."""
-    opac_dir = Path(opacity_dir) if opacity_dir else data_root() / "opacities"
     for species in species_list:
-        path = opac_dir / f"{species}.hdf5"
+        path = opacity_path(species, opacity_dir)
         if path.exists():
             with h5py.File(path, "r") as f, ThreadPoolExecutor(_decode_threads()) as pool:
                 return _read_all(f["wave"], pool) * 1e9   # m -> nm
-    raise FileNotFoundError(f"No opacity grid for {list(species_list)} in {opac_dir}. "
+    raise FileNotFoundError(f"No opacity grid for {list(species_list)} "
+                            f"({opacity_path('<species>', opacity_dir)}). "
                             f"Set ${ENV_VAR} or FitConfig.opacity_dir to the data directory.")

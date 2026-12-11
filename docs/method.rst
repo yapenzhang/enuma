@@ -36,12 +36,14 @@ wings of the pressure-broadened lines (∝ P) add up as in the continuous atmosp
 
 Each layer initialises from a *reference* temperature, pressure and volume mixing
 ratio (VMR) per species. Two sources are available for the reference atmosphere:
-`MIPAS <https://eodg.atm.ox.ac.uk/RFM/atm/>`_ climatology (not specific to the 
-night or observatory site), and GDAS meterological data (specific to the night 
-and site, recommended). 
+`MIPAS <https://eodg.atm.ox.ac.uk/RFM/atm/>`_ climatology (stored in ``data/``, 
+e.g., ``equ.atm``, ``day.atm``, ``ngt.atm``; not specific to the night or 
+observatory site), and GDAS meterological data (specific to the night and site,
+recommended). 
 
-The NOAA GDAS analysis data closest to the observation is fetched automatically 
-given the observation MJD and the observatory, and cached (see :ref:`data`).
+The NOAA GDAS analysis data closest to the observation (6-hourly cycle and 0.25° 
+grid cell) is fetched automatically given the observation MJD and the observatory, 
+and cached (see :ref:`data`).
 Above the top GDAS level, the T, P, H2O and O3 switch back to MIPAS.
 Dry species (CO2, CH4, N2O, CO, O2, …) always use MIPAS 2001 profiles, with CO2, 
 CH4 and N2O rescaled to the NOAA global mean at the observation date to account 
@@ -60,9 +62,9 @@ The fit perturbs the reference temperature by a relative deviation, ``T = T_ref 
 The reference H2O VMR is perturbed in dex per layer, ``VMR = VMR_ref · 10^δ``. 
 Both deviations are smooth functions of altitude with Gaussian-process
 (GP) priors over every layer (the a priori covariance ``S_a``). The GP kernel 
-hyperparameters (length scales and amplitudes) are fixed at:
-``temp_gp_length_scale_km`` = 2 km, ``h2o_gp_length_scale_km`` = 1 km, 
-``temp_gp_sigma_k`` = 1.5 K, and ``h2o_gp_sigma_dex`` = 0.2 dex.
+hyperparameters stay fixed during the fit. By default the kernels are Matérn-5/2, with
+amplitudes of 1.5 K for the temperature and 0.2 dex for H2O, and length scales of 2 km
+and 1 km; ``priors.temperature`` and ``priors.h2o`` set them (:ref:`priors`).
 
 Not every atmospheric layer can be probed by the spectrum. The fit therefore 
 retrieves only the well-measured modes of the profiles. We can obtain the 
@@ -76,7 +78,6 @@ For other species than H2O, the model fixes the shape of the VMR to their
 reference profiles. Each dry species in ``fit_species`` gets a single scalar 
 offset that scales its whole profile. 
 
-.. Rodgers (2000, *Inverse Methods for Atmospheric Sounding*)
 
 
 Radiative transfer
@@ -126,6 +127,7 @@ the line core and the far wing.
 A line's core is a window of about four of its Lorentz half-widths at
 1 bar around the centre. Beyond the core, out to the 25 cm⁻¹, 
 the model approximates the Voigt profile's far wing with polynomial expansions.
+
 .. ``A/(π d²) + (3/2 B − C)/(π d⁴)`` at ``d`` from the centre, with ``A = S γ_L``,
 .. ``B = S γ_L γ_G²`` and ``C = S γ_L³``.
 
@@ -134,9 +136,10 @@ strength, those of at least ``line_width_tau_min`` a width and a shift. Of those
 the fit frees only the corrections of lines that the spectrum measures (i.e., 
 with singular values above ``line_min_singular_value``). 
 
-The prior on the corrections are set about 10% for H2O, CO2, and CH4, and 5% for 
-N2O, O3, CO and O2. 
-The config parameter ``line_prior_scale`` scales these prior together.
+The line tables carry the priors of the corrections: σ = 0.10 in ln S and ln γ (about
+10%) for H2O, CO2 and CH4, 0.05 for N2O, O3, CO and O2, and 0.1 km/s for the shifts.
+``priors.line_strength``, ``priors.line_width`` and ``priors.line_shift`` override
+them, for every species or species by species (:ref:`priors`).
 
 
 The fit's corrections and their posterior σ, with every other free parameter retrieved
@@ -214,19 +217,24 @@ across the order, ``R(x) = 10^5 · exp(L(x))``, with ``L(x)`` a Legendre series 
 ``x`` from −1 to 1 across the order and
 ``n_resolution_coeffs`` coefficients (1 gives a constant R; 2 lets R vary 
 linearly across the order). 
+
+The prior ``priors.resolution`` is a LogNormal about a median R, 100 000 by default,
+with a width per Legendre degree of ln R: ``(0.5, 0.1)`` by default, 0.5 for the
+order's mean ln R and 0.1 for each higher degree, so the mean R of an order lies within
+``exp(±0.5) ≈ 0.61–1.65`` times the median at 1σ; set the median close to the instrument's
+resolving power, e.g. ``Priors(resolution=LogNormal(60_000))``.
 Three LSF shapes are available through ``lsf_profile``:
 
 ``"gaussian"`` (default)
-    A Gaussian with FWHM = λ / R. The prior on the LSF parameters is a bounded Normal 
-    distribution with width ``σ`` about its mean (configured as ``resolution``).
-    The mean R of an order stays within ``exp(±0.2) ≈ 0.82–1.22`` of ``resolution``, 
-    so set ``resolution`` close to the instrument's resolving power.
+    A Gaussian with FWHM = λ / R.
 
 ``"voigt"``
     A Voigt profile with FWHM = λ / R whose Lorentzian wings have a half-width
     of γ times its Gaussian core σ; the core narrows as γ grows, so γ changes
-    the shape of the profile but not its width. The ratio γ is fitted together
-    with R starting from ``lsf_voigt_gamma_ratio``. 
+    the shape of the profile but not its width. The ratio γ, one for all orders,
+    is fitted together with R as ln γ, so it stays positive, with the LogNormal
+    prior ``priors.lsf_gamma_ratio`` (median 0.1 and σ = 1.5 in ln γ by default:
+    γ within a factor e^1.5 ≈ 4.5 of 0.1).
 
 ``"custom"``
     An empirical LSF measured for the instrument by passing the text file 
@@ -240,8 +248,19 @@ Wavelength solution and resampling
 
 The fit can optionally correct the wavelength solution of each order with a 
 polynomial shift in pixels, a Legendre series ``L(x)`` with ``n_wave_coeffs`` 
-coefficients (3 by default, up to quadratic).
+coefficients (3 by default, up to quadratic). Its prior ``priors.wave_shift`` gives a
+width per Legendre degree, ``Normal(0.0, (2.0, 0.5, 0.5))`` pixels by default.
 The convolved model is then resampled to the wavelengths of the observed spectrum.
+
+Neither instrument polynomial is bounded: its coefficients keep their Normal priors over
+the whole real line, as optimal estimation assumes (:ref:`method-inference`). A
+coefficient that ends more than 3σ from its prior mean
+(``enuma.priors.POLYNOMIAL_N_SIGMA``) has usually taken up a misfit the model leaves in
+its order, such as that of a mismatched stellar template, so the fit warns of it and
+names the order. Where the fit must know beforehand how far the wavelength solution may
+move, in the Jacobian of the line corrections and in the gaps between overlapping orders
+that a learned stellar template needs, it leaves room for the shift with every
+coefficient within 3σ of its prior mean.
 
 
 Continuum
@@ -250,7 +269,8 @@ Continuum
 Each order (and each exposure in a time series) is multiplied by a smooth
 continuum: a cubic B-spline across the order with ``continuum_n_nodes`` weights
 (20 by default). This absorbs the residual blaze, continuum absorption, throughput 
-variations and normalisation errors.
+variations and normalisation errors. The weights have the prior ``priors.continuum``,
+``Normal(1.0, 0.1)`` by default.
 
 
 Stellar spectrum
@@ -275,34 +295,63 @@ see :ref:`stellar-learned`.
 Inference
 *********
 
-The model is written in NumPyro. The fit minimises the negative log posterior density, 
-``L = −ln p(y, x)`` to obtain the maximum a posteriori (MAP) estimate. 
-*enuma* does not return posterior samples; the linearised uncertainties of
-the temperature and H2O profiles and of the dry-species columns are in
-``FitResult.profile_info``, those of the line corrections in ``FitResult.line_info``.
+The fit uses optimal estimation following Rodgers (2000, *Inverse Methods for Atmospheric Sounding*).
+It minimises the negative log posterior density, :math:`\mathcal{L} = -2 \ln
+P(\mathbf{x} \mid \mathbf{y})` up to a constant, to obtain the maximum a posteriori (MAP)
+estimate. With Gaussian noise and the Normal priors of the fitted parameters it is the
+:math:`\chi^2` plus the prior penalty,
 
-The fit starts from the reference atmosphere and the instrument initial guesses,
-with the continuum at its linear least-squares fit to the data given that starting
-transmission, and takes the Levenberg-Marquardt steps of optimal estimation (Rodgers
-2000, eq. 5.36):
+.. math::
 
-.. code-block:: text
+    \mathcal{L} = \left[ \mathbf{y} - \mathbf{F}(\mathbf{x}) \right]^\top
+    \mathbf{S}_\epsilon^{-1} \left[ \mathbf{y} - \mathbf{F}(\mathbf{x}) \right]
+    + (\mathbf{x} - \mathbf{x}_a)^\top \mathbf{S}_a^{-1} (\mathbf{x} - \mathbf{x}_a).
 
-    (Kᵢᵀ S_ε⁻¹ Kᵢ + (1 + γᵢ) S_a⁻¹) δᵢ = −∇L(xᵢ),     xᵢ₊₁ = xᵢ + δᵢ
 
-The Jacobian ``K`` is recomputed after every step along the fit's parameters: 
-the profile mode amplitudes, the VMRs, the LSF, the wavelength solution, 
-the continuum, the stellar RV and vsini, and the line corrections. 
-``∇L`` comes from autodiff.
-The damping ``γ`` starts at 10, which holds the first steps to a fraction of each
-parameter's prior width. A step is kept only if it lowers the loss, so the loss
-falls at every iteration, and ``γ`` follows Nielsen's rule: it shrinks when the
-quadratic model predicted the decrease well and grows after a rejected step.
+The fit starts from the a priori state :math:`\mathbf{x}_a`, then takes the 
+Levenberg-Marquardt steps of optimal estimation (Rodgers 2000, eq. 5.36):
 
-The fit stops once a full Gauss–Newton step would lower the loss by less than
-``convergence_tol`` (default 1, χ² by 2), i.e. when the Newton decrement
-``½ ∇Lᵀ H⁻¹ ∇L``, with ``H = Kᵀ S_ε⁻¹ K + S_a⁻¹``, falls below it; or when a step
-predicted to gain less than that fails to lower the loss at all, at its rounding noise
-floor. ``max_iterations`` caps the iterations. Typically, the fit converges
-in tens of iterations.
+.. math::
 
+    \mathbf{x}_{i+1} = \mathbf{x}_i
+    + \left[ (1 + \gamma_i)\, \mathbf{S}_a^{-1}
+             + \mathbf{K}_i^\top \mathbf{S}_\epsilon^{-1} \mathbf{K}_i \right]^{-1}
+      \left\{ \mathbf{K}_i^\top \mathbf{S}_\epsilon^{-1}
+              \left[ \mathbf{y} - \mathbf{F}(\mathbf{x}_i) \right]
+              - \mathbf{S}_a^{-1} \left[ \mathbf{x}_i - \mathbf{x}_a \right] \right\}
+
+with :math:`\mathbf{y}` the observed spectra, :math:`\mathbf{F}` the forward model,
+:math:`\mathbf{x}_a` the a priori state, :math:`\mathbf{S}_a` the a priori covariance, 
+and :math:`\mathbf{S}_\epsilon` the noise covariance.
+The Jacobian :math:`\mathbf{K}_i` is recomputed after every step along the fit's
+parameters: the profile mode amplitudes, the VMRs, the LSF, the wavelength solution,
+the continuum, the stellar RV and ln vsini, and the line corrections.
+The term in braces is :math:`-\tfrac{1}{2} \nabla\mathcal{L}(\mathbf{x}_i)`, which comes
+from autodiff.
+The damping :math:`\gamma_i` starts at 10, which holds the first steps to a fraction of each
+parameter's prior width. A step is kept only if it lowers the loss, and :math:`\gamma_i` 
+grows after a rejected step and shrinks when the quadratic model predicted the decrease well.
+
+Convergence is tested as in Rodgers (2000, §5.6.3). 
+The test measures the change to :math:`\mathcal{L}` that a step can make:
+
+.. math::
+
+    d_i^2 = (\mathbf{x}_i - \mathbf{x}_{i+1})^\top \hat{\mathbf{S}}_i^{-1} (\mathbf{x}_i - \mathbf{x}_{i+1}),
+
+where ::math:`\hat{\mathbf{S}}_i^{-1}` is the inverse retrieval error covariance at :math:`\mathbf{x}_i`:
+
+.. math::
+
+    \hat{\mathbf{S}}_i^{-1} = \mathbf{K}_i^\top \mathbf{S}_\epsilon^{-1} \mathbf{K}_i + \mathbf{S}_a^{-1}.
+
+For the Gauss–Newton step,
+:math:`\mathbf{x}_{i+1} - \mathbf{x}_i = -\tfrac{1}{2} \hat{\mathbf{S}}_i \nabla\mathcal{L}(\mathbf{x}_i)`,
+so that
+
+.. math::
+
+    d_i^2 = \tfrac{1}{4}\, \nabla\mathcal{L}(\mathbf{x}_i)^\top \hat{\mathbf{S}}_i \nabla\mathcal{L}(\mathbf{x}_i). 
+
+The fit stops when :math:`d_i^2` is below the threshold ``convergence_tol`` (1 by default).
+``max_iterations`` caps the iterations. Typically, the fit converges in tens of iterations.

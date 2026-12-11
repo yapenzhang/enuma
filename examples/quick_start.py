@@ -10,7 +10,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
-from enuma import FitConfig, fit_spectrum, load_fits_spectra
+from enuma import FitConfig, LogNormal, Priors, fit_spectrum, load_fits_spectra
 
 _DATA_DIR = pathlib.Path(__file__).resolve().parent.parent / "tests"
 
@@ -28,17 +28,16 @@ def main() -> int:
         reference_profile_source="gdas",
         fit_temperature=True,
         fit_wave_solution=True,
-        resolution=0.6,
+        priors=Priors(resolution=LogNormal(60_000)),  # prior median of R
         fit_line_strengths=True,
         # fit_line_widths=True,
-        # fit_line_shifts=True,
     )
     result = fit_spectrum(
         data, fit_config,
         output_dir=str(out)
     )
-    # result.plot()
-    print(f"final ELBO loss = {result.losses[-1]:.1f}; outputs written to {out.resolve()}/")
+
+    print(f"outputs written to {out.resolve()}/")
     return 0
 
 

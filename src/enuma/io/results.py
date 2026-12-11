@@ -7,13 +7,7 @@ import jax
 import numpy as np
 
 from enuma.io.data_loader import prepare_spectra
-from enuma.model.forward import (
-    corrected_wave,
-    exposure_inputs,
-    exposure_slice,
-    model_flux,
-    telluric_only,
-)
+from enuma.model.forward import corrected_wave, model_flux, telluric_flux
 from enuma.observation import Spectra
 
 if TYPE_CHECKING:
@@ -24,6 +18,9 @@ __all__ = [
     "load_model_params",
     "save_best_fit_spectrum",
 ]
+
+# The context fields the fit chose from the data, the ones save_model_params keeps.
+_SAVED_CONTEXT = ("temp_basis", "h2o_basis", "baryrv", "stellar_template")
 
 
 def save_model_params(result, path: Union[str, os.PathLike]) -> None:
@@ -38,14 +35,12 @@ def save_model_params(result, path: Union[str, os.PathLike]) -> None:
     ctx, tables = result.context, result.context.line_tables
     arrays = jax.device_get({
         "params": result.params,
-        "context": {k: getattr(ctx, k) for k in ("temp_basis", "h2o_basis", "temp_latent_sd",
-                                                 "h2o_latent_sd", "baryrv", "stellar_template")},
+        "context": {k: getattr(ctx, k) for k in _SAVED_CONTEXT},
         "line_rows": (None if tables is None
                       else (tables.lines.row, tables.shape_lines.row))})
     with open(path, "wb") as f:
         pickle.dump({**arrays, "losses": list(result.losses), "config": result.config,
-                     "fit_config": result.fit_config,
-                     "dry_species": result.dry_species, "stellar": result.stellar,
+                     "fit_config": result.fit_config, "stellar": result.stellar,
                      "stellar_history": result.stellar_history,
                      "profile_info": result.profile_info, "line_info": result.line_info}, f)
 
@@ -65,7 +60,7 @@ def load_model_params(path: Union[str, os.PathLike], data: Spectra) -> "FitResul
         metadata with the saved fit configuration, which loads the opacity grids
         (and the line tables, with line corrections) and the reference atmosphere.
     """
-    from enuma.inference.fit import FitResult, likelihood_mask
+    from enuma.inference.fit import FitResult
     from enuma.inference.stellar import mask_order_overlaps
     from enuma.model.lines import subset_lines
     from enuma.model.setup import setup_model
@@ -97,38 +92,40 @@ def load_model_params(path: Union[str, os.PathLike], data: Spectra) -> "FitResul
             raise ValueError(f"The lines corrected in {path} are not all in the line "
                              "tables: they changed since the fit.")
         tables = subset_lines(context.line_tables, keep_s, keep_w)
-    context = context._replace(line_tables=tables, **jax.device_put(saved["context"]))
+    context = context._replace(line_tables=tables, **jax.device_put(
+        {k: saved["context"][k] for k in _SAVED_CONTEXT}))
 
     # JAX's tree functions sort dict keys: the dry species go back in the fit's order.
     params = jax.device_put(saved["params"])
     params = params._replace(dry_vmr_scalars={s: params.dry_vmr_scalars[s]
-                                              for s in saved["dry_species"]})
+                                              for s in fit_config.dry_species})
     return FitResult(
-        params=params, losses=saved["losses"], data=data,
-        obs_mask=jax.device_put(likelihood_mask(data, fit_config)), context=context,
-        config=saved["config"], fit_config=fit_config, dry_species=saved["dry_species"],
-        stellar=saved["stellar"],
+        params=params, losses=saved["losses"], data=data, context=context,
+        config=saved["config"], fit_config=fit_config, stellar=saved["stellar"],
         stellar_history=saved["stellar_history"], profile_info=saved["profile_info"],
         line_info=saved["line_info"])
 
 
-def save_best_fit_spectrum(result, path: Union[str, os.PathLike]) -> None:
+def save_best_fit_spectrum(result, path: Union[str, os.PathLike], *, model=None,
+                           telluric=None) -> None:
     """Save the best-fit spectrum of one exposure or of N, as an ``.npz`` file:
     * ``wave``, the pixels' wavelengths under the fitted wavelength solution 
         (:func:`~enuma.model.forward.corrected_wave`)
     * ``flux``, the observed flux the fit used, normalised
       (:func:`~enuma.io.data_loader.prepare_spectra`);
-    * ``model``, the full model: telluric x continuum, x stellar when enabled;
-    * ``telluric``, the telluric transmission alone: no continuum, stellar disabled;
+    * ``model``, the full model: telluric x continuum, x stellar when enabled
+      (:func:`~enuma.model.forward.model_flux`);
+    * ``telluric``, the telluric transmission alone: no continuum, stellar disabled
+      (:func:`~enuma.model.forward.telluric_flux`);
     * ``mask``, the pixels the likelihood used
+
+    ``model`` and ``telluric`` are computed unless given.
     """
     params, ctx, config = result.params, result.context, result.config
-    if config.n_exp:
-        telluric = jax.lax.map(lambda ex: telluric_only(*exposure_slice(params, ctx, ex), config),
-                               exposure_inputs(params, ctx, config))
-    else:
-        telluric = telluric_only(params, ctx, config)
-    np.savez(path, wave=corrected_wave(params, ctx, config),
-             flux=result.data.flux,
-             model=np.asarray(model_flux(params, ctx, config)),
+    if model is None:
+        model = model_flux(params, ctx, config)
+    if telluric is None:
+        telluric = telluric_flux(params, ctx, config)
+    np.savez(path, wave=corrected_wave(params, ctx),
+             flux=result.data.flux, model=np.asarray(model),
              telluric=np.asarray(telluric), mask=np.asarray(result.obs_mask, bool))

@@ -65,12 +65,11 @@ def _hjert_jvp(primals, tangents):
 
 
 @jit
-def voigt_profile(nu, nu0, sigmaD, gammaL):
-    """Normalised Voigt profile (:func:`hjert`).
+def voigt_profile(nu, sigmaD, gammaL):
+    """Normalised Voigt profile (:func:`hjert`) of a line centred at 0.
 
     Args:
-        nu:     Frequency or wavenumber array.
-        nu0:    Line centre (scalar).
+        nu:     Offset from the line centre (frequency or wavenumber array).
         sigmaD: Gaussian (Doppler) width σ_D (scalar).
         gammaL: Lorentzian (pressure) half-width γ_L (scalar).
 
@@ -78,4 +77,4 @@ def voigt_profile(nu, nu0, sigmaD, gammaL):
         The normalised Voigt profile.
     """
     sfac = 1.0 / (jnp.sqrt(2.0) * sigmaD)
-    return sfac * hjert(sfac * (nu - nu0), sfac * gammaL) / jnp.sqrt(jnp.pi)
+    return sfac * hjert(sfac * nu, sfac * gammaL) / jnp.sqrt(jnp.pi)

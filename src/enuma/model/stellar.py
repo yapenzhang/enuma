@@ -17,8 +17,8 @@ from enuma.constants import C_KMS
 from enuma._paths import cache_root
 
 __all__ = [
-    "STELLAR_GRID_CHOICES",
     "fetch_phoenix_spectrum",
+    "fetch_star_spectrum",
     "normalize_template",
     "build_stellar_template",
     "build_stellar_from_config",
@@ -27,8 +27,6 @@ __all__ = [
 ]
 
 logger = logging.getLogger("enuma.model.stellar")
-
-STELLAR_GRID_CHOICES = ("phoenix-newera",)
 
 # Hamburg FDR records hosting the PHOENIX-NewEra HSR HDF5 files. ``fetch_phoenix_spectrum``
 # tries the V3 record for Teff >= 5000 K (the first record otherwise), then the
@@ -50,7 +48,8 @@ _FEH_STEP = 0.5
 # ---------------------------------------------------------------------------
 
 def _snap(value: float, step: float) -> float:
-    """The (teff, logg, feh, alpha) request is snapped to the nearest grid node."""
+    """``value`` at the nearest grid node, a multiple of ``step``: how a Teff, log g or
+    [M/H] request is snapped ([α/Fe] is used as given)."""
     return round(value / step) * step
 
 
@@ -70,13 +69,10 @@ def _download(url: str, dest: pathlib.Path) -> bool:
 
 
 def fetch_phoenix_spectrum(teff: float, logg: float, feh: float = 0.0,
-                           alpha: float = 0.0, *, grid: str = "phoenix-newera",
+                           alpha: float = 0.0, *,
                            wave_min_nm: float = None, wave_max_nm: float = None,
                            cache_dir: str = None, force_refresh: bool = False):
     """Fetch (and cache) one PHOENIX-NewEra HSR spectrum, sliced to a wave range."""
-    if grid not in STELLAR_GRID_CHOICES:
-        raise ValueError(f"Unknown stellar grid '{grid}'. Choices: {STELLAR_GRID_CHOICES}")
-
     t, g, z, a = _snap(teff, _TEFF_STEP), _snap(logg, _LOGG_STEP), _snap(feh, _FEH_STEP), alpha
     if (t, g, z) != (teff, logg, feh):
         logger.info("Snapped stellar params to NewEra grid node: "
@@ -121,6 +117,17 @@ def fetch_phoenix_spectrum(teff: float, logg: float, feh: float = 0.0,
     return wave_nm, flux
 
 
+def fetch_star_spectrum(fc: FitConfig, wave_min_nm: float, wave_max_nm: float):
+    """``(wave_nm, flux)``: the PHOENIX-NewEra spectrum of the star of ``fc``
+    (``stellar_teff``, ``stellar_logg``, ``stellar_feh``, ``stellar_alpha``) from
+    :func:`fetch_phoenix_spectrum`, over ``wave_min_nm``–``wave_max_nm`` padded by 1 %
+    of that span on either side."""
+    pad = 0.01 * (wave_max_nm - wave_min_nm)
+    return fetch_phoenix_spectrum(
+        fc.stellar_teff, fc.stellar_logg, fc.stellar_feh, fc.stellar_alpha,
+        wave_min_nm=wave_min_nm - pad, wave_max_nm=wave_max_nm + pad, cache_dir=fc.cache_dir)
+
+
 # ---------------------------------------------------------------------------
 # Normalise + resample onto the model grid (setup time)
 # ---------------------------------------------------------------------------
@@ -156,23 +163,16 @@ def build_stellar_template(wave_nm: np.ndarray, flux: np.ndarray,
     return jnp.asarray(template)
 
 
-def build_stellar_from_config(fc: FitConfig, model_wave, cache_dir: str = None):
+def build_stellar_from_config(fc: FitConfig, model_wave):
     """Fetch + resample the PHOENIX-NewEra template selected by ``fc`` onto
     ``model_wave``; a placeholder ``np.zeros(1)`` when stellar is off.
     """
     if not fc.stellar_enabled:
         return np.zeros(1)
-    if fc.stellar_grid not in STELLAR_GRID_CHOICES:
-        raise ValueError(f"Unknown stellar_grid '{fc.stellar_grid}'. Choices: {STELLAR_GRID_CHOICES}")
     if fc.stellar_teff is None or fc.stellar_logg is None:
         raise ValueError("stellar_enabled=True requires stellar_teff and stellar_logg.")
     mw = np.asarray(model_wave)
-    pad = (mw[-1] - mw[0]) * 0.01
-    s_wave, s_flux = fetch_phoenix_spectrum(
-        fc.stellar_teff, fc.stellar_logg, fc.stellar_feh, fc.stellar_alpha,
-        grid=fc.stellar_grid,
-        wave_min_nm=float(mw[0]) - pad, wave_max_nm=float(mw[-1]) + pad,
-        cache_dir=cache_dir)
+    s_wave, s_flux = fetch_star_spectrum(fc, float(mw[0]), float(mw[-1]))
     stellar_template = build_stellar_template(s_wave, s_flux, model_wave)
     logger.info("Stellar template: PHOENIX NewEra Teff=%.0f logg=%.2f [M/H]=%.2f",
                 fc.stellar_teff, fc.stellar_logg, fc.stellar_feh)

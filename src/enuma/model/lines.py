@@ -13,11 +13,11 @@ from jax import device_put
 from scipy.special import erfcx, wofz
 
 from enuma._paths import data_root
-from enuma.constants import (AMU, ATM, C2, C_CGS, C_KMS, G_EARTH, K_B, MATMUL_PRECISION,
-                             MMW_DRY_AIR)
-from enuma.model.opacity import opacity_wave_grid
-from enuma.model.profile import read_atm
+from enuma.constants import AMU, ATM, C2, C_CGS, C_KMS, K_B, MATMUL_PRECISION
+from enuma.model.opacity import MeshPosition, OpacityGridInfo, opacity_path, opacity_wave_grid
+from enuma.model.profile import dry_air_column, molecule_name, read_atm
 from enuma.model.voigt import hjert
+from enuma.priors import Priors
 
 __all__ = [
     "CorrectedLines",
@@ -51,6 +51,8 @@ _CORE_NODE = (1.0e5, 260.0)     # (Pa, K): the widest lines of a real atmosphere
 _MERGE_NODE = (74989.42093324558, 275.0)
 #: Default prior σ of the corrections of a line: (ln strength, ln collisional width,
 #: line shift in km/s). The ATM list carries no uncertainties, so these are per species.
+#: :func:`build_line_table` writes them into the line tables; the ``line_*`` fields of
+#: :class:`~enuma.priors.Priors` replace them in a fit.
 DEFAULT_PRIORS = {
     "h2o": (0.10, 0.10, 0.1), "ch4": (0.10, 0.10, 0.1), "co2": (0.10, 0.10, 0.1), 
     "n2o": (0.05, 0.05, 0.1), "o3": (0.05, 0.05, 0.1),
@@ -66,6 +68,11 @@ _WING_CHUNK = 128
 # ---------------------------------------------------------------------------
 # The grids' formulas, once: NumPy for the tables, JAX in the fit
 # ---------------------------------------------------------------------------
+
+def natural_width(a):
+    """Natural half-width ``A/4πc`` (cm⁻¹) of lines of Einstein coefficient ``a`` (s⁻¹)."""
+    return a / (4.0 * np.pi * C_CGS)
+
 
 def lorentz_width(lines, p_atm, t, x, scale=1.0):
     """Lorentz half-width (cm⁻¹) of ``lines`` at pressure ``p_atm`` (atm) and temperature
@@ -88,15 +95,21 @@ def wing_normalisation(gamma_l):
     return 1.0 / ((2.0 / np.pi) * arctan(WING_CUTOFF / gamma_l))
 
 
-def _voigt_parameters(lines, p_atm, t, x, scale=1.0):
+def _width_columns(lines):
+    """``lines`` with the parameters of their Lorentz width as ``(n, 1)`` columns, to
+    broadcast against ``(n, m)`` points (:func:`lorentz_width`)."""
+    return lines._replace(**{name: getattr(lines, name)[:, None]
+                             for name in ("n_air", "gamma_air", "gamma_self", "gamma_nat")})
+
+
+def _voigt_parameters(lines, p_atm, t, x):
     """``(centre, γ_L, γ_G)``, each ``(n, m)``: the Voigt parameters of the n ``lines`` at
     m points of pressure ``p_atm`` (atm) and temperature ``t`` (K), the species at mixing
-    ratio ``x`` ``(n, m)``, the collisional widths scaled by ``scale`` (``(n, 1)``)."""
-    column = lines._replace(**{name: getattr(lines, name)[:, None]
-                               for name in ("n_air", "gamma_air", "gamma_self", "gamma_nat")})
+    ratio ``x`` ``(n, m)``."""
     sqrt = jnp.sqrt if isinstance(t, jax.Array) else np.sqrt
     return (lines.nu[:, None] + lines.delta_air[:, None] * p_atm,
-            lorentz_width(column, p_atm, t, x, scale), lines.doppler[:, None] * sqrt(t))
+            lorentz_width(_width_columns(lines), p_atm, t, x),
+            lines.doppler[:, None] * sqrt(t))
 
 
 def _voigt(nu, centre, gamma_l, gamma_g, strength):
@@ -124,14 +137,13 @@ def reference_atmosphere(species: str, z_ref_km: float = 2.0):
     column [molecules/cm²])`` in the layers above ``z_ref_km``, looking at the zenith:
     what a line's peak optical depth is taken through (:func:`peak_optical_depth`)."""
     atm = read_atm(str(data_root() / "day.atm"))
-    name = "".join(part.lstrip("0123456789") for part in species.split("_")).lower()
+    name = molecule_name(species)
     if name not in atm:
         raise ValueError(f"Species '{species}' is not in day.atm.")
     mixing = np.log10(atm["pre"][::-1] * 1e2), np.log10(atm[name][::-1]) - 6.0
     keep = atm["hgt"] >= z_ref_km - 1e-9
     p, t, vmr = atm["pre"][keep] * 1e2, atm["tem"][keep], atm[name][keep] * 1e-6
-    # dyne/cm^2 over the weight of a molecule of air: molecules of air per cm^2.
-    air = (p[:-1] - p[1:]) * 10.0 / (MMW_DRY_AIR * G_EARTH)
+    air = dry_air_column(p * 10.0)                          # Pa -> Ba; molecules of air per cm^2
     return mixing, (np.sqrt(p[:-1] * p[1:]), 0.5 * (t[:-1] + t[1:]),
                     np.sqrt(vmr[:-1] * vmr[1:]) * air)
 
@@ -165,7 +177,6 @@ class Lines(NamedTuple):
     elower: np.ndarray      # cm^-1
     n_air: np.ndarray       # temperature exponent of the collisional width
     delta_air: np.ndarray   # cm^-1/atm
-    quanta: np.ndarray      # the 60 characters of quantum labels (bytes)
 
     def take(self, index) -> "Lines":
         return Lines(*(field[index] for field in self))
@@ -173,7 +184,7 @@ class Lines(NamedTuple):
     @property
     def gamma_nat(self) -> np.ndarray:
         """Natural half-width ``A/4πc`` (cm⁻¹)."""
-        return self.a / (4.0 * np.pi * C_CGS)
+        return natural_width(self.a)
 
 
 def read_lines(par_path, molecule: int,
@@ -206,8 +217,7 @@ def read_lines(par_path, molecule: int,
         row=rows, nu=nu, sw=floats(chosen, 15, 25), a=floats(chosen, 25, 35),
         gamma_air=floats(chosen, 35, 40), gamma_self=floats(chosen, 40, 45),
         elower=floats(chosen, 45, 55), n_air=floats(chosen, 55, 59),
-        delta_air=floats(chosen, 59, 67),
-        quanta=np.ascontiguousarray(chosen[:, 67:127]).view("S60")[:, 0])
+        delta_air=floats(chosen, 59, 67))
     out = {}
     for local_id in range(10):
         index = np.flatnonzero(iso == local_id)
@@ -251,7 +261,7 @@ def _opacity_grid(species: str, opacity_dir=None):
     """``(path, wavelength [m], pressure [Pa], temperature [K])``: the opacity grid of
     ``species``, ``<opacity_dir>/<species>.hdf5`` (by default in ``opacities/`` of the data
     directory), and its axes as stored."""
-    path = (Path(opacity_dir) if opacity_dir else data_root() / "opacities") / f"{species}.hdf5"
+    path = opacity_path(species, opacity_dir)
     with h5py.File(path, "r") as f:
         return path, f["wave"][:], f["P"][:], f["T"][:]
 
@@ -558,7 +568,7 @@ def build_line_table(species: str, input_dir, *, opacity_dir=None, line_dir=None
         g = f.create_group("lines")
         g["wave_nm"] = 1e7 / table["nu"]
         for name in ("nu", "sw", "a", "gamma_air", "gamma_self", "elower", "n_air", "delta_air",
-                     "row", "quanta", "mass", "gamma_ref", "strength"):
+                     "row", "mass", "gamma_ref", "strength"):
             g[name] = table[name]
         g["iso"], g["global_id"] = table["iso"].astype(np.int8), table["global_id"].astype(np.int16)
         g["tau_peak"] = table["tau_peak"].astype(np.float32)
@@ -641,10 +651,7 @@ class LineTables(NamedTuple):
     wings: WingChunks                     # every line's far wing as the grids hold it
     shape_cores: Tuple[CoreWindows, ...]  # the shape lines' cores, computed in every layer
     shape_wings: WingChunks               # the shape lines' far wings, computed in every layer
-    nu_grid: jnp.ndarray                  # (n_model,) wavenumbers of the model grid (cm^-1)
     self_mixing: jnp.ndarray              # (n_species, n_layers) mixing ratio that self-broadens each layer
-    log_p_nodes: jnp.ndarray              # (n_P,) log10 pressures of the grids' nodes (Pa)
-    t_nodes: jnp.ndarray                  # (n_T,) temperatures of the grids' nodes (K)
 
     @property
     def prior_strength(self) -> jnp.ndarray:
@@ -709,7 +716,7 @@ def _read_line_tables(species: Sequence[str], model_wave: np.ndarray, tau_min: f
                                 for k in ("prior_strength", "prior_width", "prior_shift")], axis=1),
                 center=center[rows], half=half[rows], gamma_ref=read("gamma_ref"),
                 gamma_air=read("gamma_air"), gamma_self=read("gamma_self"), n_air=read("n_air"),
-                delta_air=read("delta_air"), gamma_nat=read("a") / (4.0 * np.pi * C_CGS),
+                delta_air=read("delta_air"), gamma_nat=natural_width(read("a")),
                 doppler=doppler_width(nu, 1.0, read("mass")),
                 strength=read("strength").reshape(rows.size, p_nodes.size * t_nodes.size)))
             reference[s_index] = (f["reference/log10_pressure"][:], f["reference/log10_vmr"][:])
@@ -729,12 +736,18 @@ def _core_cross_sections(nu_window, centre, gamma_l, gamma_g, strength):
     return (amplitude[..., None] * profile).astype(jnp.float32)
 
 
-def load_line_tables(species: Sequence[str], model_wave: np.ndarray, p_layers: np.ndarray, *,
-                     strength_tau_min: float, shape_tau_min: Optional[float] = None,
-                     prior_scale: float = 1.0, line_dir=None, opacity_dir=None) -> LineTables:
+def load_line_tables(species: Sequence[str], model_wave: np.ndarray, p_layers: np.ndarray,
+                     mesh: OpacityGridInfo, *, strength_tau_min: float,
+                     shape_tau_min: Optional[float] = None, priors: Optional[Priors] = None,
+                     line_dir=None, opacity_dir=None) -> LineTables:
     """Put on the device the lines a fit corrects: those with a peak optical depth of at
     least ``strength_tau_min`` get a strength, those of at least ``shape_tau_min`` also a
-    width and a shift, and are computed in every layer. """
+    width and a shift, and are computed in every layer. The line tables must hold their
+    cross sections on the (P, T) ``mesh`` of the opacity grids, which places the layers
+    among the nodes for both.
+
+    Each correction has the prior σ of its line table, unless the ``line_strength``,
+    ``line_width`` or ``line_shift`` of ``priors`` sets one for its species."""
     if shape_tau_min is not None and shape_tau_min < strength_tau_min:
         raise ValueError(f"shape_tau_min ({shape_tau_min}) is below strength_tau_min "
                          f"({strength_tau_min}): a line's width and shift are corrected only "
@@ -743,6 +756,11 @@ def load_line_tables(species: Sequence[str], model_wave: np.ndarray, p_layers: n
     nu_grid = 1e7 / model_wave
     columns, reference, p_nodes, t_nodes = _read_line_tables(
         species, model_wave, strength_tau_min, line_dir, opacity_dir)
+    if not (p_nodes.shape == mesh.logP_nodes.shape and t_nodes.shape == mesh.T_nodes.shape
+            and np.allclose(np.log10(p_nodes * 10.0), mesh.logP_nodes)     # Pa -> dyne/cm²
+            and np.allclose(t_nodes, mesh.T_nodes)):
+        raise ValueError("The line tables have other (P, T) nodes than the opacity grids; "
+                         "rebuild them (enuma.model.lines.build_line_table).")
     shape_rows = (np.flatnonzero(columns["tau_peak"] >= shape_tau_min)
                   if shape_tau_min is not None else np.zeros(0, np.int64))
 
@@ -753,7 +771,13 @@ def load_line_tables(species: Sequence[str], model_wave: np.ndarray, p_layers: n
     reach = np.minimum(WING_CUTOFF, gamma_ref * np.sqrt(0.3 * 2.0 / 1e-4 * columns["tau_peak"]))
     step = float(np.median(np.diff(np.log(model_wave))))
     extent = np.maximum(half, np.ceil(reach / (columns["nu"] * step)).astype(np.int64))
-    columns["prior"] = prior_scale * columns["prior"]
+    # The priors' σ replace the tables' for the species they name.
+    for s_index, name in enumerate(species):
+        rows = columns["species"] == s_index
+        for k, correction in enumerate(("strength", "width", "shift")):
+            sigma = None if priors is None else priors.line_sigma_for(correction, name)
+            if sigma is not None:
+                columns["prior"][rows, k] = sigma
     lines = CorrectedLines(**columns, extent=extent)
 
     # The species' mixing ratios at every node (iP n_T + iT), then in every layer; 0 for a
@@ -807,8 +831,7 @@ def load_line_tables(species: Sequence[str], model_wave: np.ndarray, p_layers: n
     return device_put(LineTables(
         lines=lines, shape_rows=shape_rows, cores=cores(every), wings=wings(every),
         shape_cores=cores(shape_rows, cross_sections=False), shape_wings=wings(shape_rows),
-        nu_grid=nu_grid, self_mixing=mixing[:, p.size:], log_p_nodes=np.log10(p_nodes),
-        t_nodes=np.asarray(t_nodes, float)))
+        self_mixing=mixing[:, p.size:]))
 
 
 def subset_lines(tables: LineTables, keep_strength: np.ndarray, keep_shape: np.ndarray
@@ -845,20 +868,24 @@ def subset_lines(tables: LineTables, keep_strength: np.ndarray, keep_shape: np.n
 # Δτ
 # ---------------------------------------------------------------------------
 
-def line_optical_depth(tables: LineTables, log_strength: jnp.ndarray, log_width: jnp.ndarray,
-                       shift_kms: jnp.ndarray, weighted_cols: jnp.ndarray, columns: jnp.ndarray,
-                       p_centers: jnp.ndarray, t_centers: jnp.ndarray) -> jnp.ndarray:
+def line_optical_depth(tables: LineTables, nu_grid: jnp.ndarray, log_strength: jnp.ndarray,
+                       log_width: jnp.ndarray, shift_kms: jnp.ndarray, weighted_cols: jnp.ndarray,
+                       columns: jnp.ndarray, p_centers: jnp.ndarray, t_centers: jnp.ndarray,
+                       position: MeshPosition) -> jnp.ndarray:
     """``Δτ`` on the model grid.
 
     Args:
         tables: the lines.
+        nu_grid: ``(n_model,)`` wavenumbers of the model grid (cm⁻¹), ``1e7 / model_wave``.
         log_strength, log_width, shift_kms: the line sites.
         weighted_cols ``W``: ``(n_species, n_PT)`` weighted column of each species at every 
             node of the opacity grids.
         columns: ``(n_species, n_layers)`` air column of each species in every layer, ``N``.
         p_centers, t_centers: ``(n_layers,)`` layer pressures (dyne/cm²) and temperatures.
+        position: where the layers sit in the (P, T) mesh of the opacity grids, which
+            the line tables share.
     """
-    lines, nu_grid = tables.lines, tables.nu_grid
+    lines = tables.lines
     n_grid = nu_grid.shape[0]
     node_columns = weighted_cols[lines.species]               # (n, n_PT)
 
@@ -911,19 +938,12 @@ def line_optical_depth(tables: LineTables, log_strength: jnp.ndarray, log_width:
     p = p_centers / 10.0                                                    # dyne/cm^2 -> Pa
     x = tables.self_mixing[lines.species]
     centre, gamma_0, gamma_g = _voigt_parameters(lines, p / ATM, t_centers, x)   # (n, L)
-    gamma_l = _voigt_parameters(lines, p / ATM, t_centers, x, width[:, None])[1]
-    # A line's strength in a layer comes from the nodes about it: linear in log P and with
-    # ln S linear in 1/T (the Boltzmann factor).
-    log_p_nodes, t_nodes = tables.log_p_nodes, tables.t_nodes
-    n_p, n_t = log_p_nodes.shape[0], t_nodes.shape[0]
-    lp = jnp.clip(jnp.log10(p), log_p_nodes[0], log_p_nodes[-1])
-    i_p = jnp.clip(jnp.searchsorted(log_p_nodes, lp, side="right") - 1, 0, n_p - 2)
-    f_p = (lp - log_p_nodes[i_p]) / (log_p_nodes[i_p + 1] - log_p_nodes[i_p])
-    t = jnp.clip(t_centers, t_nodes[0], t_nodes[-1])
-    i_t = jnp.clip(jnp.searchsorted(t_nodes, t, side="right") - 1, 0, n_t - 2)
-    f_t = (1.0 / t - 1.0 / t_nodes[i_t]) / (1.0 / t_nodes[i_t + 1] - 1.0 / t_nodes[i_t])
-    corner = jnp.stack([i_p * n_t + i_t, i_p * n_t + i_t + 1,
-                        (i_p + 1) * n_t + i_t, (i_p + 1) * n_t + i_t + 1])        # (4, L)
+    gamma_l = lorentz_width(_width_columns(lines), p / ATM, t_centers, x, width[:, None])
+    # A line's strength in a layer comes from the nodes about it, as the grids' cross
+    # sections do: linear in log P, but with ln S linear in 1/T (the Boltzmann factor).
+    corner, f_p, t_lo, t_hi = position
+    t = jnp.clip(t_centers, t_lo, t_hi)
+    f_t = (1.0 / t - 1.0 / t_lo) / (1.0 / t_hi - 1.0 / t_lo)
     weight = jnp.stack([(1 - f_p) * (1 - f_t), (1 - f_p) * f_t, f_p * (1 - f_t), f_p * f_t])
     strength = lines.strength
     log_s = jnp.einsum("cl,ncl->nl", weight,

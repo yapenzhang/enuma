@@ -1,41 +1,38 @@
 .. _getstarted:
 
-Get started
+Quick start
 ###########
 
-*enuma* fits telluric absorption in high-resolution spectra by optimising a
-differentiable physical model. The typical workflow is: load observations, build a configuration
-:class:`~enuma.config.FitConfig`, run :func:`~enuma.inference.fit.fit_spectrum` (single exposure) or
-:func:`~enuma.inference.fit.fit_timeseries` (a sequence of exposures), and inspect or plot the
-resulting :class:`~enuma.inference.fit.FitResult`.
-
-Before running a fit, download the opacity grids (see :ref:`data`).
-
-
-Quick start
-***********
+The example script :example:`quick_start.py` runs a simple fit end-to-end on a CRIRES+ 
+K-band spectrum of a standard star.
 
 .. code-block:: python
 
-    from enuma import FitConfig, fit_spectrum, load_fits_spectra
+    from enuma import FitConfig, LogNormal, Priors, fit_spectrum, load_fits_spectra
 
-    data = load_fits_spectra("zetCMa.fits", wave_range=(2050, 2500),
-                             observatory="paranal")   # required: an astropy site name
+    data = load_fits_spectra("input_spectrum.fits", wave_range=(2050, 2500),
+                             observatory="paranal")
 
-    result = fit_spectrum(
-        data,
-        FitConfig(
+    fc = FitConfig(
             species=("h2o", "co2", "ch4", "co", "n2o"),
-            fit_species=("h2o", "co2", "ch4", "co"),  # fit columns of these only
-            reference_profile_source="gdas",   # auto-fetched from MJD-OBS + site
-        ),
-        output_dir="fit_out",   # model_params.pkl, best_fit.npz and the diagnostic plots
+            fit_species=("h2o", "co2", "ch4", "co"),  # fit VMR of these species only
+            reference_profile_source="gdas",   # auto-fetched from MJD + site
+            priors=Priors(resolution=LogNormal(60_000)),  # prior median of R(λ)
+          )
+    result = fit_spectrum(data, fc,
+          output_dir="fit_out",   # where the best fit results and plots are saved
     )
 
 
-:example:`quick_start.py` runs this fit end-to-end on a CRIRES+ K-band spectrum of
-a standard star, using the date-specific GDAS atmosphere. :ref:`outputs` explains
-what the fitted parameters, saved files and diagnostic plots contain.
+Step-by-step
+############
+
+*enuma* fits telluric absorption in high-resolution spectra by optimising a
+differentiable physical model. The typical workflow is: load observations to a 
+:class:`~enuma.observation.Spectra` object, build a configuration
+:class:`~enuma.config.FitConfig`, run :func:`~enuma.inference.fit.fit_spectrum` 
+for single exposure or :func:`~enuma.inference.fit.fit_timeseries` for a sequence 
+of exposures, and inspect the resulting :class:`~enuma.inference.fit.FitResult`.
 
 
 .. _input-data:
@@ -43,181 +40,66 @@ what the fitted parameters, saved files and diagnostic plots contain.
 Input data
 **********
 
-Every fit takes a :class:`~enuma.observation.Spectra`: the spectra as NumPy
-arrays, and their metadata ``meta``. A single exposure and a time-series dataset
-differ only in the shapes: ``O`` is the number of spectral orders, ``P`` the number
-of pixels per order, and ``N`` the number of exposures.
-The wavelengths are in vacuum and nanometers (nm) throughout.
-
-.. list-table::
-   :header-rows: 1
-   :widths: 14 22 26 38
-
-   * - Field
-     - Single exposure
-     - Time series
-     - Meaning
-   * - ``wave``
-     - ``(O, P)``
-     - ``(O, P)``, shared by all exposures
-     - Wavelength (nm) of each pixel.
-   * - ``flux``
-     - ``(O, P)``
-     - ``(N, O, P)``
-     - Flux, in any units; the fit normalises it (:ref:`preparing-data`).
-   * - ``err``
-     - ``(O, P)``
-     - ``(N, O, P)``
-     - Flux uncertainty, on the same scale as ``flux``.
-   * - ``mask``
-     - ``(O, P)``, bool, optional
-     - ``(N, O, P)``, bool, optional
-     - ``True`` for the pixels to fit; every pixel when not given. The fit also
-       leaves out the invalid ones (:ref:`preparing-data`).
-   * - ``meta``
-     - :class:`~enuma.observation.ObsMetaData`
-     - :class:`~enuma.observation.ObsMetaData`
-     - Where, when and what was observed, and the conditions at the site (below).
-
-A ``Spectra`` checks on construction that these shapes agree, that ``meta`` has one
-value per exposure, and that every wavelength is finite. ``n_exp`` is its number of
-exposures (0 for a single exposure),
-:meth:`~enuma.observation.Spectra.exposure` gives one exposure of a night with its
-metadata, to fit it on its own, and :meth:`~enuma.observation.Spectra.take_orders`
-keeps some orders only.
+Every fit takes a :class:`~enuma.observation.Spectra`, which holds the
+spectra as NumPy arrays plus an :class:`~enuma.observation.ObsMetaData`
+``meta`` describing the observation. The vacuum wavelengths ``wave`` 
+(nm) have shape ``(O, P)``, with ``O`` spectral orders of ``P``
+pixels each. The ``flux``, its uncertainty ``err`` and the optional boolean 
+``mask`` (``True`` for pixels to fit) have shape ``(O, P)`` for a single exposure,
+or ``(N, O, P)`` for a time series of ``N`` exposures.
 
 The :class:`~enuma.observation.ObsMetaData` holds observation metadata of
-the spectra; ``None`` marks what is unknown:
+the spectra, including:
 
-.. list-table::
-   :header-rows: 1
-   :widths: 14 22 26 38
+* observatory site ``observatory`` - Astropy site name, ``EarthLocation`` or ``(lat_deg, lon_deg, alt_m)``;
+* target ICRS coordinates ``ra`` and ``dec`` in degrees;
+* observation time ``mjd``;
+* airmass ``airmass``;
+* barycentric velocity (km/s) ``baryrv``, which is derived from the coordinates, MJD and observatory if absent;
+* (optional) onsite integrated water vapour (mm) ``iwv_mm``;
+* (optional) relative humidity (%) ``rh_pct``;
+* (optional) air temperature (K) ``ambient_temp_k``.
+The reference GDAS atmosphere profile is build on the metadata.
 
-   * - Field
-     - Single exposure
-     - Time series
-     - Meaning
-   * - ``observatory``
-     - required
-     - required
-     - Astropy site name, ``EarthLocation`` or ``(lat_deg, lon_deg, alt_m)``
-       (see :ref:`observatory`).
-   * - ``airmass``
-     - scalar
-     - ``(N,)``
-     - Airmass of the observation.
-   * - ``mjd``
-     - scalar, optional
-     - ``(N,)``, optional
-     - Observation time (MJD, UTC). Needed for the GDAS profile, the barycentric
-       velocity, and the date of the CO2, CH4 and N2O abundances.
-   * - ``baryrv``
-     - scalar, optional
-     - ``(N,)``, optional
-     - Barycentric RV term (km/s). Derived from ``ra``/``dec``, ``mjd`` and the
-       observatory if absent.
-   * - ``ra``, ``dec``
-     - optional
-     - optional
-     - Target ICRS coordinates (deg).
-   * - ``iwv_mm``
-     - scalar, optional
-     - ``(N,)``, optional
-     - Onsite integrated water vapour, IWV (mm).
-   * - ``rh_pct``, ``ambient_temp_k``
-     - scalar, optional
-     - ``(N,)``, optional
-     - Onsite relative humidity (%) and air temperature (K). They scale the
-       reference H2O when ``iwv_mm`` is absent.
 
-A night has one reference atmosphere, built for its median time and conditions
-(:meth:`ObsMetaData.median() <enuma.observation.ObsMetaData.median>`).
+Loading data
+------------
 
-Loading spectra
----------------
-
-:func:`~enuma.io.data_loader.load_fits_spectra` reads the spectra from a FITS file
-with ``FLUX``, ``FLUX_ERR`` and ``WAVE`` extensions (names configurable with
-``ext_flux``/``ext_err``/``ext_wave``). A 2-D ``FLUX`` gives a single exposure; a
-3-D ``FLUX`` gives a time series. The metadata come from, each overriding the
-one before:
-
-#. the primary header, assuming ESO cards: ``RA``/``DEC``, the IWV (``TEL AMBI IWV
-   START/END``), and the onsite relative humidity and air temperature (``TEL AMBI
-   RHUM`` and ``TEL AMBI TEMP``), which for a time series hold for every exposure;
-   for a single exposure, also the airmass (the mean of ``TEL AIRM START/END``) and
-   ``MJD-OBS``;
-#. every extension named after a per-exposure field of the metadata, in upper
-   or lower case: ``MJD``, ``AIRMASS``, ``BARYRV``, ``IWV_MM``, ``RH_PCT`` and
-   ``AMBIENT_TEMP_K``, with one value per exposure in the units of the table above;
-#. the keywords: the ``observatory``, which no file names, and any other
-   :class:`~enuma.observation.ObsMetaData` field, e.g. ``airmass=1.4`` for a
-   missing or wrong value.
-
-A time series needs the airmass of every exposure: an ``AIRMASS`` extension, or
-the ``airmass`` keyword. The loader also keeps only the orders lying fully inside
-``wave_range=(min_nm, max_nm)``, and sets ``mask`` to ``False`` within any
-``wave_mask_range=[(min_nm, max_nm), ...]`` intervals. It returns the flux and
-error as the file records them, NaNs included; the fit masks and normalises them
-(:ref:`preparing-data`).
-
-Building the spectra yourself
------------------------------
-
-For other formats, build the ``Spectra`` directly. The flux and error can be in any
-units and hold NaNs, and ``mask`` is optional: the fit masks and normalises the
-data itself (:ref:`preparing-data`).
+To build the input data :class:`~enuma.observation.Spectra` by hand:
 
 .. code-block:: python
 
     from enuma import ObsMetaData, Spectra
 
     data = Spectra(
-        wave=wave,                        # (O, P) nm
-        flux=flux,                        # (N, O, P)
-        err=err,                          # (N, O, P)
-        mask=mask,                        # optional (N, O, P) bool, False to leave out
-        meta=ObsMetaData(
-            observatory="paranal",
-            airmass=airmass,              # (N,)
-            mjd=mjd,                      # (N,)
-            ra=ra_deg, dec=dec_deg,
-        ),
+              wave=wave, flux=flux, err=err, mask=mask,                        
+              meta=ObsMetaData(
+                  ra=ra_deg, dec=dec_deg,
+                  observatory="gemini_south",
+                  airmass=airmass,             
+                  mjd=mjd,                      
+                  rh_pct=rh_pct,
+              ),
     )
+
+Alternatively, :func:`~enuma.io.data_loader.load_fits_spectra` reads the spectra from 
+a FITS file with ``FLUX``, ``FLUX_ERR`` and ``WAVE`` extensions (names configurable with
+``ext_flux``/``ext_err``/``ext_wave``). Pass the metadata through the FITS header (ESO keywords), 
+FITS extensions, or keyword aruguments.
+
 
 .. _preparing-data:
 
-What the fit does with the data
--------------------------------
+Preprocessing data
+------------------
 
-Every fit (:func:`~enuma.inference.fit.fit_spectrum`,
-:func:`~enuma.inference.fit.fit_timeseries`, :func:`~enuma.inference.fit.fit_nights`)
-first passes its data, loaded or built by hand, through
-:func:`~enuma.io.data_loader.prepare_spectra`, which
+Once loaded, the data will be passed through :func:`~enuma.io.data_loader.prepare_spectra`, 
+which
 
-* masks the pixels whose flux or error is not finite or whose error is not above
-  ``min_err`` (``1e-10``), besides those ``mask`` leaves out;
-* normalises each order of each exposure, flux and error alike, by the 95th
+* masks the pixels whose flux or error is not finite, besides those ``mask`` leaves out;
+* normalises each order of each exposure by the 95th
   percentile of its valid flux, so that the continuum is about 1, as the
   continuum prior and the saturation mask assume.
-
-The fit result's ``data`` holds the prepared spectra. Call ``prepare_spectra(data)``
-to see what the fit sees.
-
-
-.. _observatory:
-
-Observatory
------------
-
-The observatory of the observation is required. It sets the surface altitude of
-the model atmosphere, the barycentric correction, and the location of the GDAS
-profile. Pass any astropy site name
-(``astropy.coordinates.EarthLocation.get_site_names()``, e.g. ``"paranal"``,
-``"keck"``, ``"gemini_south"``) or an ``EarthLocation`` to the loader
-(``load_fits_spectra(..., observatory="paranal")``) or to the
-:class:`~enuma.observation.ObsMetaData`. When astropy can't resolve the site (e.g.
-offline), pass its coordinates instead: ``observatory=(lat_deg, lon_deg, alt_m)``.
 
 
 
@@ -228,34 +110,94 @@ Configuring the fit
 *******************
 
 See API reference :class:`~enuma.config.FitConfig` for details on each configuration field.
-Some notes on the important ones follow.
+Below are some useful configuration options.
 
 
-Reference atmosphere profile source
------------------------------------
+.. _priors:
 
-The fit perturbs a *reference* atmosphere (see :ref:`method`), so a good
-reference speeds up convergence and makes the result more robust.
-:attr:`~enuma.config.FitConfig.reference_profile_source` selects where the
-reference temperature, pressure and water-vapour profiles come from:
+Setting the priors
+------------------
 
-``"mipas"``
-    The bundled MIPAS climatological atmosphere profiles. They are stored in ``data/`` 
-    (e.g., ``equ.atm``, ``day.atm``, ``ngt.atm``), but not specific to the night or site.
+The priors of free parameters are set in a :class:`~enuma.priors.Priors` and 
+passed to the ``priors`` field of :class:`~enuma.config.FitConfig`. 
+The prior types include:
 
-``"gdas"``
-    The NOAA GDAS analysis column nearest to the observation: the closest
-    6-hourly cycle and 0.25° grid cell. It is fetched automatically from the
-    observation MJD and the observatory, and cached (see :ref:`data`). Data are
-    available from 2017, with some missing days. Before the GFS v16 upgrade
-    (2021-03-22) the column stops at 1 hPa and humidity is derived from relative
-    humidity; from then on it reaches 0.01 hPa. Above the top GDAS level, T, P,
-    H2O and O3 switch to MIPAS. To use a column you already have, pass it with
-    :attr:`~enuma.config.FitConfig.reference_profile_nc_path`. 
+* :class:`~enuma.priors.Normal` ``(mean, sigma)``, a Gaussian ``N(mean, sigma)``;
+* :class:`~enuma.priors.LogNormal` ``(median, sigma)``, a Gaussian on the natural log
+  of a positive parameter;
+* :class:`~enuma.priors.GaussianProcess` ``(sigma, length_scale_km, kernel)``, for the
+  smooth deviation of an atmospheric profile from its reference over altitude;
+* :class:`~enuma.priors.TemplatePrior`, for the learned stellar template.
 
-With the GDAS source you can also set
-:attr:`~enuma.config.FitConfig.wind_enabled` ``=True`` in :class:`~enuma.config.FitConfig`. 
-Each layer's absorption is then Doppler-shifted by the line-of-sight GDAS wind.
+.. code-block:: python
+
+    from enuma import FitConfig, GaussianProcess, LogNormal, Normal, Priors
+
+    fc = FitConfig(
+        fit_species=("h2o", "co2", "n2o", "ch4", "co"),
+        priors=Priors(
+            resolution=LogNormal(60_000),              # R, with the default widths
+            rv=Normal(20.3, 2.0),                      # km/s
+            vsini=LogNormal(3.0, 0.5),                 # km/s, within a factor e^0.5
+            temperature=GaussianProcess(sigma=3.0),    # K; default length scale and kernel
+            dry_vmr={"co2": Normal(sigma=0.01)},       # dex; other species keep N(0, 0.05)
+        ),
+    )
+
+    # to replace the prior of a parameter
+    fc_rv = fc.with_priors(rv=Normal(15.0, 2.0))
+
+The default priors of the free parameters are listed in the table below. 
+The default values are used if no specific prior is set. When a parameter is 
+not fitted (i.e., its ``fit_*`` is ``False``), it will be kept at its prior mean.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 34 46
+
+   * - ``Priors`` field
+     - Default
+     - Parameter
+   * - ``temperature``
+     - ``GaussianProcess(1.5, 2.0, "matern52")``
+     - deviation of the temperature profile from its reference: sigma in K, length
+       scale in km, kernel
+   * - ``h2o``
+     - ``GaussianProcess(0.2, 1.0, "matern52")``
+     - deviation of the H2O profile from its reference, sigma in dex, length
+       scale in km, kernel
+   * - ``dry_vmr``
+     - ``Normal(0.0, 0.05)``
+     - VMR offset of each dry species (dex); a ``{species: Normal}`` mapping sets
+       the species one by one
+   * - ``resolution``
+     - ``LogNormal(100_000, (0.5, 0.1))``
+     - resolving power R; sigma per polynomial degree of (the
+       constant term, slope term, quadratic term, …)
+   * - ``lsf_gamma_ratio``
+     - ``LogNormal(0.1, 1.5)``
+     - Lorentzian half-width over the Gaussian width of the Voigt LSF
+   * - ``wave_shift``
+     - ``Normal(0.0, (2.0, 0.5, 0.5))``
+     - wavelength-solution correction (pixels); sigma per polynomial
+       degree
+   * - ``continuum``
+     - ``Normal(1.0, 0.1)``
+     - B-spline weights of the continuum
+   * - ``rv``
+     - ``Normal(0.0, 1.0)``
+     - systemic RV of the star (km/s)
+   * - ``vsini``
+     - ``LogNormal(1.0, 1.0)``
+     - vsini of the star (km/s)
+   * - ``stellar_template``
+     - ``TemplatePrior("newera", 0.05, 3.0)``
+     - learned stellar template: reference spectrum, starting amplitude and
+       correlation length (km/s)
+   * - ``line_strength``, ``line_width``, ``line_shift``
+     - ``None``
+     - σ of the line corrections (ln S, ln γ, km/s): a ``{species: σ}`` mapping
+
 
 
 .. _fit-windows:
@@ -263,31 +205,25 @@ Each layer's absorption is then Doppler-shifted by the line-of-sight GDAS wind.
 Restricting the fit to wavelength windows
 -----------------------------------------
 
-Not every order is equally informative. Some have few telluric lines, others are
-dominated by stellar features or have low signal-to-noise.
-:attr:`~enuma.config.FitConfig.fit_windows` restricts the atmospheric fit to the
-orders overlapping specific wavelength windows, then extends the solution to all
-orders.
+:attr:`~enuma.config.FitConfig.fit_windows` restricts the atmospheric fit to spectral
+orders overlapping specific wavelength windows, then extends the solution to all orders.
 
 .. code-block:: python
 
     fc = FitConfig(
         species=("h2o", "o2"),
-        # O2, H2O bands
-        fit_windows=((688, 690), (720, 725), (755, 770), (815, 820)),
+        fit_windows=((688, 690), (720, 725), (755, 770), (815, 820),),
     )
 
 The fit then runs in two stages:
 
 1. **Stage 1** fits the full model (atmosphere, instrument, continuum) on the
-   orders that overlap any window. Windows select *whole orders*, not pixel
-   ranges.
+   orders that overlap any window. 
 2. **Stage 2** freezes the fitted atmosphere and fits only the per-order
    continuum, resolution and wavelength solution of the remaining orders.
 
 The returned :class:`~enuma.inference.fit.FitResult` covers every loaded order. Its
-``losses`` and ``param_history`` describe stage 1. See
-:example:`fit_kelt9_single.py` for a single-exposure example.
+``losses`` and ``param_history`` describe stage 1.
 
 
 .. _stellar:
@@ -304,54 +240,45 @@ Doppler-shifted and rotationally broadened:
 
 .. code-block:: python
 
+    from enuma import FitConfig, Normal, Priors
+
     fc = FitConfig(
         fit_species=("h2o", "co2", "n2o", "ch4", "co"),
         reference_profile_source="gdas",
         stellar_enabled=True,
-        stellar_teff=3200,     # K
-        stellar_logg=5.0,      # cgs
-        rv_kms=20.91,          # systemic RV (km/s), initial guess
+        stellar_teff=3200,     # (K)
+        stellar_logg=5.0,      # (cgs)
+        fit_rv=True,             # fit systemic RV
+        fit_stellar_vsini=True,  # fit vsini
+        priors=Priors(rv=Normal(20.27, 2)),  # systemic RV (km/s), default σ of 10 km/s
     )
 
-* The stellar parameters, including ``stellar_teff``, ``stellar_logg``, ``stellar_feh`` and ``stellar_alpha``, are
-  **fixed**. The model selects the nearest node of the PHOENIX-NewEra grid. The template
-  is downloaded on first use and cached (see :ref:`data`).
-* The systemic velocity and ``vsini`` are **fitted** by default, starting from
-  ``rv_kms`` and ``vsini``, with Gaussian priors of width 10 km/s around those
-  values. Set ``fit_rv=False`` / ``fit_vsini=False`` to hold them fixed.
+* The stellar parameters, including ``stellar_teff``, ``stellar_logg``, ``stellar_feh`` 
+  and ``stellar_alpha``, are fixed. They are only used to determine the appropriate
+  node of the PHOENIX-NewEra grid. The template is downloaded on first use and cached (see
+  :ref:`data`).
+* The systemic velocity and vsini can be fitted, starting from their prior means
+  ``priors.rv`` and ``priors.vsini`` (:ref:`priors`). The velocity has a Gaussian
+  prior, ``Normal(0.0, 10.0)`` km/s by default. vsini is fitted as its natural log,
+  with a ``LogNormal(1.0, 1.0)`` prior by default: σ = 1 in ln vsini knows vsini to
+  within a factor e ≈ 2.7 a priori. Set ``fit_rv=False`` / ``fit_stellar_vsini=False``
+  to hold them at their prior means.
 * The barycentric correction is added to the systemic velocity automatically
-  (computed from the header coordinates, MJD and observatory).
+  (computed from the coordinates, MJD and observatory).
 * The rotation kernel extends ``stellar_rot_half_width`` model pixels to each
   side, and one model pixel is about 0.3 km/s. The default of 151 pixels covers
-  ±45 km/s; for fast rotators, raise it to at least ``vsini / 0.3``.
+  ±45 km/s; for fast rotators, raise it to at least vsini / 0.3 km/s.
 
-
-The fitted telluric-only transmission is ``telluric`` in ``best_fit.npz`` (see
-:ref:`outputs`), and :func:`enuma.model.forward.telluric_only` computes it (single
-exposure).
-
-
-
-.. Limiting CPU usage
-.. ------------------
-
-.. On CPU, JAX uses every core by default. To cap it, export ``ENUMA_NUM_THREADS``
-.. before starting Python:
-
-.. .. code-block:: console
-
-..     $ ENUMA_NUM_THREADS=4 python fit.py   # at most ~400% CPU
 
 
 .. _timeseries:
 
 Fitting a time series
-*********************
+---------------------
 
-High-resolution observations often consist of a time series of the same target, 
-for example a transit or a phase curve. Instead of fitting each
-exposure on its own, :func:`~enuma.inference.fit.fit_timeseries` fits all exposures in one
-joint likelihood. Parameters that cannot change much during the night can then
+For high-resolution time-series observations, e.g. a transit or a phase curve, 
+:func:`~enuma.inference.fit.fit_timeseries` fits all exposures in one
+joint likelihood. Parameters that do not change much during the night can then
 be shared by all exposures. For example, sharing the dry-species columns (CO2,
 CH4, O2, …) lets the change in airmass over the night constrain them.
 
@@ -366,59 +293,190 @@ CH4, O2, …) lets the change in airmass over the night constrain them.
     fc = FitConfig(
         species=("h2o", "o2"), fit_species=("h2o", "o2"),
         reference_profile_source="gdas",
-        dry_vmr_per_exposure=False,      # one O2 column for the night (airmass lever)
+        dry_vmr_per_exposure=False,      # share one O2 column for the night
         temperature_per_exposure=False,  # one temperature profile for the night
-        h2o_per_exposure=True,           # H2O varies on timescales of minutes
+        h2o_per_exposure=True,           # allow H2O to vary per exposure
         resolution_per_exposure=False,   # one R(λ) for the night
         wave_per_exposure=False,         # one wavelength solution for the night
     )
-    # writes model_params.pkl, best_fit.npz and the time-series diagnostic plots
     res = fit_timeseries(data, fc, output_dir="fit_out")
 
+All flags default to ``True``, which is equivalent to fitting each exposure
+independently. 
 
-Shared vs per-exposure parameters
----------------------------------
 
-Each parameter group is either fitted separately for every exposure (it gets a
-leading ``(N,)`` axis) or shared by the whole night:
+The fit result
+**************
+
+Both :func:`~enuma.inference.fit.fit_spectrum` and :func:`~enuma.inference.fit.fit_timeseries`
+return a :class:`~enuma.inference.fit.FitResult` with the following fields:
+
 
 .. list-table::
    :header-rows: 1
-   :widths: 40 60
+   :widths: 20 80
 
-   * - Parameter
-     - Per exposure if
-   * - temperature profile (``t_latent``)
-     - ``temperature_per_exposure=True``
-   * - H2O profile (``h2o_latent``)
-     - ``h2o_per_exposure=True``
-   * - dry-species columns (``dry_vmr_<species>``)
-     - ``dry_vmr_per_exposure=True``
-   * - resolution R(λ) (``resolution_coeffs``)
-     - ``resolution_per_exposure=True``
-   * - Voigt LSF width (``lsf_gamma_ratio``)
-     - always shared
-   * - wavelength solution (``wave_coeffs``)
-     - ``wave_per_exposure=True``
-   * - continuum (``continuum_coeffs``)
-     - always per exposure
-   * - stellar ``rv_systemic`` and ``vsini``
-     - always shared
+   * - Field
+     - Content
+   * - ``params``
+     - Best-fit parameters as a :class:`~enuma.state.ModelParameters` (see below).
+   * - ``sites``
+     - ``params`` as a flat dict, e.g. ``{"t_latent": ..., "dry_vmr_co2":
+       ..., "wave_coeffs": ...}``. 
+   * - ``losses``
+     - Loss (i.e. negative log-likelihood) history.
+   * - ``data``, ``obs_mask``
+     - The :class:`~enuma.observation.Spectra` the fit used, masked and normalised by
+       :func:`~enuma.io.data_loader.prepare_spectra`, and the pixel mask the
+       likelihood used (:func:`~enuma.inference.fit.likelihood_mask`).
+   * - ``context``, ``config``
+     - Model context (opacities, reference atmosphere) and static model configuration. 
+       Pass them with ``params`` to :func:`~enuma.model.forward.forward_model` to 
+       recompute the model.
+   * - ``fit_config``
+     - The :class:`~enuma.config.FitConfig` used.
+   * - ``param_history``
+     - The free parameters over the optimisation, ``{site: trace}``, each trace the
+       site of every iteration; used by the convergence plot.
+   * - ``profile_info``
+     - What the spectrum constrains of the atmosphere, a
+       :class:`~enuma.inference.profile_modes.ProfileInfo`: the prior and posterior
+       σ of every layer (``temp_sigma_k``, ``h2o_sigma_dex``), the averaging-kernel
+       diagonals, the singular values λ of the pre-whitened weighting functions
+       (``temp_singular_values``, ``h2o_singular_values``), the degree of freedom (DOFS) 
+       and the number of modes fitted for T and H2O, and the posterior σ of each 
+       fitted dry-species column offset (``dry_sigma_dex``, in dex).
+   * - ``line_info``
+     - With line corrections (:ref:`method-lines`), the retrieval σ of every corrected
+       line's strength, width and shift, a :class:`~enuma.inference.lines.LineInfo`;
+       :func:`~enuma.inference.lines.line_table` lists them line by line. ``None``
+       without line corrections.
+   * - ``stellar``, ``stellar_history``
+     - With the learned stellar template (``stellar_model="gp"``), the template, a
+       :class:`~enuma.inference.stellar.StellarTemplate`, and one dict per round of
+       its fit (see :func:`~enuma.inference.fit.fit_nights`); ``None`` otherwise.
 
-All flags default to ``True``, which is equivalent to fitting each exposure
-independently except for the stellar parameters. A sensible starting point is:
 
-* share the **dry-species columns** (``dry_vmr_per_exposure=False``) so the
-  airmass variation constrains them;
-* keep **H2O** per exposure, since water vapour varies on timescales of minutes;
-* share the **temperature profile**, and for a stable spectrograph also the
-  **resolution** and **wavelength solution**, to reduce the number of free
-  parameters.
+Fitted parameters
+-----------------
 
-The barycentric velocity of each exposure is ``meta.baryrv`` when
-present (e.g. from a ``BARYRV`` extension). Otherwise it is computed from the target
-coordinates in the header, the per-exposure MJDs and the observatory. It only
-matters when a stellar template is fitted.
+``result.params`` holds the following fields:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 18 60
+
+   * - Field
+     - Shape
+     - Meaning
+   * - ``t_latent``
+     - ``(n_modes,)``
+     - Amplitudes of the temperature-profile modes the spectrum constrains (see
+       :ref:`method`), in units of their prior σ.
+   * - ``h2o_latent``
+     - ``(n_modes,)``
+     - Amplitudes of the H2O-profile modes.
+   * - ``dry_vmr_scalars``
+     - ``{species: (1,)}``
+     - log10 offset of each dry species' VMR profile from its reference. 
+       Its marginalised posterior σ is ``result.profile_info.dry_sigma_dex[species]``. 
+   * - ``wave_coeffs``
+     - ``(O, n_wave_coeffs)``
+     - Per-order Legendre series (constant term first) for the wavelength-solution
+       correction, in pixels, with x from −1 to 1 across the order.
+       :func:`~enuma.model.forward.pixel_shift` evaluates the shift at every pixel.
+   * - ``resolution_coeffs``
+     - ``(O, n_resolution_coeffs)``
+     - Per-order Legendre series (constant term first) for the resolving power,
+       R(x) = 10\ :sup:`5` · exp(Leg(x)), with x running from −1 to 1 across the
+       order.
+   * - ``ln_lsf_gamma_ratio``
+     - scalar
+     - Natural log of the Lorentzian half-width of the Voigt LSF in units of its
+       Gaussian σ; used only with ``lsf_profile="voigt"``.
+   * - ``continuum_coeffs``
+     - ``(O, continuum_n_nodes)``
+     - Weights of the per-order cubic B-spline continuum.
+   * - ``rv_systemic``
+     - scalar
+     - Systemic radial velocity of the star (km/s); used only with a stellar
+       template.
+   * - ``ln_vsini``
+     - scalar
+     - Natural log of the star's projected rotation velocity vsini (km/s); used only
+       with a stellar template.
+
+
+Saved files and plots
+---------------------
+
+Given an ``output_dir``, both :func:`~enuma.inference.fit.fit_spectrum` and 
+:func:`~enuma.inference.fit.fit_timeseries` functions write the following files and 
+diagnostic plots into it:
+
+``model_params.pkl``
+    The best fit: the fields of the ``FitResult`` as a pickled dict.
+    :func:`~enuma.io.results.load_model_params` rebuilds the ``FitResult`` from it:
+
+    .. code-block:: python
+
+        from enuma import load_fits_spectra, load_model_params
+
+        data = load_fits_spectra("input_data.fits", wave_range=(2050, 2500),
+                                 observatory="paranal")
+        result = load_model_params("fit_out/model_params.pkl", data)
+
+
+``best_fit.npz``
+    The best-fit spectrum, to load with ``np.load``. 
+    ``flux``: the observed flux the
+    fit used (normalised); ``model``: the full model (telluric × continuum, × star if
+    enabled); ``telluric``: the telluric transmission alone; ``mask``: the pixels
+    the likelihood used;
+    ``wave``: the pixels' wavelengths under the **corrected** wavelength solution, i.e.
+    the observed wavelength grid shifted by the fitted wave-shift polynomial 
+    (``wave_coeffs``, in pixels) times the pixel's width.
+
+    .. To recompute the best-fit model from the instance of :class:`~enuma.inference.fit.FitResult`:
+
+    .. .. code-block:: python
+
+    ..     from enuma import forward_model, forward_model_batched
+    ..     from enuma.model.forward import telluric_only
+
+    ..     # for single exposure: (O, P)
+    ..     model = forward_model(result.params, result.context, result.config)          
+    ..     transmission = telluric_only(result.params, result.context, result.config)
+
+    ..     # for time series: (N, O, P)
+    ..     model = forward_model_batched(result.params, result.context, result.config)
+
+
+``best_fit_spectrum.png``
+    The spectrum and residuals of every order. The flux panels
+    overlay the observation, the full model, the telluric transmission, and the fitted
+    continuum. The residual panels show the observation minus the model spectrum.
+
+.. figure:: _static/plots/best_fit_spectrum.png
+   :width: 100%
+   :alt: Observed and model spectra and residuals.
+
+``fit_atm_profile.png``
+    The initial (dashed) and fitted (solid)
+    VMR and temperature profiles versus altitude, with their prior and posterior envelopes.
+
+.. figure:: _static/plots/fit_atm_profile.png
+   :width: 100%
+   :alt: Initial and fitted VMR and temperature profiles.
+
+``fit_instrument.png``
+    The fitted resolving power R and the wavelength
+    shift (in pixels) across each order. 
+
+.. figure:: _static/plots/fit_instrument.png
+   :width: 80%
+   :alt: Fitted resolving power and wavelength shift per order.
+
 
 
 .. _standard-star:

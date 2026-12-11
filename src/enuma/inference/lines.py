@@ -31,12 +31,11 @@ from scipy import sparse
 
 from enuma.config import FitConfig
 from enuma.inference.profile_modes import (
-    _build_state_vector,
     _free_sites,
     _line_columns_K,
     _middle_exposure,
-    _normal_equations,
     _site_information,
+    best_fit_information,
 )
 from enuma.inference.sites import LINE_SITES, partition_sites
 from enuma.model.lines import CorrectedLines, subset_lines
@@ -91,9 +90,8 @@ def line_singular_values(params: ModelParameters, ctx: ModelContext, config: Mod
 
 
 def select_lines(ctx: ModelContext, config: ModelConfig, obs_err, obs_mask,
-                 fit_config: FitConfig, dry_species: Tuple[str, ...]
-                 ) -> Tuple[ModelContext, ModelConfig]:
-    """``(ctx, config)`` with only the line corrections the data measure: those with
+                 fit_config: FitConfig) -> ModelContext:
+    """``ctx`` with only the line corrections the data measure: those with
     ``λ ≥ fit_config.line_min_singular_value`` (every one when it is None), the best
     measured ``line_max_parameters`` of them at most.
 
@@ -104,8 +102,8 @@ def select_lines(ctx: ModelContext, config: ModelConfig, obs_err, obs_mask,
     """
     tables = ctx.line_tables
     if tables is None:
-        return ctx, config
-    fixed, init = partition_sites(ctx, config, fit_config, dry_species)
+        return ctx
+    fixed, init = partition_sites(ctx, config, fit_config)
     names = tuple(name for name in LINE_SITES if name in init)
     n_s, n_w = tables.prior_strength.shape[0], tables.prior_width.shape[0]
     keep_s = np.full(n_s, _STRENGTH in names)
@@ -139,45 +137,41 @@ def select_lines(ctx: ModelContext, config: ModelConfig, obs_err, obs_mask,
                     keep_w.sum(), n_w, shown(lam_w, keep_w))
     if not (keep_s.any() or keep_w.any()):
         logger.info("No line correction is measured: the lines stay as listed.")
-        return ctx._replace(line_tables=None), config._replace(line_corrections=False)
+        return ctx._replace(line_tables=None)
     if keep_s.all() and keep_w.all():
-        return ctx, config
-    return ctx._replace(line_tables=subset_lines(tables, keep_s, keep_w)), config
+        return ctx
+    return ctx._replace(line_tables=subset_lines(tables, keep_s, keep_w))
 
 
 class LineInfo(NamedTuple):
     """What a fit measures of its line corrections: the linearised retrieval about the
     best fit, every other free parameter retrieved jointly (for a night, from its middle
-    exposure). A site the fit pins has no entries."""
+    exposure). A site the fit pins has no entries; the prior σ of every correction is
+    that of ``context.line_tables``."""
     strength_sigma: np.ndarray          # (n_s,) retrieval σ of ln(S / S_list)
-    strength_sigma_prior: np.ndarray    # (n_s,) its prior σ
     width_sigma: np.ndarray             # (n_w,) retrieval σ of ln(γ / γ_list)
-    width_sigma_prior: np.ndarray
     shift_sigma: np.ndarray             # (n_w,) retrieval σ of the line shift (km/s)
-    shift_sigma_prior: np.ndarray
 
 
-def line_posterior(result) -> LineInfo:
+def line_posterior(result, information=None) -> LineInfo:
     """What a :class:`~enuma.inference.fit.FitResult` measures of its line corrections:
     the retrieval σ of each, ``√diag Ŝ`` with ``Ŝ = (Kᵀ S_y⁻¹ K + S_a⁻¹)⁻¹`` and ``K``
     re-evaluated at the best fit, every other free parameter retrieved jointly
     (:func:`~enuma.inference.profile_modes.profile_posterior` does the same for the
-    profiles)."""
-    ctx = result.context
+    profiles). ``information`` is
+    :func:`~enuma.inference.profile_modes.best_fit_information` of ``result``, when
+    already computed."""
     free = _free_sites(result)
     names = [name for name in LINE_SITES if name in free]
-    out = {name: (np.zeros(0), np.zeros(0)) for name in LINE_SITES}
+    out = {name: np.zeros(0) for name in LINE_SITES}
     if names:
-        state = _build_state_vector(ctx, result.config, free, result.dry_species)
-        p, c, e, m = _middle_exposure(result.params, ctx, result.config,
-                                      result.data.err, result.obs_mask)
-        KtSeK = _normal_equations(p, c, result.config, e, m, state.names)[0]
+        state, KtSeK = (information if information is not None
+                        else best_fit_information(result))
         for name in names:
             prior = np.diag(state.Sa_sqrt)[state.spans[name]]
             info = _site_information(KtSeK, state, name)
-            sigma = np.sqrt(np.diag(np.linalg.inv(info + np.diag(prior ** -2.0))))
-            out[name] = (sigma, prior)
-    return LineInfo(*out[_STRENGTH], *out[_WIDTH], *out[_SHIFT])
+            out[name] = np.sqrt(np.diag(np.linalg.inv(info + np.diag(prior ** -2.0))))
+    return LineInfo(out[_STRENGTH], out[_WIDTH], out[_SHIFT])
 
 
 def line_table(result) -> Dict[str, np.ndarray]:
