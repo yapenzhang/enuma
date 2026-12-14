@@ -5,6 +5,7 @@ from typing import Dict, Iterator, Optional, Sequence, Tuple
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.scipy.special import erf
 
 from enuma.constants import C_KMS, LSF_FWHM_TO_SIGMA, MATMUL_PRECISION, MMW_DRY_AIR, MMW_H2O
 from enuma.model.lines import line_optical_depth
@@ -20,6 +21,8 @@ __all__ = [
     "legendre_polyval",
     "wave_shift_prior",
     "resolution_prior",
+    "resolution_scatter_prior",
+    "order_ln_resolution",
     "resolving_power",
     "corrected_wave",
     "pixel_shift",
@@ -43,8 +46,9 @@ __all__ = [
 logger = logging.getLogger("enuma.model.forward")
 
 # ---------------------------------------------------------------------------
-# Instrument LSF: variable-width chunked convolution (Gaussian / Voigt kernel),
-# or a fixed user-supplied empirical kernel ("custom"; see ``apply_custom_lsf``).
+# Instrument LSF: variable-width chunked convolution (Gaussian, Voigt or top-hat
+# kernel), or a fixed user-supplied empirical kernel ("custom"; see
+# ``apply_custom_lsf``).
 # ---------------------------------------------------------------------------
 # OPACITY_GRID_R = 1e6
 
@@ -62,13 +66,33 @@ def _convolve_valid(x: jnp.ndarray, kernel: jnp.ndarray) -> jnp.ndarray:
     return jax.lax.fori_loop(0, k, tap, jnp.zeros(n, jnp.result_type(x, kernel)))
 
 
+def _tophat_fwhm(ratio):
+    """FWHM, in units of the Gaussian σ, of a top hat of full width ``ratio`` σ
+    convolved with that Gaussian.
+
+    In units of σ the profile is ``erf((x + a)/√2) − erf((x − a)/√2)``, with
+    ``a = ratio/2``. Its half maximum has no closed form, so four Newton steps solve
+    for it, starting from the root-sum-square of the two half widths; that reaches
+    machine precision for every ratio from 1e-3 up.
+    """
+    a = ratio / 2
+    half_peak = erf(a / np.sqrt(2))
+    v = jnp.sqrt(a ** 2 + (LSF_FWHM_TO_SIGMA / 2) ** 2)    # the half width at half maximum
+    for _ in range(4):
+        excess = erf((v + a) / np.sqrt(2)) - erf((v - a) / np.sqrt(2)) - half_peak
+        slope = np.sqrt(2 / np.pi) * (jnp.exp(-0.5 * (v + a) ** 2)
+                                      - jnp.exp(-0.5 * (v - a) ** 2))
+        v = v - excess / slope
+    return 2 * v
+
+
 @partial(jax.jit, static_argnames=("n_chunks", "kernel_width", "profile"))
 def apply_variable_lsf(model_flux: jnp.ndarray,
                        sigma_pix: jnp.ndarray,
                        n_chunks: int,
                        kernel_width: int,
                        profile: str,
-                       voigt_gamma_ratio: float) -> jnp.ndarray:
+                       shape_ratio: float) -> jnp.ndarray:
     """Variable-width instrument LSF via chunk-wise constant-kernel convolution.
 
     Splits the input into `n_chunks` contiguous segments and convolves each
@@ -77,15 +101,17 @@ def apply_variable_lsf(model_flux: jnp.ndarray,
     Args:
         model_flux: (n,) flux on the high-res model grid.
         sigma_pix:  (n,) LSF width at each sample as a Gaussian sigma in pixels,
-            i.e. FWHM / 2.355. A Voigt profile keeps this FWHM: its Gaussian core
-            narrows as the Lorentzian part grows.
+            i.e. FWHM / 2.355. A Voigt or top-hat profile keeps this FWHM: its
+            Gaussian core narrows as the Lorentzian wings or the top hat grow.
         n_chunks: number of constant-width chunks per order (static). Increase for
             steeper width gradients; 20 suits ≤10 % width variation across the
             input (``FitConfig.lsf_n_chunks``).
         kernel_width: odd integer, total kernel extent in pixels.
-        profile: "gaussian" or "voigt" (static).
-        voigt_gamma_ratio: Lorentzian HWHM / Gaussian core sigma for the Voigt
-            profile. Ignored for Gaussian.
+        profile: "gaussian", "voigt" or "tophat" (static).
+        shape_ratio: the shape of the profile at a given FWHM. For the Voigt, the
+            Lorentzian HWHM over the Gaussian core sigma; for the top hat, its full
+            width over the sigma of the Gaussian it is convolved with. Ignored for
+            the Gaussian.
 
     Returns:
         Convolved flux, same shape as `model_flux`.
@@ -113,13 +139,21 @@ def apply_variable_lsf(model_flux: jnp.ndarray,
         # gamma = ratio * s give FWHM = s * (1.0692 ratio + sqrt(0.8664 ratio^2 +
         # 2.355^2)). Otherwise wider wings would also widen the core, and the fit
         # could not trade the ratio against R.
-        ratio = voigt_gamma_ratio
+        ratio = shape_ratio
         core = safe_s * LSF_FWHM_TO_SIGMA / (
             1.0692 * ratio + jnp.sqrt(0.8664 * ratio ** 2 + LSF_FWHM_TO_SIGMA ** 2))
         gamma = jnp.maximum(ratio * core, 1e-8)
         kernels = voigt_profile(x[None, :], core, gamma)
+    elif profile == "tophat":
+        # A top hat convolved with a Gaussian
+        ratio = jnp.maximum(shape_ratio, 1e-3)
+        core = safe_s * LSF_FWHM_TO_SIGMA / _tophat_fwhm(ratio)
+        half = 0.5 * ratio * core
+        kernels = (erf((x[None, :] + half) / (np.sqrt(2) * core))
+                   - erf((x[None, :] - half) / (np.sqrt(2) * core)))
     else:
-        raise ValueError(f"apply_variable_lsf takes profile 'gaussian' or 'voigt'; got {profile!r}.")
+        raise ValueError(f"apply_variable_lsf takes profile 'gaussian', 'voigt' or "
+                         f"'tophat'; got {profile!r}.")
     kernels = kernels / jnp.sum(kernels, axis=1, keepdims=True)
 
     def conv(start, kernel):
@@ -174,7 +208,7 @@ def legendre_polyval(coeffs, x):
     return out
 
 
-# The resolving power the log-resolution polynomial is relative to: R = 1e5 exp(L(x)).
+# The unit of the log-resolution model: R = 1e5 exp(order_ln_resolution).
 _R_UNIT = 1e5
 
 
@@ -185,21 +219,44 @@ def wave_shift_prior(config: ModelConfig) -> Tuple[np.ndarray, np.ndarray]:
     return config.priors.wave_shift.coefficients(config.n_wave_coeffs)
 
 
-def resolution_prior(config: ModelConfig) -> Tuple[np.ndarray, np.ndarray]:
-    """Prior mean and σ of the log-resolution coefficients, constant term first, from
-    ``config.priors.resolution``: the constant term about ``ln(R / 1e5)``, with R the
-    prior median, the λ-dependent terms about 0. NumPy constants, so that building them
-    compiles nothing."""
+def resolution_prior(config: ModelConfig) -> Tuple[float, float]:
+    """Prior mean and σ of ``ModelParameters.resolution_level``, ln(R₀ / 1e5), from
+    ``config.priors.resolution``: about the log of its median over 1e5. A configuration
+    saved before the instrument's model may give one width per degree; the level's is
+    the first."""
     prior = config.priors.resolution
-    loc, scale = prior.coefficients(config.n_resolution_coeffs)
-    loc[0] = np.log(prior.median / _R_UNIT)
-    return loc, scale
+    return float(np.log(prior.median / _R_UNIT)), float(np.ravel(prior.sigma)[0])
 
 
-def resolving_power(res_coeffs, x):
-    """The resolving power R at the intra-order coordinate ``x`` in [-1, 1], from the
-    log-resolution coefficients ``res_coeffs`` (``ModelParameters.resolution_coeffs``)."""
-    return _R_UNIT * jnp.exp(legendre_polyval(res_coeffs, x))
+def resolution_scatter_prior(config: ModelConfig) -> Tuple[np.ndarray, np.ndarray]:
+    """Prior mean and σ of each order's departure from the instrument's log-resolution
+    model (``ModelParameters.resolution_coeffs``), constant term first: about 0, with
+    the widths of ``config.priors.resolution_scatter``."""
+    n = config.n_resolution_coeffs
+    return np.zeros(n), config.priors.resolution_scatter_widths(n)
+
+
+def order_ln_resolution(params: ModelParameters, ctx: ModelContext):
+    """ln(R / 1e5) on every order's model chunk, ``([N,] O, order_size)``.
+
+    The instrument's model, ``level + κ (D − D_ref) + b P₂(x)``, with
+    ``D = ln(λ / (dλ/dpix))`` of the order's pixels (``ctx.res_disp``), its reference
+    D_ref (``ctx.res_ref[1]``) and the order's own coordinate x (``ctx.res_x``); plus
+    the order's departure, the Legendre series ``params.resolution_coeffs`` in x. κ is
+    ``params.resolution_dispersion``, b ``params.resolution_curvature``, the level
+    ``params.resolution_level``.
+    """
+    level = jnp.asarray(params.resolution_level)[..., None, None]
+    model = (level + params.resolution_dispersion * (ctx.res_disp - ctx.res_ref[1])
+             + params.resolution_curvature * 0.5 * (3.0 * ctx.res_x ** 2 - 1.0))
+    coeffs = jnp.moveaxis(jnp.asarray(params.resolution_coeffs), -1, 0)[..., None]
+    return model + legendre_polyval(coeffs, ctx.res_x)
+
+
+def resolving_power(params: ModelParameters, ctx: ModelContext):
+    """The resolving power R on every order's model chunk, ``([N,] O, order_size)``
+    (:func:`order_ln_resolution`)."""
+    return _R_UNIT * jnp.exp(order_ln_resolution(params, ctx))
 
 
 def corrected_wave(params: ModelParameters, ctx: ModelContext) -> np.ndarray:
@@ -277,47 +334,52 @@ def integrated_water_vapour(ctx: ModelContext, params: ModelParameters) -> float
     return _iwv_mm(np.asarray(gas_mixing["h2o"]), np.asarray(ctx.p_ref_boundaries))
 
 
+def _spline_weights(nodes: jnp.ndarray, spline: jnp.ndarray, x: jnp.ndarray) -> jnp.ndarray:
+    """The weights ``(len(x), n)`` of the ``n`` nodes in a cubic spline through them, at
+    ``x`` clipped to the nodes: each node's weight is a cubic in the distance from the
+    node below ``x``, of coefficients ``spline[:, i]``
+    (:class:`~enuma.model.opacity.MeshSplines`)."""
+    x = jnp.clip(x, nodes[0], nodes[-1])
+    i = jnp.clip(jnp.searchsorted(nodes, x, side="right") - 1, 0, nodes.shape[0] - 2)
+    dx = (x - nodes[i])[:, None]
+    c3, c2, c1, c0 = spline[:, i]                               # each (len(x), n)
+    return ((c3 * dx + c2) * dx + c1) * dx + c0
+
+
 def _mesh_weights(ctx: ModelContext, p_centers: jnp.ndarray, t_centers: jnp.ndarray
-                  ) -> Tuple[MeshPosition, jnp.ndarray]:
-    """Where every layer sits in the (P, T) mesh of the opacity grids: the four nodes
-    about it (:class:`~enuma.model.opacity.MeshPosition`), and their bilinear weights
-    ``(4, n_layers)``, linear in (log P, T) (or (P, log T); see the commented-out
-    weights)."""
+                  ) -> Tuple[MeshPosition, Tuple[jnp.ndarray, jnp.ndarray]]:
+    """Where every layer sits in the (P, T) mesh of the opacity grids, and the weights of
+    the mesh's nodes in its cross sections.
+
+    The cross sections are interpolated with not-a-knot cubic splines in log P and in T
+    (:func:`~enuma.model.opacity.mesh_splines`): a layer's cross section is the sum of
+    ``w_P[iP] · w_T[iT] · σ[iP, iT]`` over the nodes, with the weights ``w_P``
+    ``(n_layers, n_P)`` and ``w_T`` ``(n_layers, n_T)`` returned. The position, the four
+    nodes about each layer (:class:`~enuma.model.opacity.MeshPosition`), places the
+    layers for the line corrections (:func:`enuma.model.lines.line_optical_depth`).
+    """
     log_p_nodes, t_nodes = ctx.opacity_mesh
     n_P, n_T = log_p_nodes.shape[0], t_nodes.shape[0]
+    log_p = jnp.clip(jnp.log10(p_centers), log_p_nodes[0], log_p_nodes[-1])
+    weights = (_spline_weights(log_p_nodes, ctx.opacity_splines.log_p, log_p),
+               _spline_weights(t_nodes, ctx.opacity_splines.t, t_centers))
 
     # Pressure nodes may be non-uniform (searched); temperature nodes are uniform.
-    log_p = jnp.clip(jnp.log10(p_centers), log_p_nodes[0], log_p_nodes[-1])
     idx_P = jnp.clip(jnp.searchsorted(log_p_nodes, log_p, side="right") - 1, 0, n_P - 2)
     coord_T = jnp.clip((t_centers - t_nodes[0]) / (t_nodes[1] - t_nodes[0]), 0.0, n_T - 1.0)
     idx_T = jnp.minimum(jnp.floor(coord_T).astype(jnp.int32), n_T - 2)
-
-    # Weights linear in (logP, T).
     frac_P = (log_p - log_p_nodes[idx_P]) / (log_p_nodes[idx_P + 1] - log_p_nodes[idx_P])
-    frac_T = coord_T - idx_T
-
-    # # Weights linear in (P, log T): swap in for the two lines above.
-    # p_nodes = 10.0 ** log_p_nodes
-    # frac_P = (10.0 ** log_p - p_nodes[idx_P]) / (p_nodes[idx_P + 1] - p_nodes[idx_P])
-    # t_clip = grid_info.T_min + coord_T * grid_info.T_step
-    # t_lo = grid_info.T_min + idx_T * grid_info.T_step
-    # frac_T = jnp.log(t_clip / t_lo) / jnp.log((t_lo + grid_info.T_step) / t_lo)
-
     corner_idx = jnp.array([
         idx_P * n_T + idx_T, idx_P * n_T + idx_T + 1,
         (idx_P + 1) * n_T + idx_T, (idx_P + 1) * n_T + idx_T + 1,
     ])
-    corner_weights = jnp.array([
-        (1 - frac_P) * (1 - frac_T), (1 - frac_P) * frac_T,
-        frac_P * (1 - frac_T), frac_P * frac_T,
-    ])  # (4, n_layers)
     position = MeshPosition(corner_idx, frac_P, t_nodes[idx_T], t_nodes[idx_T + 1])
-    return position, corner_weights
+    return position, weights
 
 
 def _optical_depth(ctx: ModelContext, params: ModelParameters,
                    config: ModelConfig) -> jnp.ndarray:
-    """Telluric transmission on the model grid: bilinear (logP, T) interpolation
+    """Telluric transmission on the model grid: cubic-spline (log P, T) interpolation
     (:func:`_mesh_weights`) of each species' opacity into the optical depth, then
     ``exp(-tau·airmass)``.
 
@@ -332,9 +394,14 @@ def _optical_depth(ctx: ModelContext, params: ModelParameters,
     ``ObsMetaData.wind_los_kms`` for the wind profile and projection).
     """
     p_centers, t_centers, n_col_air, gas_mixing = get_layer_properties(ctx, params)
-    position, corner_weights = _mesh_weights(ctx, p_centers, t_centers)
+    position, (w_p, w_t) = _mesh_weights(ctx, p_centers, t_centers)
     grid0 = ctx.opacity_grids[next(iter(ctx.opacity_grids))]
     n_PT = grid0.shape[0] * grid0.shape[1]
+
+    def on_nodes(column):
+        """A column per layer spread over the (P, T) nodes by the layers' weights,
+        ``(n_PT,)`` in the nodes' order of the grids, ``iP·n_T + iT``."""
+        return jnp.einsum("l,lp,lt->pt", column, w_p, w_t).reshape(n_PT)
 
     # The contraction runs in the grids' float32: each weighted column is rounded to
     # float32 and the optical depth summed over the species in float32, then cast once.
@@ -348,14 +415,13 @@ def _optical_depth(ctx: ModelContext, params: ModelParameters,
     for species, grid_values in ctx.opacity_grids.items():
         col_density = gas_mixing[species] * n_col_air                       # (n_layers,)
         grid_flat = grid_values.reshape(n_PT, -1)
-        weighted_col = jnp.zeros(n_PT).at[position.corners].add(corner_weights * col_density)
+        weighted_col = on_nodes(col_density)
         tau32 += jnp.matmul(weighted_col.astype(grid_flat.dtype), grid_flat,
                             precision=MATMUL_PRECISION)
         columns[species] = col_density
         weighted_cols[species] = weighted_col
         if config.wind_enabled:
-            weighted_col_wind = jnp.zeros(n_PT).at[position.corners].add(
-                corner_weights * (col_density * ctx.wind_v_los))
+            weighted_col_wind = on_nodes(col_density * ctx.wind_v_los)
             tau32_wind += jnp.matmul(weighted_col_wind.astype(grid_flat.dtype), grid_flat,
                                      precision=MATMUL_PRECISION)
     total_tau = tau32.astype(ctx.model_wave.dtype)
@@ -378,14 +444,16 @@ def _optical_depth(ctx: ModelContext, params: ModelParameters,
     return jnp.exp(-total_tau * ctx.airmass)
 
 
-def _process_order(wave_coeffs, res_coeffs, pixel_dwave, start_idx, obs_wave_norm, m_off,
-                   obs_off, *, y_trans, x_pix, config, lsf_kernel, voigt_gamma_ratio, dv_kms):
+def _process_order(wave_coeffs, ln_res, pixel_dwave, start_idx, obs_wave_norm, m_off,
+                   obs_off, *, y_trans, config, lsf_kernel, shape_ratio, dv_kms):
     """Resample one order's slice of the model transmission onto the observed grid.
 
     LSF-convolution, wave-solution shift, and flux-conserving resample. The continuum
     is applied separately (see ``forward_model``). ``forward_model`` vmaps this over
-    orders. The model grid is uniform in ln λ, ``dv_kms`` a step, so the LSF's σ in
-    model samples is ``c / (dv_kms · R)`` over the FWHM-to-σ factor.
+    orders. ``ln_res`` is ln(R / 1e5) on the order's model chunk
+    (:func:`order_ln_resolution`). The model grid is uniform in ln λ, ``dv_kms`` a
+    step, so the LSF's σ in model samples is ``c / (dv_kms · R)`` over the FWHM-to-σ
+    factor.
     """
     m_flux = jax.lax.dynamic_slice(y_trans, (start_idx,), (config.order_size,))
 
@@ -393,7 +461,7 @@ def _process_order(wave_coeffs, res_coeffs, pixel_dwave, start_idx, obs_wave_nor
         # Fixed empirical kernel (shared across orders); the fitted R(λ) is unused.
         conv_flux = apply_custom_lsf(m_flux, lsf_kernel)
     else:
-        R = resolving_power(res_coeffs, x_pix)
+        R = _R_UNIT * jnp.exp(ln_res)
         sigma_pix = (
             C_KMS / (LSF_FWHM_TO_SIGMA * dv_kms) / R
             # * jnp.sqrt(1.0 / R ** 2 - 1.0 / OPACITY_GRID_R ** 2)
@@ -403,7 +471,7 @@ def _process_order(wave_coeffs, res_coeffs, pixel_dwave, start_idx, obs_wave_nor
             n_chunks=config.lsf_n_chunks,
             kernel_width=config.lsf_kernel_width,
             profile=config.lsf_profile,
-            voigt_gamma_ratio=voigt_gamma_ratio,
+            shape_ratio=shape_ratio,
         )
 
     # Wave solution: shift the observed grid (in offset space) by the pixel polynomial.
@@ -454,13 +522,15 @@ def _transmission(params: ModelParameters, ctx: ModelContext,
         )
         y_trans = y_trans * stellar
 
-    x_pix = jnp.linspace(-1.0, 1.0, config.order_size)
-    process = partial(_process_order, y_trans=y_trans, x_pix=x_pix, config=config,
-                      lsf_kernel=ctx.lsf_kernel,
-                      voigt_gamma_ratio=jnp.exp(params.ln_lsf_gamma_ratio),
+    # The shape of the LSF: the Voigt's gamma over sigma, or the top hat's width over
+    # sigma.
+    ln_ratio = (params.ln_lsf_tophat_ratio if config.lsf_profile == "tophat"
+                else params.ln_lsf_gamma_ratio)
+    process = partial(_process_order, y_trans=y_trans, config=config,
+                      lsf_kernel=ctx.lsf_kernel, shape_ratio=jnp.exp(ln_ratio),
                       dv_kms=ctx.model_dv_kms)
     return jax.vmap(process)(
-        params.wave_coeffs, params.resolution_coeffs, ctx.obs_d_wave, ctx.order_start_idx,
+        params.wave_coeffs, order_ln_resolution(params, ctx), ctx.obs_d_wave, ctx.order_start_idx,
         ctx.obs_wave_norm, ctx.model_wave_off, ctx.obs_wave_off,
     )
 
@@ -494,7 +564,7 @@ def continuum_flux(params: ModelParameters, ctx: ModelContext) -> jnp.ndarray:
 # exposure (rv_systemic / ln_vsini are always shared), and the context's per-exposure
 # geometry (wind_v_los only with winds).
 _EXPOSURE_PARAMS = ("t_latent", "h2o_latent", "continuum_coeffs", "wave_coeffs",
-                    "resolution_coeffs", "dry_vmr_scalars")
+                    "resolution_coeffs", "resolution_level", "dry_vmr_scalars")
 _EXPOSURE_CTX = ("airmass", "baryrv", "wind_v_los")
 
 

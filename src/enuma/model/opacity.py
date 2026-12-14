@@ -11,11 +11,14 @@ import jax.numpy as jnp
 import numpy as np
 from h5py import h5z
 from jax import device_put
+from scipy.interpolate import CubicSpline
 
 from enuma._paths import ENV_VAR, data_root
 
 __all__ = [
     "OpacityGridInfo",
+    "MeshSplines",
+    "mesh_splines",
     "MeshPosition",
     "opacity_path",
     "load_pyrox_opacity",
@@ -34,6 +37,27 @@ class OpacityGridInfo(NamedTuple):
     """
     logP_nodes: np.ndarray   # (N_P,) ascending log10 P [dyne/cm^2]
     T_nodes: np.ndarray      # (N_T,) ascending, uniformly spaced T [K]
+
+
+class MeshSplines(NamedTuple):
+    """The not-a-knot cubic splines through the nodes of the (P, T) mesh, in log P and in
+    T, that interpolate the cross sections between the nodes (:func:`mesh_splines`).
+
+    A spline is linear in the values at the nodes, so it is held as the weight of every
+    node: ``c[m, i, j]`` is the coefficient of power ``3 - m`` of the distance from node
+    ``i``, in node ``j``'s weight between nodes ``i`` and ``i + 1`` (the coefficients of
+    :class:`scipy.interpolate.PPoly`).
+    """
+    log_p: np.ndarray        # (4, N_P - 1, N_P) in log10 P
+    t: np.ndarray            # (4, N_T - 1, N_T) in T
+
+
+def mesh_splines(mesh: OpacityGridInfo) -> MeshSplines:
+    """The splines of the (P, T) ``mesh`` (:class:`MeshSplines`): the spline through the
+    identity, one column per node, is each node's weight."""
+    def weights(nodes):
+        return CubicSpline(nodes, np.eye(nodes.size), bc_type="not-a-knot").c
+    return MeshSplines(weights(mesh.logP_nodes), weights(mesh.T_nodes))
 
 
 class MeshPosition(NamedTuple):

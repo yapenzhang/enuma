@@ -87,12 +87,12 @@ Radiative transfer
 Line-by-line transmission
 -------------------------
 
-For each species, the absorption cross-section of each layer is interpolated
-bilinearly in (log pressure, temperature) from precomputed opacity grids.
-The opacity tables of a dozen major species have been precomputed using 
-`pyROX <https://github.com/samderegt/pyROX>`_ at a resolution of R = 10\ :sup:`6` 
-from a custom line list curated by Geoffrey Toon, and is available for 
-download (see :ref:`data`). 
+For each species, the absorption cross-section of each layer is interpolated from
+precomputed opacity grids with cubic splines in log pressure and in temperature.
+The opacity tables of a dozen major species have been precomputed using
+`pyROX <https://github.com/samderegt/pyROX>`_ at a resolution of R = 10\ :sup:`6`
+from a custom line list curated by Geoffrey Toon (JPL), and is available for
+download (see :ref:`data`).
 
 The optical depth ``τ`` sums cross-section × VMR × air column over all layers 
 and species, and then the transmission is ``T = exp(-τ * airmass)``.
@@ -212,18 +212,28 @@ Line-spread function
 --------------------
 
 The high-resolution spectrum of each order is convolved with the instrument
-line-spread function (LSF). Its width follows from a resolving power that may vary
-across the order, ``R(x) = 10^5 · exp(L(x))``, with ``L(x)`` a Legendre series in 
-``x`` from −1 to 1 across the order and
-``n_resolution_coeffs`` coefficients (1 gives a constant R; 2 lets R vary 
-linearly across the order). 
+line-spread function (LSF), of FWHM λ / R. The observed wavelengths give the resolving
+power of one pixel, :math:`R_\mathrm{pix} = \lambda / (d\lambda/d\mathrm{pix})`: an LSF
+s pixels wide has R = R\ :sub:`pix` / s. The instrument's model lets that width change
+across the spectrum, and each order adds its own departure:
 
-The prior ``priors.resolution`` is a LogNormal about a median R, 100 000 by default,
-with a width per Legendre degree of ln R: ``(0.5, 0.1)`` by default, 0.5 for the
-order's mean ln R and 0.1 for each higher degree, so the mean R of an order lies within
-``exp(±0.5) ≈ 0.61–1.65`` times the median at 1σ; set the median close to the instrument's
-resolving power, e.g. ``Priors(resolution=LogNormal(60_000))``.
-Three LSF shapes are available through ``lsf_profile``:
+.. math::
+
+   R = R_0 \left(\frac{R_\mathrm{pix}}{\bar R_\mathrm{pix}}\right)^{\kappa}
+       e^{\,b\,P_2(x)}\; e^{\,c_{0,o} + c_{1,o}\,x},
+
+with x from −1 to 1 across the order. In logs, with :math:`D = \ln R_\mathrm{pix}`,
+:math:`\ln R = \ln R_0 + \kappa\,(D - D_\mathrm{ref}) + b\,P_2(x) + c_{0,o} + c_{1,o}\,x`.
+
+* R₀ is the instrument's R at :math:`\bar R_\mathrm{pix} = e^{D_\mathrm{ref}}`, D\ :sub:`ref`
+  the mean of D over the observed pixels: about its R in the middle of the spectrum.
+* κ is the share of ln R that follows the pixel's own resolving power. 
+* b, the coefficient of :math:`P_2(x) = (3x^2 - 1)/2`, is a curvature every order shares
+  beyond the dispersion's.
+* :math:`c_{0,o} + c_{1,o}\,x` is each order's departure, a Legendre series of
+  ``n_resolution_coeffs`` coefficients (2 by default, a factor and a slope).
+
+Four LSF shapes are available through ``lsf_profile``:
 
 ``"gaussian"`` (default)
     A Gaussian with FWHM = λ / R.
@@ -233,8 +243,15 @@ Three LSF shapes are available through ``lsf_profile``:
     of γ times its Gaussian core σ; the core narrows as γ grows, so γ changes
     the shape of the profile but not its width. The ratio γ, one for all orders,
     is fitted together with R as ln γ, so it stays positive, with the LogNormal
-    prior ``priors.lsf_gamma_ratio`` (median 0.1 and σ = 1.5 in ln γ by default:
-    γ within a factor e^1.5 ≈ 4.5 of 0.1).
+    prior ``priors.lsf_gamma_ratio``.
+
+``"tophat"``
+    A top hat convolved with a Gaussian. It suits a slit
+    spectrograph used without adaptive optics, where the star's seeing disc is
+    wider than the slit. The full width of the top hat over the σ of the Gaussian,
+    one ratio for all orders. The
+    Gaussian narrows as the top hat widens, so the FWHM stays λ / R. The ratio is
+    fitted with R as its log, with the LogNormal prior ``priors.lsf_tophat_ratio``. 
 
 ``"custom"``
     An empirical LSF measured for the instrument by passing the text file 
@@ -283,10 +300,34 @@ The PHOENIX-NewEra spectra are fetched automatically from the
 `NewEra archive <https://www.fdr.uni-hamburg.de/record/16738/>`_ and cached.
 The template is rotationally broadened and shifted by the systemic plus barycentric velocity. 
 
+.. The rotation kernel is the Gray (2005) profile with linear limb darkening
+.. (``stellar_epsilon``), integrated over the linear-interpolation hat of each model pixel
+.. rather than sampled at the pixel centres: the model then changes smoothly with vsini,
+.. at the cost of an extra broadening of variance :math:`\Delta v^2/6` for model pixels
+.. :math:`\Delta v` wide, :math:`(0.12\ \mathrm{km\,s^{-1}})^2` for the 0.3 km/s pixels.
+..
+.. The shift moves the template by a whole number of model pixels plus a fraction
+.. :math:`f` of one. The fraction multiplies the template's Fourier transform by a phase
+.. ramp, in the FFT that applies the rotation kernel, which moves the smooth spectrum
+.. through the samples without blurring it. Linear interpolation between neighbouring
+.. pixels, used before, blurred it by a variance :math:`f(1-f)\,\Delta v^2`, up to
+.. :math:`(0.15\ \mathrm{km\,s^{-1}})^2`, and the fitted vsini absorbed the blur. It
+.. also made the model's slope in the RV jump at every whole pixel. When the template
+.. did not match the star, the jumps pulled the fitted RV away from whole pixels. Both
+.. errors depended on :math:`f`, and so on the RV itself.
+
 The physical stellar models are the dominant source of uncertainty in spectral fitting, 
-especially for late-type stars in the near-infrared. Given time-series observations, 
-the fit can optionally learn the stellar spectrum from the data with ``stellar_model="gp"``, 
-see :ref:`stellar-learned`.
+especially for late-type stars in the near-infrared. 
+The fit counts this error as noise: it adds to the noise σ of every pixel, in
+quadrature, ``stellar_template_error`` (1 by default) times the change
+:math:`|\mathbf{F} - \mathbf{F}_0|` the template makes to the model there,
+:math:`\mathbf{F}_0` being the model without the star, both taken at the start of the
+fit. 
+``stellar_template_error=0`` weighs the template as exact. Given time-series observations, 
+the fit can optionally learn the stellar spectrum from the data with ``stellar_model="gp"``,
+under development.
+
+.. see :ref:`stellar-learned`.
 
 
 
@@ -322,7 +363,8 @@ Levenberg-Marquardt steps of optimal estimation (Rodgers 2000, eq. 5.36):
 
 with :math:`\mathbf{y}` the observed spectra, :math:`\mathbf{F}` the forward model,
 :math:`\mathbf{x}_a` the a priori state, :math:`\mathbf{S}_a` the a priori covariance, 
-and :math:`\mathbf{S}_\epsilon` the noise covariance.
+and :math:`\mathbf{S}_\epsilon` the noise covariance: diagonal, the variance of each
+pixel's flux plus the stellar template's error (when NewEra template enabled).
 The Jacobian :math:`\mathbf{K}_i` is recomputed after every step along the fit's
 parameters: the profile mode amplitudes, the VMRs, the LSF, the wavelength solution,
 the continuum, the stellar RV and ln vsini, and the line corrections.

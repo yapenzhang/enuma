@@ -351,12 +351,13 @@ def plot_instrument_diagnostics(
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 8), sharex=True)
 
     pixels = np.arange(n_pixels_obs)
-    x_pix_model = np.linspace(-1.0, 1.0, config.order_size)
     model_wave_np = jax.device_get(context.model_wave)
     obs_wave_np = corrected_wave(optimized_params, context)
     order_start_idx = jax.device_get(context.order_start_idx)
     wave_coeffs = np.asarray(optimized_params.wave_coeffs)
-    res_coeffs = np.asarray(optimized_params.resolution_coeffs)
+    # R on every order's model chunk; the mean over exposures when fitted per exposure.
+    R_chunks = np.asarray(resolving_power(optimized_params, context))
+    R_chunks = R_chunks.reshape((-1,) + R_chunks.shape[-2:]).mean(axis=0)
 
     for i in range(n_orders):
         # Wavelength shift: w_coeffs are already in pixel units (see
@@ -366,8 +367,7 @@ def plot_instrument_diagnostics(
         pixel_shift = legendre_polyval(w_coeffs, obs_wn)
 
         # Spectral resolution R, mapped from the model grid onto observed pixels.
-        r_coeffs = res_coeffs[i]
-        R_model = np.asarray(resolving_power(r_coeffs, x_pix_model))
+        R_model = R_chunks[i]
         start_idx = int(order_start_idx[i])
         m_wave = model_wave_np[start_idx: start_idx + config.order_size]
         R_obs = np.interp(obs_wave_np[i], m_wave, R_model)

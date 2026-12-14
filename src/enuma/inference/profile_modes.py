@@ -559,7 +559,7 @@ def best_fit_information(result) -> Tuple[_StateVector, np.ndarray]:
     state = _build_state_vector(result.context, result.config, _free_sites(result),
                                 result.fit_config.dry_species)
     p, c, e, m = _middle_exposure(result.params, result.context, result.config,
-                                  result.data.err, result.obs_mask)
+                                  result.likelihood_err, result.obs_mask)
     return state, _normal_equations(p, c, result.config, e, m, state.names)
 
 

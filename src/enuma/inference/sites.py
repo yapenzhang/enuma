@@ -12,7 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from enuma.config import FitConfig
-from enuma.model.forward import resolution_prior, wave_shift_prior
+from enuma.model.forward import resolution_prior, resolution_scatter_prior, wave_shift_prior
 from enuma.state import (
     DRY_PREFIX,
     ModelConfig,
@@ -99,13 +99,40 @@ _H2O_LATENT = Param(
     prior=lambda c, cfg: (0.0, 1.0),
     is_free=lambda f: "h2o" in resolve_fit_species(f),
 )
+# The resolving power of every order (forward.order_ln_resolution): the instrument's
+# model, ln R = level + κ (D − D_ref) + b P₂(x) with D = ln(λ / (dλ/dpix)) from the
+# wavelength grid, plus the order's departure, a Legendre series across it. The level
+# (priors.resolution, how well the instrument's R is known), κ
+# (priors.resolution_dispersion) and b (priors.resolution_curvature) are the
+# instrument's; the departures (priors.resolution_scatter) let the orders differ. A
+# custom LSF kernel is applied as measured: R(λ) does not enter the model.
+_RESOLUTION_LEVEL = Param(
+    "resolution_level",
+    shape=lambda c, cfg: cfg.lead("resolution_level"),
+    prior=lambda c, cfg: resolution_prior(cfg),
+    is_free=lambda f: f.fit_resolution and f.lsf_profile != "custom",
+)
+_RESOLUTION_DISPERSION = Param(
+    "resolution_dispersion",
+    shape=lambda c, cfg: (),
+    prior=lambda c, cfg: _normal(cfg.priors.resolution_dispersion),
+    is_free=lambda f: (f.fit_resolution and f.fit_resolution_dispersion
+                       and f.lsf_profile != "custom"),
+)
+_RESOLUTION_CURVATURE = Param(
+    "resolution_curvature",
+    shape=lambda c, cfg: (),
+    prior=lambda c, cfg: _normal(cfg.priors.resolution_curvature),
+    is_free=lambda f: (f.fit_resolution and f.fit_resolution_curvature
+                       and f.lsf_profile != "custom"),
+)
 _RESOLUTION = Param(
     "resolution_coeffs",
     shape=lambda c, cfg: (cfg.lead("resolution_coeffs")
                           + (c.obs_wave.shape[0], cfg.n_resolution_coeffs)),
-    prior=lambda c, cfg: resolution_prior(cfg),
-    # A custom LSF kernel is applied as measured: R(λ) does not enter the model.
-    is_free=lambda f: f.fit_resolution and f.lsf_profile != "custom",
+    prior=lambda c, cfg: resolution_scatter_prior(cfg),
+    is_free=lambda f: (f.fit_resolution and f.fit_resolution_per_order
+                       and f.lsf_profile != "custom"),
     per_order=True,
 )
 # Lorentzian HWHM of the Voigt LSF over its Gaussian sigma: one instrument-wide
@@ -116,6 +143,15 @@ _LSF_GAMMA = Param(
     shape=lambda c, cfg: (),
     prior=lambda c, cfg: _normal(cfg.priors.lsf_gamma_ratio),
     is_free=lambda f: f.lsf_profile == "voigt" and f.fit_resolution,
+)
+# Full width of the top hat of the top-hat LSF over the sigma of its Gaussian: one
+# instrument-wide value, fitted with the resolution as its log, under the LogNormal
+# priors.lsf_tophat_ratio.
+_LSF_TOPHAT = Param(
+    "ln_lsf_tophat_ratio",
+    shape=lambda c, cfg: (),
+    prior=lambda c, cfg: _normal(cfg.priors.lsf_tophat_ratio),
+    is_free=lambda f: f.lsf_profile == "tophat" and f.fit_resolution,
 )
 _WAVE = Param(
     "wave_coeffs",
@@ -194,8 +230,9 @@ def iter_sites(dry_species: Tuple[str, ...]) -> Tuple[Param, ...]:
     """The full ordered site spec, with the dry-column family of ``dry_species``
     (``FitConfig.dry_species``) spliced in."""
     return (_T_LATENT, _H2O_LATENT, *(_dry_site(s) for s in dry_species),
-            _RESOLUTION, _LSF_GAMMA, _WAVE, _CONTINUUM, _RV_SYSTEMIC, _LN_VSINI,
-            _LINE_STRENGTH, _LINE_WIDTH, _LINE_SHIFT)
+            _RESOLUTION_LEVEL, _RESOLUTION_DISPERSION, _RESOLUTION_CURVATURE,
+            _RESOLUTION, _LSF_GAMMA, _LSF_TOPHAT, _WAVE, _CONTINUUM,
+            _RV_SYSTEMIC, _LN_VSINI, _LINE_STRENGTH, _LINE_WIDTH, _LINE_SHIFT)
 
 
 def registry(dry_species: Tuple[str, ...]) -> Dict[str, Param]:

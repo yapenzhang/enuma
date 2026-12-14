@@ -9,6 +9,7 @@ import urllib.error
 import urllib.request
 
 import h5py
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -183,53 +184,128 @@ def build_stellar_from_config(fc: FitConfig, model_wave):
 # Rotational broadening + RV shift (run time, differentiable)
 # ---------------------------------------------------------------------------
 
+@jax.custom_jvp
+def _disk_moment(u):
+    """``A(u)``, the second antiderivative of the uniform disk's profile ``2√(1 − u²)``
+    (0 beyond ``|u| = 1``), even in ``u``: ``u arcsin u + √(1 − u²)(2 + u²)/3`` inside,
+    ``π|u|/2`` beyond, where the profile adds nothing."""
+    inside = jnp.abs(u) < 1.0
+    s = jnp.where(inside, u, 0.0)        # no NaN from arcsin or √ beyond the edge
+    a = s * jnp.arcsin(s) + jnp.sqrt(1.0 - s * s) * (2.0 + s * s) / 3.0
+    return jnp.where(inside, a, 0.5 * jnp.pi * jnp.abs(u))
+
+
+@_disk_moment.defjvp
+def _disk_moment_jvp(primals, tangents):
+    # A′(u) = u√(1 − u²) + arcsin u, ±π/2 beyond the edge. Autodiff of A itself would sum
+    # terms in ±1/√(1 − u²), which cancel badly as |u| → 1.
+    (u,), (du,) = primals, tangents
+    inside = jnp.abs(u) < 1.0
+    s = jnp.where(inside, u, 0.0)
+    slope = jnp.where(inside, s * jnp.sqrt(1.0 - s * s) + jnp.arcsin(s),
+                      0.5 * jnp.pi * jnp.sign(u))
+    return _disk_moment(u), slope * du
+
+
+def _limb_moment(u):
+    """``B(u)``, the second antiderivative of the limb-darkening term's profile
+    ``(π/2)(1 − u²)`` (0 beyond ``|u| = 1``), even in ``u``: ``(π/24) u²(6 − u²)``
+    inside, ``π|u|/3 − π/8`` beyond."""
+    return jnp.where(jnp.abs(u) < 1.0, (jnp.pi / 24.0) * u * u * (6.0 - u * u),
+                     jnp.pi * jnp.abs(u) / 3.0 - jnp.pi / 8.0)
+
+
 def rotational_kernel(vsini_kms, dv_kms, half_width: int, epsilon: float = 0.6):
     """Normalised Gray (2005) rotational broadening kernel on a velocity grid.
 
-    Sampled at fixed pixel offsets ``k·dv_kms`` over ``[-half_width, half_width]``
-    (``half_width`` static so the kernel shape is jit-friendly), zero outside
-    ``|Δv| < vsini``, then normalised to unit sum. 
+    The rotation profile with linear limb darkening ``ε``, in ``u = Δv / vsini``,
+    ``G(u) ∝ 2(1 − ε)√(1 − u²) + (πε/2)(1 − u²)`` for ``|u| < 1`` and 0 beyond, is
+    integrated against the linear-interpolation hat ``Λ(Δv / dv − k)`` of each pixel
+    offset ``k = −half_width … half_width`` (``half_width`` static so the kernel shape
+    is jit-friendly), then normalised to unit sum. This convolves the template, linearly
+    interpolated between pixels, with ``G`` exactly. With ``M = (1 − ε) A + ε B`` the
+    second antiderivative of ``G`` and ``u_k = k·dv / vsini``, tap ``k`` is proportional
+    to ``M(u_{k+1}) − 2 M(u_k) + M(u_{k−1})``.
+
+    The taps are twice continuously differentiable in vsini, so the model is as well, as
+    the Gauss–Newton steps of the fit assume. Sampling ``G`` at ``u_k`` instead would
+    switch taps ``±k`` on with an infinite slope as vsini passes ``k·dv``, since ``G``
+    grows like ``√(1 − u²)`` from its edges, and a fit could stop on such a vsini. The
+    hat broadens the profile by a variance of ``dv²/6`` (``(0.12 km/s)²`` on the
+    0.3 km/s pixels of the model grid), small next to the instrument profile. A fitted
+    vsini takes that broadening up and comes out low, by the same amount at every RV:
+    for a 6300 K star at R = 85,000, by 0.0075 km/s at vsini = 3.7 km/s and by
+    0.003 km/s at 7.1 km/s, roughly in inverse proportion to vsini. As
+    vsini → 0 the kernel tends to the central tap alone. Taps beyond
+    ``|k| = ⌈vsini / dv⌉`` are zero, so ``half_width`` must reach that for the whole
+    profile.
     """
-    k = jnp.arange(-half_width, half_width + 1)
-    x = (k * dv_kms) / jnp.maximum(vsini_kms, 1e-6)
-    one_minus_x2 = 1.0 - x * x
-    inside = one_minus_x2 > 0.0
-    safe = jnp.where(inside, one_minus_x2, 1.0)
-    g = 2.0 * (1.0 - epsilon) * jnp.sqrt(safe) + 0.5 * jnp.pi * epsilon * safe
-    g = jnp.where(inside, g, 0.0)
-    return g / jnp.sum(g)
+    k = jnp.arange(-half_width - 1, half_width + 2)
+    u = (k * dv_kms) / jnp.maximum(vsini_kms, 1e-6)
+    m = (1.0 - epsilon) * _disk_moment(u) + epsilon * _limb_moment(u)
+    taps = m[2:] - 2.0 * m[1:-1] + m[:-2]
+    return taps / jnp.sum(taps)
 
 
 def apply_stellar(template, dv_kms, rv_kms, vsini_kms,
                   half_width: int, epsilon: float = 0.6):
-    """Rotationally broaden and Doppler-shift stellar template.
+    """Rotationally broaden and Doppler-shift the stellar template.
 
-    The opacity grid is constant-resolution, i.e. uniform
-    in ``ln λ`` with a fixed step ``dv_kms / C_KMS`` per pixel, so the Doppler
-    shift is a single fractional-pixel shift shared by every pixel
+    The model grid is uniform in ``ln λ``, a step of ``dv_kms`` in velocity. So the
+    rotation is a convolution with :func:`rotational_kernel`, and the velocity
+    ``rv_kms`` moves every sample by the same ``s = c ln(1 + v/c) / dv_kms`` samples.
+    Both act on the depth below the continuum, ``template − 1``, zero-padded, through
+    one FFT of length ``N``:
+
+    * The rotation multiplies the depth's transform by the kernel's
+      (``half_width = 0``: no rotation).
+    * ``s`` splits into the nearest whole number of samples and a fraction ``s_frac``
+      (``|s_frac| ≤ ½``). The fraction multiplies the transform by
+      ``exp(−2πi k s_frac / N)``, which delays every sine wave the samples are made
+      of by ``s_frac`` samples; the whole number then moves the samples themselves.
+
+    The samples describe one smooth spectrum, the only one through them with no
+    detail finer than two samples, and the phase ramp shifts that spectrum exactly.
+    The NewEra template is that smooth: it is sampled natively at about 0.1 km/s and
+    its lines are several km/s wide, against the 0.3 km/s of the model grid. A learned
+    template (``half_width = 0``), straight lines between nodes two samples apart, is
+    shifted as the smooth spectrum through its samples.
+
+    Linear interpolation between the two neighbouring samples, the shift used before,
+    is exact only at whole samples. A fraction ``f`` of a sample past one, it made two
+    errors:
+
+    * It blurred the spectrum by a variance of ``f (1 − f) dv²``, up to
+      ``(0.15 km/s)²`` at ``f = ½``. A fitted vsini took up the blur. For a 6300 K
+      star at R = 85,000, vsini came out low by up to 0.005 km/s at 7.1 km/s and by up
+      to 0.011 km/s at 3.7 km/s.
+    * It moved the spectrum along a straight line from one whole-sample copy to the
+      next, not along the curve a real shift follows, so the model's slope in the RV
+      jumped at every whole sample. When the template did not match the star exactly,
+      the jumps pulled the fitted RV away from whole samples. On the GHOST spectrum the
+      pull reached 0.011 km/s (0.7σ).
+
+    Both errors depended on where the RV put the shift within a sample. The phase ramp
+    makes neither, and the model is smooth in the RV.
+
+    Beyond its ends the template is continuum, depth 0.
     """
     n = template.shape[0]
-    if half_width == 0:           # a one-tap kernel: the template as it is
-        broadened = template
-    else:
-        # mode="same" convolution of the depth below the continuum, by FFT: at the
-        # default width as fast as XLA's convolution, and fast in float64 as well.
-        kernel = rotational_kernel(vsini_kms, dv_kms, half_width, epsilon)
-        size = 1 << (n + kernel.shape[0] - 2).bit_length()     # power of two >= the full length
-        full = jnp.fft.irfft(jnp.fft.rfft(template - 1.0, size) * jnp.fft.rfft(kernel, size), size)
-        broadened = 1.0 + full[half_width:half_width + n]
-
-    # Net pixel shift on the log-uniform grid. Positive rv ⇒ redshift ⇒ each
-    # observed pixel samples a bluer (lower-index) source pixel.
+    # Net shift on the log-uniform grid. Positive rv ⇒ redshift ⇒ each sample takes the
+    # template from a bluer (lower-index) one.
     s = C_KMS * jnp.log1p(rv_kms / C_KMS) / dv_kms
-    s_floor = jnp.floor(s)
-    s_frac = s - s_floor                      
-    s_int = s_floor.astype(jnp.int32)
+    s_int = jnp.round(s)
+    s_frac = s - s_int                        # in [−½, ½]; s_int carries no gradient
 
-    idx = jnp.arange(n)
-    hi = idx - s_int                           # upper neighbour, weight (1 - s_frac)
-    lo = hi - 1                                # lower neighbour, weight s_frac
-    valid = (lo >= 0) & (hi <= n - 1)
-    flux = (s_frac * broadened[jnp.clip(lo, 0, n - 1)]
-            + (1.0 - s_frac) * broadened[jnp.clip(hi, 0, n - 1)])
-    return jnp.where(valid, flux, 1.0)
+    # The broadened depth is n + 2·half_width long; a power of two above that leaves
+    # zeros past it, into which the fraction of the shift moves it.
+    size = 1 << (n + 2 * half_width).bit_length()
+    k = jnp.arange(size // 2 + 1)
+    spectrum = jnp.fft.rfft(template - 1.0, size) * jnp.exp(-2j * jnp.pi * s_frac * k / size)
+    if half_width > 0:
+        kernel = rotational_kernel(vsini_kms, dv_kms, half_width, epsilon)
+        spectrum = spectrum * jnp.fft.rfft(kernel, size)
+    # Sample j + half_width of the broadened, partly shifted depth is template sample j.
+    full = jnp.fft.irfft(spectrum, size)
+    idx = jnp.arange(n) + half_width - s_int.astype(jnp.int32)
+    return 1.0 + jnp.take(full, idx, mode="fill", fill_value=0.0)

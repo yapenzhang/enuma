@@ -16,6 +16,7 @@ from enuma.config import FitConfig
 from enuma.io.data_loader import prepare_spectra
 from enuma.io.results import save_best_fit_spectrum, save_model_params
 from enuma.inference.sites import (
+    LINE_SITES,
     PER_ORDER_SITES,
     partition_sites,
     registry,
@@ -93,6 +94,11 @@ class FitResult(NamedTuple):
     #: (posterior σ per layer, averaging kernels, DOFS), a
     #: :class:`~enuma.inference.profile_modes.ProfileInfo`.
     profile_info: Optional[ProfileInfo] = None
+    #: The noise σ of every pixel in ``S_ε`` when it is not ``data.err``: ``data.err``
+    #: with the NewEra template's error added in quadrature
+    #: (``FitConfig.stellar_template_error``). ``None`` when the fit weighed the data
+    #: by ``data.err`` alone. :attr:`likelihood_err` gives either.
+    obs_err: Optional[np.ndarray] = None
     #: What the spectrum constrains of the line corrections about the best fit (the
     #: retrieval σ of each), a :class:`~enuma.inference.lines.LineInfo`; ``None``
     #: without line corrections. :func:`~enuma.inference.lines.line_table` lists the
@@ -110,6 +116,12 @@ class FitResult(NamedTuple):
         """Boolean pixel mask the likelihood used, :func:`likelihood_mask`: the data's
         mask with saturated pixels (``saturation_mask_threshold``) removed."""
         return likelihood_mask(self.data, self.fit_config)
+
+    @property
+    def likelihood_err(self) -> np.ndarray:
+        """The noise σ of every pixel the likelihood used, the diagonal of ``S_ε^½``:
+        :attr:`obs_err`, or ``data.err`` when the fit added nothing to it."""
+        return self.data.err if self.obs_err is None else self.obs_err
 
     @property
     def dry_species(self) -> Tuple[str, ...]:
@@ -162,11 +174,12 @@ class FitResult(NamedTuple):
 
     def reduced_chi2(self) -> Tuple[float, int, int]:
         """``(reduced chi-square, pixels, free parameters)`` of the best fit: the
-        chi-square over the pixels the likelihood used (``obs_mask``), divided by
-        the pixels minus the free parameters."""
+        chi-square over the pixels the likelihood used (``obs_mask``), with their noise
+        in ``S_ε`` (:attr:`likelihood_err`), divided by the pixels minus the free
+        parameters."""
         model = np.asarray(model_flux(self.params, self.context, self.config))
         mask = np.asarray(self.obs_mask, bool)
-        resid = (self.data.flux[mask] - model[mask]) / self.data.err[mask]
+        resid = (self.data.flux[mask] - model[mask]) / np.asarray(self.likelihood_err)[mask]
         chi2 = float(resid @ resid)
         n_pix = int(mask.sum())
         _, free = partition_sites(self.context, self.config, self.fit_config)
@@ -215,6 +228,74 @@ def _misfit(free: Dict[str, jnp.ndarray], fixed: Dict[str, jnp.ndarray],
         return 0.5 * jnp.sum(r * r)
 
     return jax.value_and_grad(misfit)(free)
+
+
+def _solve_continuum(sites: Dict[str, jnp.ndarray], context: ModelContext,
+                     config: ModelConfig, obs_flux, obs_err, obs_mask,
+                     dry_species: Tuple[str, ...]) -> jnp.ndarray:
+    """The continuum weights that best fit the data given the rest of ``sites``.
+
+    The model is ``c · g``, with ``g`` the model at unit continuum weights (a
+    continuum of 1: the B-splines sum to 1) and ``c`` the B-splines times the
+    weights, so every exposure and order is a small weighted linear least-squares
+    problem, solved under the weights' Normal prior. Returns the weights in the
+    shape of ``sites["continuum_coeffs"]``.
+    """
+    shape = np.shape(sites["continuum_coeffs"])
+    params = sites_to_params({**sites, "continuum_coeffs": jnp.ones(shape)})
+    model = model_flux(params, context, config)
+    basis = np.asarray(context.cont_bspline_matrix)       # (P, K)
+    model = np.asarray(model).reshape(-1, basis.shape[0])
+    mask = np.asarray(obs_mask, bool).reshape(model.shape)
+    flux = np.where(mask, np.asarray(obs_flux).reshape(model.shape), 0.0)
+    weight = np.where(mask, 1.0 / np.asarray(obs_err).reshape(model.shape) ** 2, 0.0)
+    mean, sd = registry(dry_species)["continuum_coeffs"].normal(context, config)
+    prec = np.broadcast_to(sd ** -2, shape).reshape(model.shape[0], -1)
+    mean = np.broadcast_to(mean, shape).reshape(prec.shape)
+    out = np.empty(prec.shape)
+    for r in range(model.shape[0]):
+        design = model[r][:, None] * basis
+        lhs = design.T @ (weight[r][:, None] * design) + np.diag(prec[r])
+        out[r] = np.linalg.solve(lhs, design.T @ (weight[r] * flux[r]) + prec[r] * mean[r])
+    return jnp.asarray(out.reshape(shape))
+
+
+def _template_error(context: ModelContext, config: ModelConfig, fit_config: FitConfig,
+                    obs_flux, obs_err, obs_mask,
+                    at: Optional[Dict[str, jnp.ndarray]] = None) -> jnp.ndarray:
+    """``obs_err`` with the NewEra template's error added in quadrature, the noise σ
+    of ``S_ε``: ``σ² + (f |F(x) − F₀(x)|)²``, with ``f`` the
+    ``fit_config.stellar_template_error``, ``F`` the model and ``F₀`` the model without
+    the star, so ``|F − F₀|`` is what the template changes in each pixel.
+
+    ``x`` is the start of the fit: every site at its default, those of ``at`` (the
+    sites a stage pins) at theirs, and the continuum fitted to the data. ``S_ε`` stays
+    one matrix through the fit, its stellar lines where the prior RV and vsini put
+    them; the fit refines those by much less than a line width. The line tables are
+    left out: at zero corrections they change ``F`` and ``F₀`` alike.
+    """
+    t_start = time.perf_counter()
+    context = context._replace(line_tables=None)
+    fixed, init = partition_sites(context, config, fit_config)
+    sites = {**fixed, **init,
+             **{k: v for k, v in (at or {}).items() if k not in LINE_SITES}}
+    if "continuum_coeffs" in init:
+        sites["continuum_coeffs"] = _solve_continuum(sites, context, config, obs_flux,
+                                                     obs_err, obs_mask,
+                                                     fit_config.dry_species)
+    params = sites_to_params(sites)
+    star = model_flux(params, context, config)
+    bare = model_flux(params, context, config._replace(stellar_enabled=False))
+    sigma = fit_config.stellar_template_error * jnp.abs(star - bare)
+    err = jnp.sqrt(obs_err ** 2 + sigma ** 2)
+    mask = np.asarray(obs_mask, bool)
+    ratio = np.asarray(sigma)[mask] / np.asarray(obs_err)[mask]
+    logger.info("Stellar template error, %g times what the template changes in each "
+                "pixel, added to the noise: above it in %.0f%% of the pixels, at most %.0f "
+                "times it (%.2f s).",
+                fit_config.stellar_template_error, 100.0 * np.mean(ratio > 1.0),
+                float(ratio.max(initial=0.0)), time.perf_counter() - t_start)
+    return err
 
 
 class FitProblem(NamedTuple):
@@ -272,12 +353,22 @@ class FitProblem(NamedTuple):
         context, config = setup_model(fit_config, data.wave, data.meta, n_exp=data.n_exp,
                                       opacities=opacities)
         t_setup = time.perf_counter()
+        # The NewEra template's error joins the noise before anything weighs the data;
+        # the learned template (template_rv) carries its own.
+        template_error = (template_rv is None and config.stellar_enabled
+                          and fit_config.stellar_template_error > 0)
         # Before the template mode below, whose template the solver supplies later.
         if profile_ctx is None:
+            if template_error:
+                obs_err = _template_error(context, config, fit_config, obs_flux, obs_err,
+                                          obs_mask)
             context = select_lines(context, config, obs_err, obs_mask, fit_config)
             context = fit_profile_modes(context, config, obs_err, obs_mask, fit_config)
         else:
             context = _with_bases(context, profile_ctx)
+            if template_error:
+                obs_err = _template_error(context, config, fit_config, obs_flux, obs_err,
+                                          obs_mask, at=pinned)
         t_modes = time.perf_counter()
         if template_rv is not None:
             # The RV pinned at template_rv, vsini at 0 (no rotation), as the stellar
@@ -311,32 +402,11 @@ class FitProblem(NamedTuple):
                        self.obs_flux, self.obs_err, self.obs_mask)
 
     def solve_continuum(self, sites: Dict[str, jnp.ndarray]) -> jnp.ndarray:
-        """The continuum weights that best fit the data given the rest of ``sites``.
-
-        The model is ``c · g``, with ``g`` the model at unit continuum weights (a
-        continuum of 1: the B-splines sum to 1) and ``c`` the B-splines times the
-        weights, so every exposure and order is a small weighted linear least-squares
-        problem, solved under the weights' Normal prior. Returns the weights in the
-        shape of ``sites["continuum_coeffs"]``, which they replace.
-        """
-        shape = np.shape(sites["continuum_coeffs"])
-        params = sites_to_params({**sites, "continuum_coeffs": jnp.ones(shape)})
-        model = model_flux(params, self.context, self.config)
-        basis = np.asarray(self.context.cont_bspline_matrix)       # (P, K)
-        model = np.asarray(model).reshape(-1, basis.shape[0])
-        mask = np.asarray(self.obs_mask, bool).reshape(model.shape)
-        flux = np.where(mask, np.asarray(self.obs_flux).reshape(model.shape), 0.0)
-        weight = np.where(mask, 1.0 / np.asarray(self.obs_err).reshape(model.shape) ** 2, 0.0)
-        mean, sd = registry(self.dry_species)["continuum_coeffs"].normal(self.context,
-                                                                         self.config)
-        prec = np.broadcast_to(sd ** -2, shape).reshape(model.shape[0], -1)
-        mean = np.broadcast_to(mean, shape).reshape(prec.shape)
-        out = np.empty(prec.shape)
-        for r in range(model.shape[0]):
-            design = model[r][:, None] * basis
-            lhs = design.T @ (weight[r][:, None] * design) + np.diag(prec[r])
-            out[r] = np.linalg.solve(lhs, design.T @ (weight[r] * flux[r]) + prec[r] * mean[r])
-        return jnp.asarray(out.reshape(shape))
+        """The continuum weights that best fit the data given the rest of ``sites``
+        (:func:`_solve_continuum`), in the shape of ``sites["continuum_coeffs"]``,
+        which they replace."""
+        return _solve_continuum(sites, self.context, self.config, self.obs_flux,
+                                self.obs_err, self.obs_mask, self.dry_species)
 
     def solve(self) -> FitResult:
         """Fit from ``init_values`` with ``fixed_values`` pinned, by Levenberg-Marquardt
@@ -364,8 +434,14 @@ class FitProblem(NamedTuple):
         return FitResult(
             params=sites_to_params(all_sites), losses=losses, data=self.data,
             context=self.context, config=self.config, fit_config=self.fit_config,
-            param_history=param_history,
+            param_history=param_history, obs_err=self.added_noise(),
         )
+
+    def added_noise(self) -> Optional[np.ndarray]:
+        """``obs_err`` when the fit added to the noise of the data (the template's
+        error), else ``None``: :attr:`FitResult.obs_err`."""
+        err = np.asarray(self.obs_err)
+        return None if np.array_equal(err, np.asarray(self.data.err)) else err
 
 
 def _set_orders(base: jnp.ndarray, order_idx: np.ndarray, rows: jnp.ndarray) -> jnp.ndarray:
@@ -407,31 +483,33 @@ def _scatter_to_full(sub_params: ModelParameters, full_context: ModelContext,
 
 def _with_bases(ctx: ModelContext, source: ModelContext) -> ModelContext:
     """``ctx`` with the T and H2O profile bases of ``source``, which latents fitted in
-    ``source`` expand with, and with its corrected lines."""
+    ``source`` expand with, with its corrected lines, and with the references of its
+    log-resolution model, which the resolution fitted in ``source`` is relative to."""
     return ctx._replace(temp_basis=source.temp_basis, h2o_basis=source.h2o_basis,
-                        line_tables=source.line_tables)
+                        line_tables=source.line_tables, res_ref=source.res_ref)
 
 
 def _refit_nuisance(seeded_params: ModelParameters, data: Spectra, rest_idx: np.ndarray,
                     fit_config: FitConfig, profile_ctx: ModelContext, *,
-                    opacities=None) -> ModelParameters:
+                    opacities=None) -> Tuple[ModelParameters, Optional[np.ndarray]]:
     """Stage 2: fit only the per-order continuum/LSF/wave for the ``rest_idx`` orders
     (the ones stage 1 skipped), holding the seeded atmosphere frozen, and splice the
     fitted rows back into ``seeded_params``. ``profile_ctx`` carries the profile bases
-    the seeded latents expand with."""
+    the seeded latents expand with. Returns the parameters and the noise of those
+    orders in ``S_ε`` when the fit added to it (:meth:`FitProblem.added_noise`)."""
     seeded_sites = params_to_sites(seeded_params)
     rest = FitProblem.build(data.take_orders(rest_idx), fit_config, opacities=opacities,
                             profile_ctx=profile_ctx,
                             pinned={name: value for name, value in seeded_sites.items()
                                     if name not in PER_ORDER_SITES})   # frozen stage-1 atmosphere
     if not rest.init_values:
-        return seeded_params
+        return seeded_params, rest.added_noise()
 
     fitted = rest.solve().sites
     for name in PER_ORDER_SITES:
         if name in rest.init_values:
             seeded_sites[name] = _set_orders(seeded_sites[name], rest_idx, fitted[name])
-    return sites_to_params(seeded_sites)
+    return sites_to_params(seeded_sites), rest.added_noise()
 
 
 def _fit_windowed(data: Spectra, fit_config: FitConfig) -> FitResult:
@@ -457,29 +535,44 @@ def _fit_windowed(data: Spectra, fit_config: FitConfig) -> FitResult:
     rest_idx = np.setdiff1d(np.arange(n_total), order_idx)
     logger.info("Stage 2: fit continuum/LSF/wave for the remaining %d orders, "
                 "atmosphere frozen.", rest_idx.size)
-    full_params = _refit_nuisance(seeded, data, rest_idx, fit_config, sub.context,
-                                  opacities=opacities)
+    full_params, rest_err = _refit_nuisance(seeded, data, rest_idx, fit_config,
+                                            sub.context, opacities=opacities)
 
+    # The noise each stage weighed its orders by, where it added to data.err.
+    obs_err = None
+    if sub.obs_err is not None or rest_err is not None:
+        obs_err = np.array(data.err, dtype=float)
+        for idx, err in ((order_idx, sub.obs_err), (rest_idx, rest_err)):
+            if err is not None:
+                obs_err[..., idx, :] = err
     return FitResult(
         params=full_params, losses=sub.losses, data=data, context=full_context,
         config=full_config, fit_config=fit_config, param_history=sub.param_history,
+        obs_err=obs_err,
     )
 
 
-# The instrument polynomials checked against their priors after a fit: each site with
-# the field of Priors that holds its prior.
-_INSTRUMENT_PRIORS = (("wave_coeffs", "wave_shift"), ("resolution_coeffs", "resolution"))
+# The per-order instrument polynomials checked against their priors after a fit: each
+# site with the field of Priors that holds its prior, and what the site is.
+_INSTRUMENT_PRIORS = (
+    ("wave_coeffs", "wave_shift", "wave_coeffs"),
+    ("resolution_coeffs", "resolution_scatter",
+     "resolution_coeffs (each order's departure from the instrument's ln R model)"),
+)
 
 
 def _warn_outlying_instrument(result: FitResult) -> None:
-    """Warn of the orders whose wavelength-shift or ln R coefficients ended more than
+    """Warn of the orders whose wavelength-shift coefficients, or whose departures
+    from the instrument's ln R model, ended more than
     :data:`~enuma.priors.POLYNOMIAL_N_SIGMA` prior σ from their prior means, naming,
     for each, the coefficient furthest out (and, per exposure, how many exposures
-    have one out). Nothing bounds these coefficients: one that far out has usually
-    taken up a misfit the model leaves in its order, such as that of a mismatched
-    stellar template."""
+    have one out); and of an instrument's R₀ that far from its own prior. Nothing
+    bounds these coefficients: one that far out has usually taken up a misfit the
+    model leaves in its order, such as that of a mismatched stellar template."""
     sites = registry(result.dry_species)
-    for name, field in _INSTRUMENT_PRIORS:
+    star = (" (raise stellar_template_error if that is it)"
+            if result.config.stellar_enabled and result.stellar is None else "")
+    for name, field, what in _INSTRUMENT_PRIORS:
         loc, scale = sites[name].normal(result.context, result.config)
         z = (np.asarray(getattr(result.params, name)) - loc) / scale
         z = z.reshape((-1,) + z.shape[-2:])               # (exposures or 1, O, k)
@@ -495,11 +588,40 @@ def _warn_outlying_instrument(result: FitResult) -> None:
             logger.warning(
                 "%s lie more than %gσ from their prior means (priors.%s) in %d order%s: "
                 "%s. A coefficient this far out has usually taken up a misfit the model "
-                "leaves in its order, such as that of a mismatched stellar template, "
+                "leaves in its order, such as that of a mismatched stellar template%s, "
                 "rather than measured the instrument; check the order, or widen "
                 "priors.%s if the instrument does vary this much.",
-                name, POLYNOMIAL_N_SIGMA, field, len(notes), "s" * (len(notes) > 1),
-                "; ".join(notes), field)
+                what, POLYNOMIAL_N_SIGMA, field, len(notes), "s" * (len(notes) > 1),
+                "; ".join(notes), star, field)
+
+    loc, scale = sites["resolution_level"].normal(result.context, result.config)
+    z = np.ravel((np.asarray(result.params.resolution_level) - loc) / scale)
+    if np.any(np.abs(z) > POLYNOMIAL_N_SIGMA):
+        n = int(np.argmax(np.abs(z)))
+        logger.warning(
+            "resolution_level, the instrument's ln R₀, lies %+.1fσ from its prior mean "
+            "(priors.resolution)%s. Set the median of priors.resolution closer to the "
+            "instrument's resolving power, or widen it.",
+            z[n], f" in exposure {n}" if z.size > 1 else "")
+
+
+def _log_resolution(result: FitResult) -> None:
+    """Log the instrument's fitted log-resolution model: R₀ at the reference wavelength
+    and the FWHM in pixels it gives there, κ and b
+    (:func:`~enuma.model.forward.order_ln_resolution`)."""
+    if result.config.lsf_profile == "custom":
+        return
+    p = result.params
+    ln_wave_ref, d_ref = np.asarray(result.context.res_ref)
+    r0 = 1e5 * np.exp(np.ravel(np.asarray(p.resolution_level)))
+    b = float(p.resolution_curvature)
+    logger.info("Resolving power R₀ = %s at %.1f nm, an LSF %.1f pixels wide (FWHM); "
+                "κ = %.2f of ln R follows the pixel dispersion; b = %+.3f puts R at the "
+                "ends of the orders %.0f %% %s their centres beyond the dispersion.",
+                " / ".join(f"{r:,.0f}" for r in r0[:3]) + (" …" if r0.size > 3 else ""),
+                float(np.exp(ln_wave_ref)), float(np.exp(d_ref) / np.median(r0)),
+                float(p.resolution_dispersion), b,
+                100 * abs(np.expm1(1.5 * b)), "below" if b < 0 else "above")
 
 
 def _finish(result: FitResult) -> FitResult:
@@ -517,6 +639,7 @@ def _finish(result: FitResult) -> FitResult:
     red_chi2, n_pix, n_free = result.reduced_chi2()
     logger.info("Best fit: reduced chi2 = %.3f (%d pixels, %d free parameters).",
                 red_chi2, n_pix, n_free)
+    _log_resolution(result)
     _warn_outlying_instrument(result)
     return result
 

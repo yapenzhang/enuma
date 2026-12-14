@@ -21,10 +21,13 @@ evidence, the probability of the data with the template integrated out, is::
 
 and sets the prior's hyperparameters (:func:`fit_hyperparameters`).
 
-``A_n`` is read off the forward model exactly with one JVP per node group, group
+``A_n`` is read off the forward model with one JVP per node group, group
 ``c`` being the nodes ``c, c + B, c + 2B, …`` for block size ``B``. A pixel sees
 fewer than ``B`` consecutive nodes, so at most one of each group, and the ``B``
-JVPs recover every row (:func:`normal_equations`). Everything after the one-off
+JVPs recover every row (:func:`normal_equations`). The Doppler shift, a phase ramp
+on the template's Fourier transform, lets a node reach further, but only with weights
+that fall as the cube of the distance and flip sign from sample to sample, which the
+LSF averages away. The banded ``A_n`` holds to about ``1e-7``. Everything after the one-off
 geometry setup is JAX — jit-compiled, differentiable, and runs on GPU, with every
 product at full precision (``MATMUL_PRECISION``; TF32, the GPU default, makes the
 evidence too noisy to optimise). The equations are derived in

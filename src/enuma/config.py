@@ -10,13 +10,13 @@ from enuma.priors import Priors
 __all__ = ["FitConfig", "LSF_PROFILE_CHOICES"]
 
 #: The instrument LSF shapes (``FitConfig.lsf_profile``).
-LSF_PROFILE_CHOICES = ("gaussian", "voigt", "custom")
+LSF_PROFILE_CHOICES = ("gaussian", "voigt", "tophat", "custom")
 
 #: Former FitConfig fields that set a prior, by the :class:`~enuma.priors.Priors`
 #: argument that replaces each, for the error that points there.
 _MOVED_TO_PRIORS = {
     "resolution": "resolution=LogNormal(<R>), with R itself (60_000, not 0.6)",
-    "resolution_prior": "resolution=LogNormal(sigma=<widths per degree>)",
+    "resolution_prior": "resolution=LogNormal(sigma=<width of ln R>)",
     "wave_prior_pix": "wave_shift=Normal(sigma=<pixels per degree>)",
     "lsf_voigt_gamma_ratio": "lsf_gamma_ratio=LogNormal(<ratio>)",
     "rv_kms": "rv=Normal(<km/s>)",
@@ -53,8 +53,8 @@ class FitConfig:
     * **Instrument LSF**: profile shape, and an optional empirical kernel file.
     * **Optimiser**: iteration cap, convergence tolerance, saturation mask.
     * **Data locations**: opacity directory and download cache.
-    * **Stellar template**: PHOENIX-NewEra template selection and the stellar RV /
-      rotation toggles.
+    * **Stellar template**: PHOENIX-NewEra template selection, the stellar RV /
+      rotation toggles, and the template's error in the noise.
     * **Learned stellar template**: ``stellar_model="gp"`` and its ``stellar_*``
       knobs, which learn the stellar spectrum from the data.
     * **Line corrections**: the ``fit_line_*`` toggles and ``line_*`` knobs, which
@@ -79,9 +79,24 @@ class FitConfig:
     #: species; an empty tuple fits no columns (all pinned at the reference VMR).
     fit_species: Optional[Tuple[str, ...]] = None
 
-    #: Fit the instrument resolution R(λ) per order (else held at the median of
-    #: ``priors.resolution``), and, for the Voigt LSF, its Lorentzian width.
+    #: Fit the instrument resolution R(λ): the resolving power R₀
+    #: (``priors.resolution``); how R follows the pixel dispersion and curves across the
+    #: orders (κ and b, as ``fit_resolution_dispersion`` and ``fit_resolution_curvature``
+    #: say); and each order's departure (``fit_resolution_per_order``). Else R is held at
+    #: the priors' means. For the Voigt and top-hat LSFs, also fit their shape ratio.
     fit_resolution: bool = True
+    #: With ``fit_resolution``, fit κ, the share of ln R that follows the pixel
+    #: dispersion ``D = ln(λ / (dλ/dpix))``; else hold it at the mean of
+    #: ``priors.resolution_dispersion``. Held at 1 (``Normal(1.0)``), the LSF has a
+    #: fixed width in pixels.
+    fit_resolution_dispersion: bool = False
+    #: With ``fit_resolution``, fit b, the curvature of ln R that every order shares;
+    #: else hold it at the mean of ``priors.resolution_curvature``.
+    fit_resolution_curvature: bool = False
+    #: With ``fit_resolution``, fit each order's departure from the instrument's ln R
+    #: model (``n_resolution_coeffs`` terms, ``priors.resolution_scatter``); else every
+    #: order follows the model.
+    fit_resolution_per_order: bool = False
     #: Fit the per-order wavelength-solution correction (else held at the mean of
     #: ``priors.wave_shift``, no shift by default).
     fit_wave_solution: bool = True
@@ -111,15 +126,17 @@ class FitConfig:
     temperature_per_exposure: bool = True
     #: Fit the H2O profile per exposure, or share it; time series only.
     h2o_per_exposure: bool = True
-    #: Fit the resolution R(λ) per exposure, or share it; time series only.
+    #: Fit the resolution per exposure (R₀ and each order's departures; κ and a stay
+    #: shared), or share it; time series only.
     resolution_per_exposure: bool = False
     #: Fit the wavelength solution per exposure, or share it; time series only.
     wave_per_exposure: bool = True
 
     # ---- Polynomial degrees / sizes ----
-    #: Number of coefficients of the per-order log-resolution polynomial, a
-    #: Legendre series (1 = constant R, 2 = linear in λ); ``priors.resolution`` gives
-    #: their widths.
+    #: Number of coefficients of each order's departure from the instrument's ln R
+    #: model, a Legendre series across the order (1 = a constant factor, 2 = + linear in
+    #: λ); ``priors.resolution_scatter`` gives their widths. The curvature every order
+    #: shares is the model's (b, ``priors.resolution_curvature``).
     n_resolution_coeffs: int = 2
     #: Number of coefficients of the per-order wavelength-shift polynomial, a
     #: Legendre series (1 = constant shift, 2 = + linear, 3 = + quadratic);
@@ -147,7 +164,9 @@ class FitConfig:
 
     # ---- Instrument LSF (resolving power: priors.resolution) ----
     #: LSF shape, one of ``"gaussian"``, ``"voigt"`` (Lorentzian wings of fitted
-    #: width, ``priors.lsf_gamma_ratio``), or ``"custom"`` (set implicitly by
+    #: width, ``priors.lsf_gamma_ratio``), ``"tophat"`` (a top hat, the slit's image,
+    #: convolved with a Gaussian; the ratio of their widths is fitted,
+    #: ``priors.lsf_tophat_ratio``), or ``"custom"`` (set implicitly by
     #: ``lsf_kernel_file``).
     lsf_profile: str = "gaussian"
     #: Odd pixel extent of the per-chunk LSF kernel on the model grid.
@@ -220,6 +239,17 @@ class FitConfig:
     stellar_rot_half_width: int = 151
     #: Linear limb-darkening coefficient of the rotation kernel.
     stellar_epsilon: float = 0.6
+    #: Fractional error of the NewEra template's line depths, added to the noise of
+    #: every pixel (``S_ε``) in quadrature: this many times the change the template
+    #: makes to the model there, taken at the start of the fit. A synthetic spectrum
+    #: misses lines, has lines the star lacks and misplaces some; left out of
+    #: ``S_ε``, these errors outweigh the priors, and the resolution and the other
+    #: per-order parameters bend to fit them. The default, 1, trusts where the
+    #: template puts its lines but not how deep they are; it brought the reduced χ²
+    #: of a GHOST fit of a 6300 K dwarf from 30 to 1.2. ``0`` weighs the template as
+    #: exact. The learned template (``stellar_model="gp"``) carries its own error and
+    #: ignores this.
+    stellar_template_error: float = 1.0
 
     # ---- Learned stellar template (stellar_model="gp"; prior: priors.stellar_template) ----
     #: ``"newera"`` multiplies the fixed PHOENIX-NewEra template (when
@@ -317,6 +347,9 @@ class FitConfig:
         if self.stellar_enabled and self.fit_stellar_vsini and self.priors.vsini.median <= 0:
             raise ValueError(f"priors.vsini must have a positive median to be fitted, which "
                              f"is in ln vsini; got {self.priors.vsini.median}.")
+        if self.stellar_template_error < 0:
+            raise ValueError("stellar_template_error must be non-negative; got "
+                             f"{self.stellar_template_error}.")
         if self.stellar_node_kms <= 0:
             raise ValueError(f"stellar_node_kms must be positive; got {self.stellar_node_kms}.")
         for name, value, low in (("n_layers", self.n_layers, 4),

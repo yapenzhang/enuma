@@ -7,7 +7,7 @@ import numpy as np
 from enuma.config import FitConfig
 from enuma.constants import C_KMS
 from enuma.model.lines import load_line_tables
-from enuma.model.opacity import OpacityGridInfo, get_opacities
+from enuma.model.opacity import OpacityGridInfo, get_opacities, mesh_splines
 from enuma.model.profile import build_altitude_grid, build_profile_priors, build_reference_atmosphere
 from enuma.model.stellar import build_stellar_from_config
 from enuma.observation import ObsMetaData
@@ -51,8 +51,17 @@ def _order_metadata(model_wave, obs_wave) -> Tuple[int, dict]:
     obs_wave_off = obs_wave_np - order_ref_wave[:, None]
 
     # Per-order [-1, 1] coordinate for the wave-shift polynomial.
-    obs_centered = obs_wave_np - obs_wave_np.mean(axis=1, keepdims=True)
-    obs_wave_norm = obs_centered / np.abs(obs_centered).max(axis=1, keepdims=True)
+    obs_mean = obs_wave_np.mean(axis=1, keepdims=True)
+    obs_half = np.abs(obs_wave_np - obs_mean).max(axis=1, keepdims=True)
+    obs_wave_norm = (obs_wave_np - obs_mean) / obs_half
+
+    # The terms of the log-resolution model on each order's model chunk
+    # (forward.order_ln_resolution): the order's own coordinate, as obs_wave_norm's, and
+    # D = ln(λ / (dλ/dpix)) of its pixels, constant past its ends. The references are
+    # the means of ln λ (where R₀ is quoted) and D over the observed pixels.
+    disp = np.log(obs_wave_np / np.abs(np.gradient(obs_wave_np, axis=1)))
+    res_disp = np.stack([np.interp(chunk, wave, d)
+                         for chunk, wave, d in zip(model_chunks, obs_wave_np, disp)])
 
     d = np.diff(obs_wave_np, axis=1)
     obs_d_wave = np.concatenate([d, d[:, -1:]], axis=1)
@@ -63,6 +72,9 @@ def _order_metadata(model_wave, obs_wave) -> Tuple[int, dict]:
         obs_d_wave=obs_d_wave,              # (n_orders, n_pix) exact per-pixel Δλ
         model_wave_off=model_wave_off,      # (n_orders, order_size) model λ − ref
         obs_wave_off=obs_wave_off,          # (n_orders, n_pix) obs λ − ref
+        res_x=(model_chunks - obs_mean) / obs_half,   # (n_orders, order_size)
+        res_disp=res_disp,                  # (n_orders, order_size) D on the chunk
+        res_ref=np.array([np.log(obs_wave_np).mean(), disp.mean()]),   # ln λ_ref, D_ref
     )
 
 
@@ -177,7 +189,7 @@ def _per_exposure_sites(fit_config: FitConfig) -> frozenset:
     if fc.dry_vmr_per_exposure:
         names |= {f"{DRY_PREFIX}{s}" for s in fc.dry_species}
     if fc.resolution_per_exposure:
-        names.add("resolution_coeffs")
+        names |= {"resolution_level", "resolution_coeffs"}
     if fc.wave_per_exposure:
         names.add("wave_coeffs")
     return frozenset(names)
@@ -275,6 +287,7 @@ def setup_model(fit_config: FitConfig, obs_wave, obs_meta: ObsMetaData, *,
         p_ref_boundaries=p_ref_boundaries,
         vmr_ref_centers=vmr_ref_centers,
         opacity_mesh=opacity_mesh,
+        opacity_splines=mesh_splines(opacity_mesh),
         model_wave=model_wave,
         obs_wave=obs_wave,
         **order_fields,

@@ -939,8 +939,8 @@ def line_optical_depth(tables: LineTables, nu_grid: jnp.ndarray, log_strength: j
     x = tables.self_mixing[lines.species]
     centre, gamma_0, gamma_g = _voigt_parameters(lines, p / ATM, t_centers, x)   # (n, L)
     gamma_l = lorentz_width(_width_columns(lines), p / ATM, t_centers, x, width[:, None])
-    # A line's strength in a layer comes from the nodes about it, as the grids' cross
-    # sections do: linear in log P, but with ln S linear in 1/T (the Boltzmann factor).
+    # A line's strength in a layer comes from the four nodes about it: linear in log P,
+    # and ln S linear in 1/T, as the Boltzmann factor is.
     corner, f_p, t_lo, t_hi = position
     t = jnp.clip(t_centers, t_lo, t_hi)
     f_t = (1.0 / t - 1.0 / t_lo) / (1.0 / t_hi - 1.0 / t_lo)

@@ -24,7 +24,7 @@ keeps the default width::
         priors=Priors(
             rv=Normal(20.9, 2.0),                     # km/s
             vsini=LogNormal(3.0, 0.5),                # km/s, within a factor e^0.5
-            resolution=LogNormal(60_000),             # R; the default widths
+            resolution=LogNormal(60_000),             # R; the default width
             dry_vmr={"co2": Normal(sigma=0.01)},      # dex; other species N(0, 0.05)
         ),
     )
@@ -33,6 +33,7 @@ A variant changes some priors and keeps the others:
 ``fc.with_priors(rv=Normal(15.0, 2.0))``.
 """
 import dataclasses
+import logging
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -54,12 +55,19 @@ __all__ = [
 GP_KERNEL_CHOICES = ("matern52", "matern32", "rbf", "rq")
 
 #: How many prior σ from its mean a coefficient of a polynomial parameter
-#: (:attr:`Priors.wave_shift`, :attr:`Priors.resolution`) is expected to stay.  
-#: The fit warns of the orders whose coefficients end further out.
+#: (:attr:`Priors.wave_shift`, :attr:`Priors.resolution_scatter`), or the instrument's
+#: resolving power (:attr:`Priors.resolution`), is expected to stay. The fit warns of
+#: those that end further out.
 POLYNOMIAL_N_SIGMA = 3.0
 
 #: A width: one value, or one per Legendre degree of a polynomial parameter.
 Sigma = Union[float, Tuple[float, ...]]
+
+logger = logging.getLogger("enuma.priors")
+
+# The per-degree widths of Priors.resolution already warned of, so a Priors rebuilt
+# from the same arguments (FitConfig.with_priors) warns once.
+_WARNED_RESOLUTION_WIDTHS = set()
 
 
 def _set(obj, name: str, value) -> None:
@@ -165,8 +173,8 @@ class LogNormal:
     ``ln x ~ N(ln median, sigma²)``: ``x`` lies within a factor ``e^sigma`` of ``median``
     at 1σ. The fit steps in ``ln x``.
 
-    For a polynomial parameter (:attr:`Priors.resolution`, a Legendre series in
-    ``ln x``), ``sigma`` may give one width per Legendre degree, from the constant term
+    For a polynomial parameter (a Legendre series in ``ln x``), ``sigma`` may give one
+    width per Legendre degree, from the constant term
     up, the last repeating for the higher degrees; ``median`` is then the constant
     term's, the others' being 0. A fit warns of the orders whose coefficients end more
     than :data:`POLYNOMIAL_N_SIGMA` σ from their means.
@@ -325,17 +333,47 @@ class Priors:
     dry_vmr: Union[Normal, Mapping] = DEFAULT_DRY_VMR
 
     # ---- Instrument ----
-    #: Resolving power R = λ/Δλ of each order, a Legendre series in ln R across the order:
-    #: ``median`` is R (e.g. 60 000) and ``sigma`` the width of each degree of ln R (the
-    #: order's mean, slope, …; the last repeats), so the mean R of an order lies within a
-    #: factor ``e^sigma[0]`` of ``median`` at 1σ. Set ``median`` close to the
-    #: instrument's resolving power.
-    resolution: LogNormal = LogNormal(100_000.0, (0.5, 0.1))
+    #: Resolving power R = λ/Δλ of the instrument, R₀ of its model
+    #: ``ln R = ln R₀ + κ (D − D_ref) + b P₂(x)``, to which each order adds its departure
+    #: (:attr:`resolution_scatter`). ``D = ln(λ / (dλ/dpix))`` comes from the wavelength
+    #: grid; κ and b have the priors :attr:`resolution_dispersion` and
+    #: :attr:`resolution_curvature`; D_ref is the mean of D over the observed pixels, so
+    #: R₀ is about the instrument's R in the middle of the spectrum. ``median`` is R₀
+    #: (e.g. 60 000) and ``sigma`` the width of ln R₀: R₀ lies within a factor
+    #: ``e^sigma`` of ``median`` at 1σ. Set ``median`` close to the instrument's
+    #: resolving power.
+    resolution: LogNormal = LogNormal(100_000.0, 0.5)
+    #: How far the ln R of each order departs from the instrument's model of
+    #: :attr:`resolution`: σ of each degree of a Legendre series across the order (its
+    #: mean ln R, its slope, its curvature, …; the last repeats), about 0. The default
+    #: lets the mean R of an order, and its change across the order, differ from the
+    #: model's by about 5 % at 1σ.
+    resolution_scatter: Sigma = (0.05, 0.05)
+    #: κ, the share of ln R that follows the pixel dispersion: ln R changes by κ times
+    #: the change of D = ln(λ / (dλ/dpix)), R ∝ (λ / (dλ/dpix))^κ. 1 for an LSF of fixed
+    #: width in pixels (the camera's and detector's blur), 0 for one of fixed resolving
+    #: power (the slit image of an echelle); the default, 0.5 ± 0.5, covers both. On a
+    #: grid of equal steps of λ, D is ln λ plus a constant and R ∝ λ^κ; on one resampled
+    #: to equal steps of ln λ, D is constant and κ does nothing.
+    resolution_dispersion: Normal = Normal(0.5, 0.5)
+    #: b, the curvature of ln R across every order beyond the dispersion's, the
+    #: coefficient of the Legendre polynomial ``P₂(x) = (3x² − 1) / 2`` in the order's
+    #: coordinate x from −1 to 1: below 0, R peaks inside the orders, as when the
+    #: camera's focus worsens toward the edges of its field. 0 ± 0.1 by default: R at the
+    #: ends of an order within about 15 % of its centre's.
+    resolution_curvature: Normal = Normal(0.0, 0.1)
     #: Lorentzian HWHM over the Gaussian σ of the Voigt LSF (``lsf_profile="voigt"``),
     #: one value for every order, fitted with the resolution. The fit steps in its log,
     #: so the ratio stays positive; the default knows it within a factor e^1.5 ≈ 4.5
     #: of 0.1.
     lsf_gamma_ratio: LogNormal = LogNormal(0.1, 1.5)
+    #: Full width of the top hat over the σ of the Gaussian of the top-hat LSF
+    #: (``lsf_profile="tophat"``), one value for every order, fitted with the
+    #: resolution. The fit steps in its log. Near 0 the ratio changes the profile only
+    #: as its fourth power, so the fit cannot move it away from there: the default
+    #: starts it at 2, a top hat about as wide as the Gaussian's FWHM, and knows it
+    #: within a factor e of that.
+    lsf_tophat_ratio: LogNormal = LogNormal(2.0, 1.0)
     #: Wavelength-solution correction of each order, a shift in pixels: ``sigma`` gives
     #: the width of each Legendre degree (constant, linear, quadratic, …; the last
     #: repeats).
@@ -368,15 +406,41 @@ class Priors:
         defaults = {f.name: f.default for f in dataclasses.fields(self)}
         for name, kind in (("temperature", GaussianProcess), ("h2o", GaussianProcess),
                            ("resolution", LogNormal), ("lsf_gamma_ratio", LogNormal),
+                           ("lsf_tophat_ratio", LogNormal),
+                           ("resolution_dispersion", Normal), ("resolution_curvature", Normal),
                            ("wave_shift", Normal), ("continuum", Normal), ("rv", Normal),
                            ("vsini", LogNormal), ("stellar_template", TemplatePrior)):
             _set(self, name, _filled(getattr(self, name), defaults[name], kind, name))
-        for name in ("lsf_gamma_ratio", "continuum", "rv", "vsini"):
+        for name in ("lsf_gamma_ratio", "lsf_tophat_ratio", "continuum", "rv", "vsini",
+                     "resolution_dispersion", "resolution_curvature"):
             _scalar_sigma(getattr(self, name), name)
-        if self.lsf_gamma_ratio.median <= 0:
-            raise ValueError("Priors.lsf_gamma_ratio: the median must be positive, as the "
-                             f"fit steps in the log of the ratio; got "
-                             f"{self.lsf_gamma_ratio.median}.")
+        if self.resolution.median is not None and self.resolution.median <= 0:
+            raise ValueError("Priors.resolution: the median must be positive, a resolving "
+                             f"power; got {self.resolution.median}.")
+        if isinstance(self.resolution.sigma, tuple):
+            # One width per degree set the common ln R series before the instrument's
+            # model; the level keeps the first, and the orders' departures have theirs.
+            widths = self.resolution.sigma
+            if len(widths) > 1 and widths not in _WARNED_RESOLUTION_WIDTHS:
+                _WARNED_RESOLUTION_WIDTHS.add(widths)
+                logger.warning(
+                    "Priors.resolution takes one width now, that of ln R₀; using %g of "
+                    "%s. The change of R across each order is the model's (κ and b, "
+                    "priors.resolution_dispersion and priors.resolution_curvature) plus "
+                    "each order's departure, whose widths are priors.resolution_scatter.",
+                    widths[0], widths)
+            _set(self, "resolution", dataclasses.replace(self.resolution, sigma=widths[0]))
+        if isinstance(self.resolution_scatter, (Normal, LogNormal)):
+            raise TypeError("Priors.resolution_scatter takes the σ of each degree, a "
+                            "number or a sequence of numbers, e.g. (0.05, 0.05); got "
+                            f"{self.resolution_scatter!r}.")
+        _set(self, "resolution_scatter", _widths(self.resolution_scatter,
+                                                 "Priors.resolution_scatter"))
+        for name in ("lsf_gamma_ratio", "lsf_tophat_ratio"):
+            if getattr(self, name).median <= 0:
+                raise ValueError(f"Priors.{name}: the median must be positive, as the "
+                                 f"fit steps in the log of the ratio; got "
+                                 f"{getattr(self, name).median}.")
 
         if isinstance(self.dry_vmr, Mapping):
             entries = {}
@@ -401,6 +465,12 @@ class Priors:
             elif value is not None:
                 value = _line_sigma(value, name)
             _set(self, name, value)
+
+    def resolution_scatter_widths(self, n: int) -> np.ndarray:
+        """σ of each coefficient of an order's departure from the instrument's ln R
+        model, a series of ``n`` coefficients, constant term first
+        (:attr:`resolution_scatter`)."""
+        return _per_degree(self.resolution_scatter, n)
 
     def dry_vmr_for(self, species: str) -> Normal:
         """The prior of the column offset (dex) of the dry species ``species``."""

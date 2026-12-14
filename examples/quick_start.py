@@ -30,7 +30,8 @@ def main() -> int:
         fit_wave_solution=True,
         priors=Priors(resolution=LogNormal(60_000)),  # prior median of R
         fit_line_strengths=True,
-        # fit_line_widths=True,
+        fit_line_widths=True,
+        # lsf_profile="tophat",
     )
     result = fit_spectrum(
         data, fit_config,

@@ -328,9 +328,9 @@ def plot_timeseries_parameters(result, output_path: str = "timeseries_parameters
 
     vsini = float(np.exp(np.asarray(jax.device_get(p.ln_vsini))))
     rv_sys = float(np.asarray(jax.device_get(result.sites["rv_systemic"])).reshape(-1)[0])
-    # R at the centre of every order (and exposure), averaged.
-    res_coeffs = np.asarray(p.resolution_coeffs)
-    mean_R = float(np.mean(resolving_power(np.moveaxis(res_coeffs, -1, 0), 0.0)))
+    # R over the observed span of every order (and exposure), averaged.
+    inside = np.abs(np.asarray(result.context.res_x)) <= 1.0
+    mean_R = float(np.mean(np.asarray(resolving_power(p, result.context))[..., inside]))
     fig.suptitle(f"Time-series parameters — shared: vsini={vsini:.2f} km/s, "
                  f"systemic RV={rv_sys:.2f} km/s, mean R≈{mean_R:,.0f}", fontsize=12)
     fig.savefig(output_path)
@@ -360,9 +360,10 @@ def plot_timeseries_diagnostics(result, output_dir: str, suffix: str = "", *,
     # (resolution_per_exposure / wave_per_exposure) they are (N, O, ...), so collapse
     # the exposure axis to the night-mean for display.
     p = result.params
+    level, res_coeffs = np.asarray(p.resolution_level), np.asarray(p.resolution_coeffs)
     inst_params = p._replace(
-        resolution_coeffs=(p.resolution_coeffs.mean(axis=0)
-                           if p.resolution_coeffs.ndim == 3 else p.resolution_coeffs),
+        resolution_level=level.mean(),
+        resolution_coeffs=res_coeffs.mean(axis=0) if res_coeffs.ndim == 3 else res_coeffs,
         wave_coeffs=(p.wave_coeffs.mean(axis=0)
                      if p.wave_coeffs.ndim == 3 else p.wave_coeffs),
     )

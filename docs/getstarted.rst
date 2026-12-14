@@ -136,7 +136,7 @@ The prior types include:
     fc = FitConfig(
         fit_species=("h2o", "co2", "n2o", "ch4", "co"),
         priors=Priors(
-            resolution=LogNormal(60_000),              # R, with the default widths
+            resolution=LogNormal(60_000),              # R₀, with the default width
             rv=Normal(20.3, 2.0),                      # km/s
             vsini=LogNormal(3.0, 0.5),                 # km/s, within a factor e^0.5
             temperature=GaussianProcess(sigma=3.0),    # K; default length scale and kernel
@@ -171,12 +171,27 @@ not fitted (i.e., its ``fit_*`` is ``False``), it will be kept at its prior mean
      - VMR offset of each dry species (dex); a ``{species: Normal}`` mapping sets
        the species one by one
    * - ``resolution``
-     - ``LogNormal(100_000, (0.5, 0.1))``
-     - resolving power R; sigma per polynomial degree of (the
-       constant term, slope term, quadratic term, …)
+     - ``LogNormal(100_000, 0.5)``
+     - resolving power R₀ of the instrument in the middle of the spectrum; sigma of
+       ln R₀
+   * - ``resolution_dispersion``
+     - ``Normal(0.5, 0.5)``
+     - κ, the share of ln R that follows the pixel dispersion: 1 for an LSF of fixed
+       width in pixels, 0 for one of fixed R
+   * - ``resolution_curvature``
+     - ``Normal(0.0, 0.1)``
+     - b, the curvature of ln R that every order shares (below 0: R peaks inside the
+       orders)
+   * - ``resolution_scatter``
+     - ``(0.05, 0.05)``
+     - sigma per polynomial degree of each order's departure from the instrument's
+       ln R model
    * - ``lsf_gamma_ratio``
      - ``LogNormal(0.1, 1.5)``
      - Lorentzian half-width over the Gaussian width of the Voigt LSF
+   * - ``lsf_tophat_ratio``
+     - ``LogNormal(2.0, 1.0)``
+     - full width of the top hat over the Gaussian σ of the top-hat LSF
    * - ``wave_shift``
      - ``Normal(0.0, (2.0, 0.5, 0.5))``
      - wavelength-solution correction (pixels); sigma per polynomial
@@ -268,6 +283,13 @@ Doppler-shifted and rotationally broadened:
 * The rotation kernel extends ``stellar_rot_half_width`` model pixels to each
   side, and one model pixel is about 0.3 km/s. The default of 151 pixels covers
   ±45 km/s; for fast rotators, raise it to at least vsini / 0.3 km/s.
+* The template's own errors (missing, extra and misplaced lines) count as noise:
+  ``stellar_template_error`` (1 by default) times the change the template makes to
+  the model is added to each pixel's noise in quadrature. It is taken at the start of
+  the fit, where ``priors.rv`` and ``priors.vsini`` put the stellar lines, so give the
+  RV to better than a line width. Without it, a mismatched template outweighs the
+  priors of the per-order parameters, the resolution first (see :ref:`method`);
+  ``stellar_template_error=0`` weighs the template as exact.
 
 
 
@@ -385,15 +407,30 @@ Fitted parameters
      - Per-order Legendre series (constant term first) for the wavelength-solution
        correction, in pixels, with x from −1 to 1 across the order.
        :func:`~enuma.model.forward.pixel_shift` evaluates the shift at every pixel.
+   * - ``resolution_level``
+     - scalar
+     - ln(R₀ / 10\ :sup:`5`), the instrument's resolving power in the middle of the
+       spectrum (see :ref:`method`).
+   * - ``resolution_dispersion``
+     - scalar
+     - κ, the share of ln R that follows the pixel dispersion.
+   * - ``resolution_curvature``
+     - scalar
+     - b, the curvature of ln R that every order shares, the coefficient of
+       P₂(x) = (3x² − 1)/2.
    * - ``resolution_coeffs``
      - ``(O, n_resolution_coeffs)``
-     - Per-order Legendre series (constant term first) for the resolving power,
-       R(x) = 10\ :sup:`5` · exp(Leg(x)), with x running from −1 to 1 across the
-       order.
+     - Each order's departure from the instrument's ln R model, a Legendre series
+       (constant term first) with x from −1 to 1 across the order.
+       :func:`~enuma.model.forward.resolving_power` gives R on the model grid.
    * - ``ln_lsf_gamma_ratio``
      - scalar
      - Natural log of the Lorentzian half-width of the Voigt LSF in units of its
        Gaussian σ; used only with ``lsf_profile="voigt"``.
+   * - ``ln_lsf_tophat_ratio``
+     - scalar
+     - Natural log of the full width of the top hat of the top-hat LSF in units of
+       its Gaussian σ; used only with ``lsf_profile="tophat"``.
    * - ``continuum_coeffs``
      - ``(O, continuum_n_nodes)``
      - Weights of the per-order cubic B-spline continuum.

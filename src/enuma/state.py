@@ -23,7 +23,11 @@ __all__ = [
 DRY_PREFIX = "dry_vmr_"
 
 class ModelParameters(NamedTuple):
-    """Everything the fit optimises (JAX differentiates through these)."""
+    """Everything the fit optimises (JAX differentiates through these).
+
+    :func:`~enuma.io.results.save_model_params` saves them by name; fits saved before
+    were pickled by position, which :func:`~enuma.io.results.load_model_params` reads by
+    the fields they had."""
     #: (n_modes,) amplitudes of the T profile modes
     t_latent: jnp.ndarray             
     #: (n_modes,) amplitudes of the H2O profile modes       
@@ -33,11 +37,13 @@ class ModelParameters(NamedTuple):
     #: wavelength solution Legendre coefficients (n_orders, n_wave_coeffs), constant
     #: term first
     wave_coeffs: jnp.ndarray
-    #: log-resolution Legendre coefficients (n_orders, n_resolution_coeffs), constant
-    #: term first
-    resolution_coeffs: jnp.ndarray        
-    #: continuum spline coefficients (n_orders, n_cont_nodes)   
-    continuum_coeffs: jnp.ndarray            
+    #: each order's departure from the instrument's log-resolution model, a Legendre
+    #: series across the order in its own coordinate (``ModelContext.res_x``),
+    #: (n_orders, n_resolution_coeffs), constant term first; the order's ln R is
+    #: :func:`~enuma.model.forward.order_ln_resolution`
+    resolution_coeffs: jnp.ndarray
+    #: continuum spline coefficients (n_orders, n_cont_nodes)
+    continuum_coeffs: jnp.ndarray
     #: stellar systemic velocity (km/s); only used when ``ModelConfig.stellar_enabled``.
     rv_systemic: jnp.ndarray = np.array(0.0) 
     #: ln of the stellar vsini (km/s); only used when ``ModelConfig.stellar_enabled``.
@@ -53,6 +59,21 @@ class ModelParameters(NamedTuple):
     #: Per-line center shift corrections of the line list;
     #: (n_w,) line-centre shift (km/s) 
     line_shift_kms: jnp.ndarray = np.zeros(0)      
+    #: ln(R₀ / 10⁵), R₀ the instrument's resolving power at the reference D_ref of
+    #: ``ModelContext.res_ref``; () or (N,). Zero, with ``resolution_dispersion`` and
+    #: ``resolution_curvature`` zero, leaves each order's ln R to ``resolution_coeffs``
+    #: alone, as :func:`~enuma.io.results.load_model_params` converts fits saved before
+    #: the instrument's model.
+    resolution_level: jnp.ndarray = np.array(0.0)
+    #: ln of the full width of the top hat of the top-hat LSF in units of the sigma
+    #: of its Gaussian; only used when ``ModelConfig.lsf_profile == "tophat"``.
+    ln_lsf_tophat_ratio: jnp.ndarray = np.array(np.log(2.0))
+    #: κ, the share of ln R that follows the pixel dispersion D = ln(λ / (dλ/dpix))
+    #: (``ModelContext.res_disp``)
+    resolution_dispersion: jnp.ndarray = np.array(0.0)
+    #: b, the curvature of ln R that every order shares, the coefficient of
+    #: P₂(x) = (3x² − 1) / 2 in the order's coordinate (``ModelContext.res_x``)
+    resolution_curvature: jnp.ndarray = np.array(0.0)
 
 
 def params_to_sites(params: ModelParameters) -> Dict[str, jnp.ndarray]:
@@ -103,6 +124,9 @@ class ModelContext(NamedTuple):
     #: The (P, T) mesh of every opacity grid, an
     #: :class:`~enuma.model.opacity.OpacityGridInfo`.
     opacity_mesh: tuple
+    #: The cubic splines that interpolate the grids between the mesh's nodes, in log P
+    #: and in T, a :class:`~enuma.model.opacity.MeshSplines`.
+    opacity_splines: tuple
 
     #: model wavelength grid
     model_wave: jnp.ndarray
@@ -118,6 +142,16 @@ class ModelContext(NamedTuple):
     model_wave_off: jnp.ndarray     
     #: (n_orders, n_pixels) obs grid − the order's centre wavelength
     obs_wave_off: jnp.ndarray       
+    #: (n_orders, order_size) each order's own [-1, 1] coordinate, that of
+    #: ``obs_wave_norm``, on its model chunk: the coordinate of its ln R departures
+    res_x: jnp.ndarray
+    #: (n_orders, order_size) D = ln(λ / (dλ/dpix)) of the order's pixels on its model
+    #: chunk: the ln R, up to a constant, of an LSF of fixed width in pixels
+    res_disp: jnp.ndarray
+    #: (2,) the references of the log-resolution model, ln λ_ref and D_ref: the means
+    #: of ln λ and D over the observed pixels (those of the first stage of a windowed
+    #: fit, which every stage shares)
+    res_ref: jnp.ndarray
     #: (n_pixels, n_cont_nodes) B spline design matrix for the continuum
     cont_bspline_matrix: jnp.ndarray  
 
