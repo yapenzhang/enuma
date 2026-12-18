@@ -221,9 +221,6 @@ def optimize(misfit: Callable[[Dict[str, jnp.ndarray]],
     d2 = float(-g @ dx_gauss_newton)
     losses, iterates = [loss], [sites]
     damping, growth, rejected = 10.0, 2.0, 0
-    # t_loop = time.perf_counter()
-    # logger.info("Levenberg-Marquardt fit of %d free parameters (set up in %.2f s)",
-    #             x.size, t_loop - t_start)
     stop = "the iteration cap"
     while len(losses) <= max_iterations:
         final = d2 < 2.0 * tolerance

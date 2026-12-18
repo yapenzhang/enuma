@@ -541,8 +541,8 @@ class ProfileInfo(NamedTuple):
     h2o_singular_values: np.ndarray
     h2o_dofs: float
     h2o_modes: int
-    dry_sigma_dex: Dict[str, float] = {}        # retrieval σ of each free column offset (dex)
-    dry_sigma_prior_dex: Dict[str, float] = {}  # its prior σ (dex)
+    dry_sigma_dex: Dict[str, float]        # retrieval σ of each free column offset (dex)
+    dry_sigma_prior_dex: Dict[str, float]  # its prior σ (dex)
 
 
 def _free_sites(result) -> FrozenSet[str]:

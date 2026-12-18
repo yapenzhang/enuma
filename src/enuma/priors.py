@@ -33,7 +33,6 @@ A variant changes some priors and keeps the others:
 ``fc.with_priors(rv=Normal(15.0, 2.0))``.
 """
 import dataclasses
-import logging
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -62,12 +61,6 @@ POLYNOMIAL_N_SIGMA = 3.0
 
 #: A width: one value, or one per Legendre degree of a polynomial parameter.
 Sigma = Union[float, Tuple[float, ...]]
-
-logger = logging.getLogger("enuma.priors")
-
-# The per-degree widths of Priors.resolution already warned of, so a Priors rebuilt
-# from the same arguments (FitConfig.with_priors) warns once.
-_WARNED_RESOLUTION_WIDTHS = set()
 
 
 def _set(obj, name: str, value) -> None:
@@ -114,15 +107,6 @@ def _per_degree(sigma: Sigma, n: int) -> np.ndarray:
     return np.array([widths[min(k, len(widths) - 1)] for k in range(n)])
 
 
-def _need(prior, *names: str) -> None:
-    """Raise unless the fields ``names`` of ``prior`` are set."""
-    unset = [name for name in names if getattr(prior, name) is None]
-    if unset:
-        raise ValueError(f"{prior!r} leaves {' and '.join(unset)} unset: set "
-                         f"{'it' if len(unset) == 1 else 'them'}, or pass the prior to "
-                         "Priors, which fills in its defaults.")
-
-
 @dataclass(frozen=True)
 class Normal:
     """A Normal prior ``N(mean, sigma²)``.
@@ -148,13 +132,11 @@ class Normal:
     @property
     def loc(self) -> float:
         """The mean of the Normal on the fitted coordinate: ``mean``."""
-        _need(self, "mean")
         return self.mean
 
     def coefficients(self, n: int) -> Tuple[np.ndarray, np.ndarray]:
         """``(mean, sigma)`` of each coefficient of an ``n``-coefficient Legendre series,
         constant term first: the constant term about ``mean``; the others about 0."""
-        _need(self, "mean", "sigma")
         loc = np.zeros(n)
         loc[0] = self.mean
         return loc, _per_degree(self.sigma, n)
@@ -173,42 +155,29 @@ class LogNormal:
     ``ln x ~ N(ln median, sigma²)``: ``x`` lies within a factor ``e^sigma`` of ``median``
     at 1σ. The fit steps in ``ln x``.
 
-    For a polynomial parameter (a Legendre series in ``ln x``), ``sigma`` may give one
-    width per Legendre degree, from the constant term
-    up, the last repeating for the higher degrees; ``median`` is then the constant
-    term's, the others' being 0. A fit warns of the orders whose coefficients end more
-    than :data:`POLYNOMIAL_N_SIGMA` σ from their means.
-
     An argument left out (None) keeps the default of the :class:`Priors` field the prior
     is given to.
     """
     #: Prior median, the parameter's start, and its value when the fit holds it fixed.
     median: Optional[float] = None
-    #: Prior σ of ``ln x``: one value, or one per Legendre degree.
-    sigma: Optional[Sigma] = None
+    #: Prior σ of ``ln x``.
+    sigma: Optional[float] = None
 
     def __post_init__(self):
         median = _finite(self.median, "LogNormal", "median")
         if median is not None and median < 0:
             raise ValueError(f"LogNormal: median must be non-negative; got {median}.")
         _set(self, "median", median)
-        _set(self, "sigma", _widths(self.sigma, "LogNormal"))
+        if np.ndim(self.sigma) != 0:
+            raise ValueError(f"LogNormal: sigma must be one positive number; got "
+                             f"{self.sigma!r}.")
+        _set(self, "sigma", _positive(self.sigma, "LogNormal", "sigma"))
 
     @property
     def loc(self) -> float:
         """The mean of the Normal on the fitted coordinate, ``ln median``; −inf for a
         median of 0, a parameter held at zero."""
-        _need(self, "median")
         return math.log(self.median) if self.median > 0 else -math.inf
-
-    def coefficients(self, n: int) -> Tuple[np.ndarray, np.ndarray]:
-        """``(mean, sigma)`` of each coefficient of an ``n``-coefficient Legendre series
-        in ``ln x``, constant term first: the constant term about ``ln median``; the
-        others about 0."""
-        _need(self, "median", "sigma")
-        loc = np.zeros(n)
-        loc[0] = self.loc
-        return loc, _per_degree(self.sigma, n)
 
 
 @dataclass(frozen=True)
@@ -412,24 +381,11 @@ class Priors:
                            ("vsini", LogNormal), ("stellar_template", TemplatePrior)):
             _set(self, name, _filled(getattr(self, name), defaults[name], kind, name))
         for name in ("lsf_gamma_ratio", "lsf_tophat_ratio", "continuum", "rv", "vsini",
-                     "resolution_dispersion", "resolution_curvature"):
+                     "resolution_dispersion", "resolution_curvature", "resolution"):
             _scalar_sigma(getattr(self, name), name)
         if self.resolution.median is not None and self.resolution.median <= 0:
             raise ValueError("Priors.resolution: the median must be positive, a resolving "
                              f"power; got {self.resolution.median}.")
-        if isinstance(self.resolution.sigma, tuple):
-            # One width per degree set the common ln R series before the instrument's
-            # model; the level keeps the first, and the orders' departures have theirs.
-            widths = self.resolution.sigma
-            if len(widths) > 1 and widths not in _WARNED_RESOLUTION_WIDTHS:
-                _WARNED_RESOLUTION_WIDTHS.add(widths)
-                logger.warning(
-                    "Priors.resolution takes one width now, that of ln R₀; using %g of "
-                    "%s. The change of R across each order is the model's (κ and b, "
-                    "priors.resolution_dispersion and priors.resolution_curvature) plus "
-                    "each order's departure, whose widths are priors.resolution_scatter.",
-                    widths[0], widths)
-            _set(self, "resolution", dataclasses.replace(self.resolution, sigma=widths[0]))
         if isinstance(self.resolution_scatter, (Normal, LogNormal)):
             raise TypeError("Priors.resolution_scatter takes the σ of each degree, a "
                             "number or a sequence of numbers, e.g. (0.05, 0.05); got "

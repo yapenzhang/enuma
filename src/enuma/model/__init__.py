@@ -28,12 +28,10 @@ from enuma.model.profile import (
     GP_KERNEL_CHOICES,
     REFERENCE_PROFILE_CHOICES,
     fetch_gdas_profile,
-    get_standard_atmosphere,
 )
 from enuma.model.setup import setup_model
 from enuma.model.stellar import (
     apply_stellar,
-    build_stellar_template,
     fetch_phoenix_spectrum,
     normalize_template,
 )
@@ -60,11 +58,9 @@ __all__ = [
     "load_pyrox_opacity",
     "REFERENCE_PROFILE_CHOICES",
     "fetch_gdas_profile",
-    "get_standard_atmosphere",
     "GP_KERNEL_CHOICES",
     "setup_model",
     "apply_stellar",
-    "build_stellar_template",
     "fetch_phoenix_spectrum",
     "normalize_template",
     "voigt_profile",

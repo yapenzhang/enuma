@@ -7,7 +7,6 @@ for static configuration.
 from typing import Dict, NamedTuple, Optional, Tuple
 
 import jax.numpy as jnp
-import numpy as np
 
 from enuma.priors import Priors
 
@@ -23,11 +22,7 @@ __all__ = [
 DRY_PREFIX = "dry_vmr_"
 
 class ModelParameters(NamedTuple):
-    """Everything the fit optimises (JAX differentiates through these).
-
-    :func:`~enuma.io.results.save_model_params` saves them by name; fits saved before
-    were pickled by position, which :func:`~enuma.io.results.load_model_params` reads by
-    the fields they had."""
+    """Everything the fit optimises (JAX differentiates through these)."""
     #: (n_modes,) amplitudes of the T profile modes
     t_latent: jnp.ndarray             
     #: (n_modes,) amplitudes of the H2O profile modes       
@@ -45,35 +40,32 @@ class ModelParameters(NamedTuple):
     #: continuum spline coefficients (n_orders, n_cont_nodes)
     continuum_coeffs: jnp.ndarray
     #: stellar systemic velocity (km/s); only used when ``ModelConfig.stellar_enabled``.
-    rv_systemic: jnp.ndarray = np.array(0.0) 
+    rv_systemic: jnp.ndarray
     #: ln of the stellar vsini (km/s); only used when ``ModelConfig.stellar_enabled``.
-    ln_vsini: jnp.ndarray = np.array(0.0)
+    ln_vsini: jnp.ndarray
     #: ln of the Lorentzian HWHM of the Voigt LSF in units of its Gaussian sigma;
     #: only used when ``ModelConfig.lsf_profile == "voigt"``.
-    ln_lsf_gamma_ratio: jnp.ndarray = np.array(np.log(0.1))
+    ln_lsf_gamma_ratio: jnp.ndarray
     #: Per-line strength corrections of the line list; (n_s,) ln(S / S_list);
     #: only used when ``ModelContext.line_tables`` is set (:mod:`enuma.model.lines`).
-    line_log_strength: jnp.ndarray = np.zeros(0) 
+    line_log_strength: jnp.ndarray
     #: Per-line width corrections of the line list; (n_w,) ln(γ / γ_list)
-    line_log_width: jnp.ndarray = np.zeros(0)   
+    line_log_width: jnp.ndarray
     #: Per-line center shift corrections of the line list;
     #: (n_w,) line-centre shift (km/s) 
-    line_shift_kms: jnp.ndarray = np.zeros(0)      
+    line_shift_kms: jnp.ndarray
     #: ln(R₀ / 10⁵), R₀ the instrument's resolving power at the reference D_ref of
-    #: ``ModelContext.res_ref``; () or (N,). Zero, with ``resolution_dispersion`` and
-    #: ``resolution_curvature`` zero, leaves each order's ln R to ``resolution_coeffs``
-    #: alone, as :func:`~enuma.io.results.load_model_params` converts fits saved before
-    #: the instrument's model.
-    resolution_level: jnp.ndarray = np.array(0.0)
+    #: ``ModelContext.res_ref``; () or (N,).
+    resolution_level: jnp.ndarray
     #: ln of the full width of the top hat of the top-hat LSF in units of the sigma
     #: of its Gaussian; only used when ``ModelConfig.lsf_profile == "tophat"``.
-    ln_lsf_tophat_ratio: jnp.ndarray = np.array(np.log(2.0))
+    ln_lsf_tophat_ratio: jnp.ndarray
     #: κ, the share of ln R that follows the pixel dispersion D = ln(λ / (dλ/dpix))
     #: (``ModelContext.res_disp``)
-    resolution_dispersion: jnp.ndarray = np.array(0.0)
+    resolution_dispersion: jnp.ndarray
     #: b, the curvature of ln R that every order shares, the coefficient of
     #: P₂(x) = (3x² − 1) / 2 in the order's coordinate (``ModelContext.res_x``)
-    resolution_curvature: jnp.ndarray = np.array(0.0)
+    resolution_curvature: jnp.ndarray
 
 
 def params_to_sites(params: ModelParameters) -> Dict[str, jnp.ndarray]:

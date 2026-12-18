@@ -115,7 +115,6 @@ def plot_timeseries_residuals(result, output_path: str = "timeseries_residuals.p
             nrows=1, ncols=1, figsize=(13, 4),
             constrained_layout=True)
     ax.plot(wave.ravel(), np.std(resid_n, axis=0).ravel(), color="k", lw=1.2)
-    # ax.set_ylim(0.001, 0.05)
     ax.set_xlabel("Wavelength (nm)")
     ax.set_ylabel("Residual stddev")
     fig.savefig(std_output_path)
@@ -319,7 +318,6 @@ def plot_timeseries_parameters(result, output_path: str = "timeseries_parameters
 
     # Panel 2: temperature proxy.
     axes[2].plot(x, t_col, "C3.-", lw=1.2)
-    # axes[2].axhline(0.0, color="k", ls=":", lw=0.8, alpha=0.6)
     axes[2].set(ylabel=r"Mean $\Delta T/T_{\rm ref}$ [%]", title="Temperature")
 
     for ax in axes:

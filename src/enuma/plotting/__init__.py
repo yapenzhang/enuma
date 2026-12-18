@@ -10,7 +10,6 @@ from enuma.plotting.spectrum import (
     plot_instrument_diagnostics,
     plot_loss_history,
     plot_param_convergence,
-    plot_residuals_diagnostic,
 )
 from enuma.plotting.stellar import (
     plot_static_residuals,
@@ -30,7 +29,6 @@ __all__ = [
     "plot_instrument_diagnostics",
     "plot_loss_history",
     "plot_param_convergence",
-    "plot_residuals_diagnostic",
     "plot_static_residuals",
     "plot_stellar_diagnostics",
     "plot_stellar_history",

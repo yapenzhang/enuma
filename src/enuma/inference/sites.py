@@ -17,8 +17,6 @@ from enuma.state import (
     DRY_PREFIX,
     ModelConfig,
     ModelContext,
-    ModelParameters,
-    sites_to_params,
 )
 
 __all__ = [
@@ -28,7 +26,6 @@ __all__ = [
     "resolve_fit_species",
     "iter_sites",
     "registry",
-    "default_params",
     "partition_sites",
 ]
 
@@ -242,14 +239,6 @@ def registry(dry_species: Tuple[str, ...]) -> Dict[str, Param]:
 
 #: The sites of shape (orders, coefficients) whose element (o, k) acts on order o alone.
 PER_ORDER_SITES = frozenset(site.name for site in iter_sites(()) if site.per_order)
-
-
-def default_params(context: ModelContext, config: ModelConfig,
-                   dry_species: Tuple[str, ...]) -> ModelParameters:
-    """The initial-guess parameters (each site at its default init value), shaped for
-    ``config``: one exposure, or a night with ``config.per_exposure`` per exposure."""
-    sites = {s.name: s.init(context, config) for s in iter_sites(dry_species)}
-    return sites_to_params(sites)
 
 
 def partition_sites(

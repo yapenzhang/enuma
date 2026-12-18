@@ -140,16 +140,13 @@ def load_pyrox_opacity(
     wave_min: float = None,
     wave_max: float = None,
     *,
-    pool: Optional[ThreadPoolExecutor] = None,
+    pool: ThreadPoolExecutor,
 ) -> Tuple[jnp.ndarray, OpacityGridInfo, jnp.ndarray]:
     """Load one pyROX opacity grid, slicing the wavelength axis on disk.
 
-    The compressed chunks are decompressed in parallel (:func:`_read_rows`), in ``pool``
-    when given, as :func:`get_opacities` shares one between the species.
+    The compressed chunks are decompressed in parallel (:func:`_read_rows`), in ``pool``,
+    as :func:`get_opacities` shares one between the species.
     """
-    if pool is None:
-        with ThreadPoolExecutor(_decode_threads()) as pool:
-            return load_pyrox_opacity(filepath, species_name, wave_min, wave_max, pool=pool)
     with h5py.File(filepath, 'r') as f:
         T_grid = f['T'][:]
         P_grid = f['P'][:] * 10.0          # Pa -> dyne/cm^2

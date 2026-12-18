@@ -422,16 +422,15 @@ def check_species(species: str, input_dir, windows_nm: Sequence[Tuple[float, flo
 # ---------------------------------------------------------------------------
 
 def peak_optical_depth(lines: Lines, mass: float, partition, mixing, column,
-                       resolution: Optional[float] = 1e5) -> np.ndarray:
+                       resolution: float = 1e5) -> np.ndarray:
     """Optical depth of every line at its centre through the layers ``column``
     (:func:`reference_atmosphere`), each layer taken at its own line centre, as a
     spectrograph of resolving power ``resolution`` sees it: the optical depth convolved
     with a Gaussian of FWHM ``ν/resolution``. The Doppler cores of the upper layers,
-    far narrower than that, then count for what they absorb. ``None`` gives the
-    unconvolved peak."""
+    far narrower than that, then count for what they absorb."""
     tau = np.zeros(lines.nu.size)
     # 1/e half-width of the instrument profile, added in quadrature to the Doppler one.
-    instrument = 0.0 if resolution is None else lines.nu / (resolution * 2.0 * np.sqrt(np.log(2.0)))
+    instrument = lines.nu / (resolution * 2.0 * np.sqrt(np.log(2.0)))
     for pressure, temperature, n_col in zip(*column):
         gamma_l = lorentz_width(lines, pressure / ATM, temperature, mixing_ratio(mixing, pressure))
         gamma_g = np.hypot(doppler_width(lines.nu, temperature, mass), instrument)
@@ -685,7 +684,6 @@ def _read_line_tables(species: Sequence[str], model_wave: np.ndarray, tau_min: f
     for s_index, name in enumerate(species):
         path = line_table_path(name, line_dir)
         if not path.exists():
-            # logger.info("No line table for %s (%s): its lines are not corrected.", name, path)
             continue
         with h5py.File(path, "r") as f:
             if int(f.attrs["grid_size"]) != full.size:

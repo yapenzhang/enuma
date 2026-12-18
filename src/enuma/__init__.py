@@ -40,7 +40,6 @@ from enuma.model.forward import forward_model, forward_model_batched, telluric_a
 from enuma.io.results import load_model_params, save_best_fit_spectrum, save_model_params
 from enuma.state import ModelConfig, ModelContext, ModelParameters
 from enuma.model.stellar import (
-    build_stellar_template,
     fetch_phoenix_spectrum,
     normalize_template,
 )
@@ -73,7 +72,6 @@ __all__ = [
     # Stellar templates
     "fetch_phoenix_spectrum",
     "normalize_template",
-    "build_stellar_template",
     # Observatory resolution (astropy site registry)
     "get_observatory",
     # Lower-level
@@ -84,7 +82,6 @@ __all__ = [
     "ModelContext",
     "ModelConfig",
     "plot_fit_results",
-    "plot_residuals_diagnostic",
     "plot_instrument_diagnostics",
     "plot_loss_history",
     "plot_timeseries_residuals",

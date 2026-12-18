@@ -165,10 +165,6 @@ class FitResult(NamedTuple):
             self.params, self.context, self.config,
             output_path=path("fit_instrument.png"),
         )
-        # plot_residuals_diagnostic(
-        #     self.params, self.context, self.config, obs_flux, self.obs_mask,
-        #     output_path=path("fit_residuals_diagnostic.png"),
-        # )
         plot_loss_history(self.losses, output_path=path("fit_loss_history.png"))
         plot_param_convergence(self.param_history, output_path=path("fit_param_convergence.png"))
 

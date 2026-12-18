@@ -50,7 +50,6 @@ logger = logging.getLogger("enuma.model.forward")
 # kernel), or a fixed user-supplied empirical kernel ("custom"; see
 # ``apply_custom_lsf``).
 # ---------------------------------------------------------------------------
-# OPACITY_GRID_R = 1e6
 
 
 def _convolve_valid(x: jnp.ndarray, kernel: jnp.ndarray) -> jnp.ndarray:
@@ -221,11 +220,9 @@ def wave_shift_prior(config: ModelConfig) -> Tuple[np.ndarray, np.ndarray]:
 
 def resolution_prior(config: ModelConfig) -> Tuple[float, float]:
     """Prior mean and σ of ``ModelParameters.resolution_level``, ln(R₀ / 1e5), from
-    ``config.priors.resolution``: about the log of its median over 1e5. A configuration
-    saved before the instrument's model may give one width per degree; the level's is
-    the first."""
+    ``config.priors.resolution``: about the log of its median over 1e5."""
     prior = config.priors.resolution
-    return float(np.log(prior.median / _R_UNIT)), float(np.ravel(prior.sigma)[0])
+    return float(np.log(prior.median / _R_UNIT)), float(prior.sigma)
 
 
 def resolution_scatter_prior(config: ModelConfig) -> Tuple[np.ndarray, np.ndarray]:
@@ -464,7 +461,6 @@ def _process_order(wave_coeffs, ln_res, pixel_dwave, start_idx, obs_wave_norm, m
         R = _R_UNIT * jnp.exp(ln_res)
         sigma_pix = (
             C_KMS / (LSF_FWHM_TO_SIGMA * dv_kms) / R
-            # * jnp.sqrt(1.0 / R ** 2 - 1.0 / OPACITY_GRID_R ** 2)
         )
         conv_flux = apply_variable_lsf(
             m_flux, sigma_pix,

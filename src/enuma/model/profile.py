@@ -1,7 +1,7 @@
 """Reference atmosphere: RFM-format .atm files + optional NOAA GDAS columns.
 
 ``standard_atmosphere`` reads the reference profiles once and interpolates T, P, and
-per-species VMR onto a target altitude grid (``get_standard_atmosphere`` for one grid). Dry species always come from the bundled MIPAS .atm file, with
+per-species VMR onto a target altitude grid. Dry species always come from the bundled MIPAS .atm file, with
 CO2/CH4/N2O brought to the observation date; T, P, and H2O can instead come from
 a date/site-specific GDAS analysis column (auto-fetched and cached from the
 public AWS mirror).
@@ -35,7 +35,6 @@ __all__ = [
     "read_atm",
     "molecule_name",
     "standard_atmosphere",
-    "get_standard_atmosphere",
     "dry_air_column",
     "build_altitude_grid",
     "mean_pressure_altitudes",
@@ -88,10 +87,7 @@ def fetch_gdas_profile(mjd: float, lat: float, lon: float,
         _download_gdas_grib(grib_path, cycle)
         profile = _extract_gdas_column(grib_path, lat, lon).squeeze(drop=True)
         keep = [v for v in ("t", "q", "gh", "o3mr", "u", "v") if v in profile.data_vars]
-        try:
-            profile[keep].to_netcdf(str(out_path), engine="h5netcdf")
-        except (ImportError, ValueError):
-            profile[keep].to_netcdf(str(out_path))
+        profile[keep].to_netcdf(str(out_path), engine="h5netcdf")
     return str(out_path)
 
 
@@ -107,10 +103,7 @@ _GDAS_BUCKET = "noaa-gfs-bdp-pds"
 
 def _download_gdas_grib(local_path: str, cycle: dt.datetime) -> None:
     """Download a cycle's GDAS GRIB2 analysis from the public AWS mirror."""
-    try:
-        import s3fs
-    except ImportError:
-        raise ImportError("s3fs is required to fetch GDAS analyses. Install with: pip install s3fs")
+    import s3fs
     fs = s3fs.S3FileSystem(anon=True)
     tried = [f"{_GDAS_BUCKET}/{t.format(c=cycle)}" for t in _GDAS_KEY_TEMPLATES]
     src = next((k for k in tried if fs.exists(k)), None)
@@ -154,11 +147,7 @@ def _extract_gdas_column(grib_path: str, lat: float, lon: float):
     where T, gh, and humidity all exist; o3mr/u/v are interpolated onto them in
     log p (held constant beyond their own range).
     """
-    try:
-        import xarray as xr
-    except ImportError:
-        raise ImportError("xarray + cfgrib are required to read GDAS GRIB2 files. "
-                          "Install with: pip install xarray cfgrib")
+    import xarray as xr
 
     def _read(short_name):
         """Return (p_hPa, values) for one variable over both level types, or None."""
@@ -208,9 +197,8 @@ _GDAS_VARIABLES = ("isobaricInhPa", "t", "q", "o3mr", "gh", "u", "v")
 
 def _read_gdas_h5(path) -> Optional[dict]:
     """The variables of a GDAS column file as float arrays, read by h5py: the columns
-    :func:`fetch_gdas_profile` caches are NetCDF4, i.e. HDF5. Fill values become NaN, as
-    xarray decodes them. None for a file h5py cannot read or a packed variable
-    (``scale_factor`` / ``add_offset``), which xarray then reads."""
+    :func:`fetch_gdas_profile` caches are NetCDF4, i.e. HDF5. None for a file h5py
+    cannot read; a packed variable (``scale_factor`` / ``add_offset``) raises."""
     try:
         with h5py.File(path, "r") as f:
             columns = {}
@@ -219,37 +207,13 @@ def _read_gdas_h5(path) -> Optional[dict]:
                     continue
                 var = f[name]
                 if "scale_factor" in var.attrs or "add_offset" in var.attrs:
-                    return None
+                    raise ValueError(f"GDAS file {path}: packed variable {name!r} "
+                                     "(scale_factor/add_offset) is not supported.")
                 values = np.asarray(var[()], dtype=float).squeeze()
-                for attr in ("_FillValue", "missing_value"):
-                    if attr in var.attrs:
-                        fill = np.asarray(var.attrs[attr], dtype=float).ravel()
-                        values = np.where(np.isin(values, fill[np.isfinite(fill)]), np.nan, values)
                 columns[name] = values
             return columns
     except OSError:
         return None
-
-
-def _read_gdas_xarray(path) -> Optional[dict]:
-    """The variables of any GDAS column file xarray reads, as float arrays; None, with a
-    warning, when it cannot."""
-    try:
-        import xarray as xr
-    except ImportError as exc:
-        logger.warning("xarray missing — cannot read GDAS profile: %s", exc)
-        return None
-    try:
-        try:
-            ds = xr.open_dataset(path, engine="h5netcdf")
-        except (ImportError, ValueError):
-            ds = xr.open_dataset(path)
-    except (FileNotFoundError, OSError) as exc:
-        logger.warning("Could not read GDAS profile '%s': %s", path, exc)
-        return None
-    ds = ds.squeeze(drop=True)
-    return {name: np.asarray(ds[name].values, dtype=float) for name in _GDAS_VARIABLES
-            if name in ds.data_vars or name in ds.coords}
 
 
 def _load_gdas_profile(path):
@@ -259,12 +223,10 @@ def _load_gdas_profile(path):
     ``u`` (eastward) / ``v`` (northward) winds are None when the column lacks them.
 
     h5py reads the columns :func:`fetch_gdas_profile` caches, which spares importing
-    xarray and pandas; xarray reads any other file."""
+    xarray and pandas."""
     columns = _read_gdas_h5(path)
     if columns is None:
-        columns = _read_gdas_xarray(path)
-        if columns is None:
-            return None
+        return None
     try:
         p, t, q, o3mr, gh = (columns[name] for name in ("isobaricInhPa", "t", "q", "o3mr", "gh"))
     except KeyError as exc:
@@ -428,18 +390,10 @@ def standard_atmosphere(
                        "/".join(g.upper() for g in gases))
     elif gases:
         year = 2000.0 + (float(obs_mjd) - 51544.0) / 365.25          # MJD 51544 = 2000-01-01
-        # first, last = _NOAA_GLOBAL_ANNUAL_MEANS[[0, -1], 0]
-        # if not first <= year < last + 1:
-        #     logger.warning("Observation at %.2f lies outside the NOAA table (%d-%d); extrapolating "
-        #                    "the CO2/CH4/N2O trend. Append the newer annual means to "
-        #                    "_NOAA_GLOBAL_ANNUAL_MEANS.", year, first, last)
-        # notes = []
         for gas in gases:
             _, unit, mipas = _NOAA_GASES[gas]
             mean = _noaa_global_mean(gas, year)
             mipas_vmr_log[gas] = mipas_vmr_log[gas] + np.log10(mean / mipas)
-            # notes.append(f"{gas.upper()} {mean:.1f} {unit} (x{mean / mipas:.3f})")
-        # logger.info("Scaled MIPAS gases to the NOAA global means at %.2f: %s.", year, ", ".join(notes))
 
     if source == "mipas":
         def mipas_at(z_grid):
@@ -455,9 +409,7 @@ def standard_atmosphere(
         raise ValueError(f"source='{source}' requires `profile_nc_path` to a column NetCDF.")
     loaded = _load_gdas_profile(profile_nc_path)
     if loaded is None:
-        raise ValueError(f"Could not read {source.upper()} profile from {profile_nc_path!r}. "
-                        #  "Run tests/test_gdas_opendata.py first."
-                         )
+        raise ValueError(f"Could not read {source.upper()} profile from {profile_nc_path!r}.")
     z_obs_km, p_obs_hpa, t_obs, vmr_h2o_obs, vmr_o3_obs, u_obs, v_obs = loaded
     xp_obs = z_obs_km * 1e5                          # km → cm
     log_p_obs_ba = np.log10(p_obs_hpa * 1e3)         # hPa → Ba (log space)
@@ -489,15 +441,6 @@ def standard_atmosphere(
             winds = (np.interp(z_grid, xp_obs, u_obs), np.interp(z_grid, xp_obs, v_obs))
         return tp, p_ref, vmr_dict, winds
     return gdas_at
-
-
-def get_standard_atmosphere(z_grid, species_list, *, source: str = "mipas",
-                            profile_nc_path: str = None, mipas_model: str = "equ",
-                            obs_mjd: Optional[float] = None):
-    """Return a (T, P, VMR-by-species, winds) reference atmosphere on ``z_grid``: that
-    of :func:`standard_atmosphere`, whose arguments the others are."""
-    return standard_atmosphere(species_list, source=source, profile_nc_path=profile_nc_path,
-                               mipas_model=mipas_model, obs_mjd=obs_mjd)(z_grid)
 
 
 # ---------------------------------------------------------------------------

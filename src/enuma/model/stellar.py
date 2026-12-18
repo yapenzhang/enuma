@@ -21,7 +21,6 @@ __all__ = [
     "fetch_phoenix_spectrum",
     "fetch_star_spectrum",
     "normalize_template",
-    "build_stellar_template",
     "build_stellar_from_config",
     "rotational_kernel",
     "apply_stellar",
@@ -156,14 +155,6 @@ def normalize_template(wave_nm: np.ndarray, flux: np.ndarray,
     return flux / np.maximum(cont, 1e-30)
 
 
-def build_stellar_template(wave_nm: np.ndarray, flux: np.ndarray,
-                           model_wave) -> jnp.ndarray:
-    """Resample the normalised template onto the model grid ``model_wave``."""
-    flux_norm = normalize_template(wave_nm, flux)
-    template = np.interp(np.asarray(model_wave), wave_nm, flux_norm, left=1.0, right=1.0)
-    return jnp.asarray(template)
-
-
 def build_stellar_from_config(fc: FitConfig, model_wave):
     """Fetch + resample the PHOENIX-NewEra template selected by ``fc`` onto
     ``model_wave``; a placeholder ``np.zeros(1)`` when stellar is off.
@@ -174,7 +165,8 @@ def build_stellar_from_config(fc: FitConfig, model_wave):
         raise ValueError("stellar_enabled=True requires stellar_teff and stellar_logg.")
     mw = np.asarray(model_wave)
     s_wave, s_flux = fetch_star_spectrum(fc, float(mw[0]), float(mw[-1]))
-    stellar_template = build_stellar_template(s_wave, s_flux, model_wave)
+    flux_norm = normalize_template(s_wave, s_flux)
+    stellar_template = jnp.asarray(np.interp(mw, s_wave, flux_norm, left=1.0, right=1.0))
     logger.info("Stellar template: PHOENIX NewEra Teff=%.0f logg=%.2f [M/H]=%.2f",
                 fc.stellar_teff, fc.stellar_logg, fc.stellar_feh)
     return stellar_template

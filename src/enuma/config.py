@@ -12,27 +12,6 @@ __all__ = ["FitConfig", "LSF_PROFILE_CHOICES"]
 #: The instrument LSF shapes (``FitConfig.lsf_profile``).
 LSF_PROFILE_CHOICES = ("gaussian", "voigt", "tophat", "custom")
 
-#: Former FitConfig fields that set a prior, by the :class:`~enuma.priors.Priors`
-#: argument that replaces each, for the error that points there.
-_MOVED_TO_PRIORS = {
-    "resolution": "resolution=LogNormal(<R>), with R itself (60_000, not 0.6)",
-    "resolution_prior": "resolution=LogNormal(sigma=<width of ln R>)",
-    "wave_prior_pix": "wave_shift=Normal(sigma=<pixels per degree>)",
-    "lsf_voigt_gamma_ratio": "lsf_gamma_ratio=LogNormal(<ratio>)",
-    "rv_kms": "rv=Normal(<km/s>)",
-    "stellar_vsini": "vsini=LogNormal(<km/s>)",
-    "temp_gp_kernel": "temperature=GaussianProcess(kernel=...)",
-    "temp_gp_sigma_k": "temperature=GaussianProcess(sigma=<K>)",
-    "temp_gp_length_scale_km": "temperature=GaussianProcess(length_scale_km=...)",
-    "h2o_gp_kernel": "h2o=GaussianProcess(kernel=...)",
-    "h2o_gp_sigma_dex": "h2o=GaussianProcess(sigma=<dex>)",
-    "h2o_gp_length_scale_km": "h2o=GaussianProcess(length_scale_km=...)",
-    "stellar_reference": "stellar_template=TemplatePrior(reference=...)",
-    "stellar_gp_sigma": "stellar_template=TemplatePrior(sigma=...)",
-    "stellar_gp_length_kms": "stellar_template=TemplatePrior(length_scale_kms=...)",
-    "line_prior_scale": "line_strength= / line_width= / line_shift=, each a σ",
-}
-
 
 @dataclass(frozen=True)
 class FitConfig:
@@ -60,16 +39,6 @@ class FitConfig:
     * **Line corrections**: the ``fit_line_*`` toggles and ``line_*`` knobs, which
       correct the strength, width and position of single lines of the line list.
     """
-
-    def __new__(cls, *args, **kwargs):
-        # The prior fields moved to Priors: say where, rather than "unexpected keyword".
-        moved = [name for name in kwargs if name in _MOVED_TO_PRIORS]
-        if moved:
-            raise TypeError(
-                f"FitConfig no longer takes {', '.join(moved)}: every prior is set with "
-                "FitConfig(priors=Priors(...)) (enuma.priors). Use "
-                + "; ".join(f"Priors({_MOVED_TO_PRIORS[name]})" for name in moved) + ".")
-        return super().__new__(cls)
 
     # ---- Species and free parameters ----
     #: Species included in the forward model. Each needs an opacity grid

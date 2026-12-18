@@ -48,12 +48,6 @@ def hjert(x, a):
     return re
 
 
-# def _ljert(x, a):
-#     """L(x, a) = Im[w(x + i·a)].  Helper for the custom JVP."""
-#     _, im = _wofz(x, a)
-#     return im
-
-
 @hjert.defjvp
 def _hjert_jvp(primals, tangents):
     x, a = primals

@@ -1,8 +1,7 @@
 """Single-exposure diagnostic plots + shared fit diagnostics.
 
 `plot_fit_results` writes the spectrum/residual panels plus a VMR + temperature
-profile figure. `plot_residuals_diagnostic` bins residuals by model line depth
-to disentangle LSF/wing vs saturation/RT error modes. `plot_instrument_diagnostics`,
+profile figure. `plot_instrument_diagnostics`,
 `plot_loss_history`, and `plot_param_convergence` are reused by the time-series
 diagnostics (see :mod:`enuma.plotting.timeseries`).
 """
@@ -28,7 +27,6 @@ from enuma.state import ModelConfig, ModelContext, ModelParameters
 
 __all__ = [
     "plot_fit_results",
-    "plot_residuals_diagnostic",
     "plot_instrument_diagnostics",
     "plot_param_convergence",
     "plot_loss_history",
@@ -40,9 +38,6 @@ def _set_plot_style(size=13):
     plt.rcParams.update(plt.rcParamsDefault)
     plt.rcParams.update({
         'font.size': size,
-        # 'font.family': 'sans-serif',
-        # 'font.serif': 'Helvetica',
-        # 'pdf.fonttype': 42,
         "xtick.labelsize": size,   
         "ytick.labelsize": size,   
         "xtick.direction": 'in', 
@@ -51,14 +46,6 @@ def _set_plot_style(size=13):
         'xtick.top': True,
         "xtick.minor.visible": True,
         "ytick.minor.visible": True,
-        # "xtick.major.size": 7,
-        # "xtick.minor.size": 3.5,
-        # "xtick.major.width": 2,
-        # "xtick.minor.width": 2,
-        # "ytick.major.size": 7,
-        # "ytick.minor.size": 3.5,
-        # "ytick.major.width": 2,
-        # "ytick.minor.width": 2,
         "lines.linewidth": 1.,   
         'image.origin': 'lower',
         'image.cmap': 'magma',
@@ -114,9 +101,7 @@ def _plot_spectrum_figure(continuum, wave_nm, obs_flux_np, flux_opt,
     """Multi-row spectrum + residual panels (3 orders per row).
 
     Each flux panel overlays the observation, the full model, the fitted
-    continuum, the telluric transmission (``flux_telluric``), and the
-    telluric-divided observation (``obs / telluric``), which approximates the
-    stellar spectrum once the atmosphere is removed.
+    continuum, and the telluric transmission (``flux_telluric``).
     """
     n_orders = obs_flux_np.shape[0]
     n_cols = 3
@@ -141,17 +126,7 @@ def _plot_spectrum_figure(continuum, wave_nm, obs_flux_np, flux_opt,
             fx.plot(wave_nm[i], obs_flux_np[i], 'k-', label=lab_data, alpha=0.9, linewidth=1)
             fx.plot(wave_nm[i], flux_opt[i], 'C1-', label=lab_opt, alpha=0.9, linewidth=1)
 
-            # Disentangle the two components: the telluric transmission, and the
-            # telluric-divided observation that approximates the stellar spectrum.
-            # The division is unreliable in saturated telluric cores, so mask pixels
-            # where the telluric transmission drops below 0.1.
             fx.plot(wave_nm[i], flux_telluric[i], 'C0-', label=lab_tell, alpha=0.7, linewidth=1)
-            # with np.errstate(divide='ignore', invalid='ignore'):
-            #     stellar_approx = obs_flux_np[i] / flux_telluric[i]
-            # stellar_approx = np.where(flux_telluric[i] > 0.1, stellar_approx, np.nan)
-            # if obs_mask_np is not None:
-            #     stellar_approx = np.where(obs_mask_np[i], stellar_approx, np.nan)
-            # fx.plot(wave_nm[i], stellar_approx, 'C3-', label=lab_star, alpha=0.6, linewidth=1)
 
             residuals = obs_flux_np[i] - flux_opt[i]
             if obs_mask_np is not None:
@@ -180,7 +155,6 @@ def _plot_spectrum_figure(continuum, wave_nm, obs_flux_np, flux_opt,
 
     axes[-1].set_xlabel("Wavelength (nm)")
     fig.savefig(output_path)
-    # plt.show()
     plt.close(fig)
 
 
@@ -270,72 +244,6 @@ def _plot_profile_figure(optimized_params, context, fit_species, output_path,
     fig.tight_layout()
     fig.savefig(output_path)
     plt.close(fig)
-
-
-def plot_residuals_diagnostic(
-    optimized_params: ModelParameters,
-    context: ModelContext,
-    config: ModelConfig,
-    obs_flux: jnp.ndarray,
-    obs_mask: jnp.ndarray = None,
-    n_bins: int = 20,
-    output_path: str = "residuals_diagnostic.png",
-):
-    """Bin residuals by model line depth to diagnose dominant error mode.
-
-    Expected residual-RMS scaling with line depth d = 1 - model_flux:
-      - d^0: noise / continuum bias / wavelength solution
-      - d^1: LSF wing/shape mismatch
-      - d^2+: saturation, RT nonlinearity
-    """
-
-    model_flux = jax.device_get(forward_model(optimized_params, context, config))
-    obs_np = jax.device_get(obs_flux)
-    # Zero-model pixels divide to inf/nan; the np.isfinite keep-filter below drops them.
-    with np.errstate(divide="ignore", invalid="ignore"):
-        residuals = obs_np / model_flux - 1.0
-
-    if obs_mask is not None:
-        mask = jax.device_get(obs_mask).astype(bool)
-    else:
-        mask = np.ones_like(model_flux, dtype=bool)
-
-    flat_model = model_flux.flatten()
-    flat_resid = residuals.flatten()
-    keep = mask.flatten() & np.isfinite(flat_model) & np.isfinite(flat_resid)
-    flat_model = flat_model[keep]
-    flat_resid = flat_resid[keep]
-
-    # Bin by model_flux. Restrict to [0, 1.05] to avoid wild points.
-    lo, hi = 0.0, min(float(np.nanmax(flat_model)) * 1.05, 1.2)
-    bin_edges = np.linspace(lo, hi, n_bins + 1)
-    bin_idx = np.clip(np.digitize(flat_model, bin_edges) - 1, 0, n_bins - 1)
-
-    rms = np.full(n_bins, np.nan)
-    for b in range(n_bins):
-        sel = bin_idx == b
-        if sel.sum() > 5:
-            rms[b] = np.sqrt(np.mean(flat_resid[sel] ** 2))
-    bin_centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
-    valid = np.isfinite(rms) & (bin_centers < 1)
-    bin_centers, rms = bin_centers[valid], rms[valid]
-    ref_d1 = 1.0 / np.sqrt(bin_centers) * rms[-1]
-
-    # RMS vs depth, log-log, with a reference power law.
-    fig, ax = plt.subplots(figsize=(5, 4))
-    ax.loglog(bin_centers, rms, 'ro-', markersize=5, label='RMS')
-    ax.loglog(bin_centers, ref_d1, 'C0--', alpha=0.7, label=r'$\propto F^{-1/2}$')
-    ax.set_xlabel("Model flux")
-    ax.set_ylabel("Residual RMS")
-    ax.set_title("Residual RMS vs Line Depth")
-    ax.legend(fontsize='small')
-    ax.grid(True, alpha=0.3, which='both')
-    ax.minorticks_on()
-
-    fig.tight_layout()
-    fig.savefig(output_path)
-    plt.close(fig)
-    # logger.info("Saved residual → %s", output_path)
 
 
 def plot_instrument_diagnostics(
@@ -457,4 +365,3 @@ def plot_loss_history(losses, output_path: str = "fit_loss_history.png") -> None
     fig.tight_layout()
     fig.savefig(output_path)
     plt.close(fig)
-    # logger.info("Saved loss history → %s", output_path)
