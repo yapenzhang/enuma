@@ -27,7 +27,7 @@ import jax
 import jax.numpy as jnp
 from jax.scipy.linalg import solve_triangular
 
-from enuma.constants import MATMUL_PRECISION
+from enuma.backend import MATMUL_PRECISION
 
 __all__ = [
     "band_to_blocks",

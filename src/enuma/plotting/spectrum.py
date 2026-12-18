@@ -14,15 +14,8 @@ import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
 
-from enuma.model.forward import (
-    continuum_flux,
-    corrected_wave,
-    expand_tp_profiles,
-    forward_model,
-    legendre_polyval,
-    resolving_power,
-    telluric_only,
-)
+from enuma.model.forward import continuum_flux, expand_tp_profiles, forward_model, telluric_only
+from enuma.model.instrument import corrected_wave, legendre_polyval, resolving_power
 from enuma.state import ModelConfig, ModelContext, ModelParameters
 
 __all__ = [

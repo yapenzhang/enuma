@@ -14,19 +14,14 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from enuma._paths import add_suffix, output_paths
-from enuma.model.forward import (
-    corrected_wave,
-    expand_tp_profiles,
-    exposures,
-    forward_model_batched,
-    resolving_power,
-)
+from enuma.model.forward import expand_tp_profiles, forward_model_batched
+from enuma.model.instrument import corrected_wave, resolving_power
 from enuma.plotting.spectrum import (
     plot_instrument_diagnostics,
     plot_loss_history,
     plot_param_convergence,
 )
-from enuma.state import DRY_PREFIX
+from enuma.state import DRY_PREFIX, exposures
 
 __all__ = [
     "plot_timeseries_residuals",
@@ -41,7 +36,7 @@ logger = logging.getLogger("enuma.plotting.timeseries")
 
 def night_wave(result) -> np.ndarray:
     """``(O, P)`` wavelengths (nm) of a night's pixels under the fitted wavelength
-    solution (:func:`~enuma.model.forward.corrected_wave`), averaged over the exposures
+    solution (:func:`~enuma.model.instrument.corrected_wave`), averaged over the exposures
     when it is fitted per exposure: the axis of the plots of night-mean quantities."""
     wave = corrected_wave(result.params, result.context)
     return wave.mean(axis=0) if wave.ndim == 3 else wave
@@ -61,7 +56,7 @@ def plot_timeseries_residuals(result, output_path: str = "timeseries_residuals.p
     ``resid_n`` over the exposures against wavelength. By default it is
     ``output_path`` with ``_std`` before the extension.
 
-    ``result`` is a :class:`enuma.inference.fit.FitResult` from a time-series fit;
+    ``result`` is a :class:`enuma.inference.result.FitResult` from a time-series fit;
     ``model`` its best-fit model (:func:`~enuma.model.forward.forward_model_batched`)
     when already computed.
     """
@@ -132,7 +127,7 @@ def _timeseries_profiles(result) -> dict:
     """Batched per-exposure T and H2O profiles for a time-series :class:`FitResult`.
 
     Expands each exposure's profile latents, its own or the night's shared ones (the
-    exposures of :func:`enuma.model.forward.exposures`), with the canonical
+    exposures of :func:`enuma.state.exposures`), with the canonical
     forward-model formula (:func:`enuma.model.forward.expand_tp_profiles`).
     Returns numpy arrays keyed by name; the per-exposure 2D arrays are
     ``(n_layers, N)`` so a column is one exposure (line family) and a row is one
@@ -188,7 +183,7 @@ def plot_timeseries_profiles(result, output_path: str = "timeseries_profiles.pdf
     offset) as altitude×time heatmaps, restricted to the sensitivity band
     ``altitude_band_km`` (above it the spectrum barely constrains the profiles).
 
-    ``result`` is a :class:`enuma.inference.fit.FitResult` from a time-series fit.
+    ``result`` is a :class:`enuma.inference.result.FitResult` from a time-series fit.
     """
     prof = _timeseries_profiles(result)
     x, xlabel = _timeseries_time_axis(result)
@@ -258,7 +253,7 @@ def plot_timeseries_parameters(result, output_path: str = "timeseries_parameters
     transparency correlations are visible. Shared scalars (vsini, systemic RV,
     mean R) are annotated in the title.
 
-    ``result`` is a :class:`enuma.inference.fit.FitResult` from a time-series fit.
+    ``result`` is a :class:`enuma.inference.result.FitResult` from a time-series fit.
     """
     ctx, p = result.context, result.params
     x, xlabel = _timeseries_time_axis(result)
@@ -341,11 +336,11 @@ def plot_timeseries_diagnostics(result, output_dir: str, suffix: str = "", *,
     """Write the full time-series diagnostic set to ``output_dir``, every file name
     ending in ``_<suffix>`` when ``suffix`` is given (``residuals_<suffix>.pdf``).
 
-    Mirrors the single-exposure :meth:`enuma.inference.fit.FitResult.plot`: residual
+    Mirrors the single-exposure :meth:`enuma.inference.result.FitResult.plot`: residual
     disentangle image, atmospheric profiles, parameter timelines, instrument
     R(λ)/wave-shift, loss history, and parameter-convergence traces.
 
-    ``result`` is a :class:`enuma.inference.fit.FitResult` from a time-series fit;
+    ``result`` is a :class:`enuma.inference.result.FitResult` from a time-series fit;
     ``model`` its best-fit model when already computed.
     """
     path = output_paths(output_dir, suffix)

@@ -2,6 +2,7 @@ import logging
 from typing import Union
 
 __all__ = [
+    "MATMUL_PRECISION",
     "set_device",
     "set_log_level",
 ]
@@ -18,6 +19,11 @@ jax.config.update("jax_enable_x64", True)
 
 # Backend discovery logs a TPU/GPU probe failure at INFO on every CPU-only run.
 logging.getLogger("jax._src.xla_bridge").setLevel(logging.WARNING)
+
+# Precision of every matmul in the forward model. JAX's GPU default
+# (TF32 on Ampere, ~3 significant digits) is coarse enough to roughen the loss
+# surface and stall the fit; "highest" is the operands' full precision (a no-op on CPU).
+MATMUL_PRECISION = "highest"
 
 
 def set_device(device: str = "cpu"):

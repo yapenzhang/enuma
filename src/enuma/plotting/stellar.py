@@ -35,7 +35,7 @@ def plot_stellar_template(result, output_path: str = "stellar_template.pdf"):
     above half the prior σ), e.g. under saturated telluric lines, where the template
     falls back to the reference.
 
-    ``result`` is a :class:`~enuma.inference.fit.FitResult` with ``stellar`` set.
+    ``result`` is a :class:`~enuma.inference.result.FitResult` with ``stellar`` set.
     """
     t = result.stellar
     n_orders = t.wave.shape[0]
@@ -72,7 +72,7 @@ def plot_static_residuals(result, output_path: str = "static_residuals.pdf", mod
     structure here. The time-series residual image subtracts exactly this mean, so
     this plot is its complement.
 
-    ``result`` is a :class:`~enuma.inference.fit.FitResult` from a time-series fit;
+    ``result`` is a :class:`~enuma.inference.result.FitResult` from a time-series fit;
     ``model`` its best-fit model (:func:`~enuma.model.forward.forward_model_batched`)
     when already computed.
     """
@@ -145,7 +145,7 @@ def plot_stellar_diagnostics(result, output_dir: str, suffix: str = "", *,
     template itself as ``stellar_template.npz``, every file name ending in
     ``_<suffix>`` when ``suffix`` is given (``stellar_template_<suffix>.npz``).
 
-    ``result`` is a :class:`~enuma.inference.fit.FitResult` with ``stellar`` set;
+    ``result`` is a :class:`~enuma.inference.result.FitResult` with ``stellar`` set;
     ``model`` its best-fit model when already computed.
     """
     path = output_paths(output_dir, suffix)

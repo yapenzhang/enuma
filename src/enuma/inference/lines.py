@@ -30,7 +30,7 @@ import numpy as np
 from scipy import sparse
 
 from enuma.config import FitConfig
-from enuma.inference.profile_modes import (
+from enuma.inference.information import (
     _free_sites,
     _line_columns_K,
     _middle_exposure,
@@ -154,12 +154,12 @@ class LineInfo(NamedTuple):
 
 
 def line_posterior(result, information=None) -> LineInfo:
-    """What a :class:`~enuma.inference.fit.FitResult` measures of its line corrections:
+    """What a :class:`~enuma.inference.result.FitResult` measures of its line corrections:
     the retrieval σ of each, ``√diag Ŝ`` with ``Ŝ = (Kᵀ S_y⁻¹ K + S_a⁻¹)⁻¹`` and ``K``
     re-evaluated at the best fit, every other free parameter retrieved jointly
     (:func:`~enuma.inference.profile_modes.profile_posterior` does the same for the
     profiles). ``information`` is
-    :func:`~enuma.inference.profile_modes.best_fit_information` of ``result``, when
+    :func:`~enuma.inference.information.best_fit_information` of ``result``, when
     already computed."""
     free = _free_sites(result)
     names = [name for name in LINE_SITES if name in free]
@@ -175,7 +175,7 @@ def line_posterior(result, information=None) -> LineInfo:
 
 
 def line_table(result) -> Dict[str, np.ndarray]:
-    """The line corrections of a :class:`~enuma.inference.fit.FitResult`, one row per
+    """The line corrections of a :class:`~enuma.inference.result.FitResult`, one row per
     corrected line, as columns by name: the line (``species``, ``iso``, ``nu`` in cm⁻¹,
     ``wave_nm``, the listed strength ``sw``, its ``row`` in the line list and its peak
     optical depth ``tau_peak``), and each correction with its retrieval σ

@@ -4,8 +4,9 @@ that the optimiser differentiates through, :class:`~enuma.state.ModelContext`
 fixed per setup but JAX-traced (grids, opacities), and :class:`~enuma.state.ModelConfig` 
 for static configuration.
 """
-from typing import Dict, NamedTuple, Optional, Tuple
+from typing import Dict, Iterator, NamedTuple, Optional, Sequence, Tuple
 
+import jax
 import jax.numpy as jnp
 
 from enuma.priors import Priors
@@ -17,6 +18,9 @@ __all__ = [
     "sites_to_params",
     "ModelContext",
     "ModelConfig",
+    "exposure_inputs",
+    "exposure_slice",
+    "exposures",
 ]
 
 DRY_PREFIX = "dry_vmr_"
@@ -35,7 +39,7 @@ class ModelParameters(NamedTuple):
     #: each order's departure from the instrument's log-resolution model, a Legendre
     #: series across the order in its own coordinate (``ModelContext.res_x``),
     #: (n_orders, n_resolution_coeffs), constant term first; the order's ln R is
-    #: :func:`~enuma.model.forward.order_ln_resolution`
+    #: :func:`~enuma.model.instrument.order_ln_resolution`
     resolution_coeffs: jnp.ndarray
     #: continuum spline coefficients (n_orders, n_cont_nodes)
     continuum_coeffs: jnp.ndarray
@@ -220,3 +224,46 @@ class ModelConfig(NamedTuple):
         """The leading axis of site ``name``: ``(n_exp,)`` when it has one value per
         exposure, else ``()``."""
         return (self.n_exp,) if (self.n_exp and name in self.per_exposure) else ()
+
+
+# The fields of a night that differ between exposures: the parameters it may fit per
+# exposure (rv_systemic / ln_vsini are always shared), and the context's per-exposure
+# geometry (wind_v_los only with winds).
+_EXPOSURE_PARAMS = ("t_latent", "h2o_latent", "continuum_coeffs", "wave_coeffs",
+                    "resolution_coeffs", "resolution_level", "dry_vmr_scalars")
+_EXPOSURE_CTX = ("airmass", "baryrv", "wind_v_los")
+
+
+def exposure_inputs(params: ModelParameters, ctx: ModelContext,
+                    config: ModelConfig) -> dict:
+    """The per-exposure fields of a night by name, each with a leading ``(N,)`` axis,
+    for :func:`jax.lax.map` / :func:`jax.lax.scan` over exposures."""
+    def stack(value, site_name):
+        """Pass a per-exposure leaf through; broadcast a shared leaf to ``(N, …)``."""
+        v = jnp.asarray(value)
+        return v if site_name in config.per_exposure else jnp.broadcast_to(v, (config.n_exp,) + v.shape)
+
+    mapped = {name: stack(getattr(params, name), name) for name in _EXPOSURE_PARAMS[:-1]}
+    mapped["dry_vmr_scalars"] = {s: stack(v, f"{DRY_PREFIX}{s}") for s, v in params.dry_vmr_scalars.items()}
+    mapped.update(airmass=ctx.airmass, baryrv=ctx.baryrv)
+    if config.wind_enabled:
+        mapped["wind_v_los"] = ctx.wind_v_los                  # (N, n_layers)
+    return mapped
+
+
+def exposure_slice(params: ModelParameters, ctx: ModelContext,
+                   ex: dict) -> Tuple[ModelParameters, ModelContext]:
+    """Single-exposure ``(params, ctx)`` from one slice of :func:`exposure_inputs`
+    (other keys of ``ex`` are ignored)."""
+    return (params._replace(**{name: ex[name] for name in _EXPOSURE_PARAMS}),
+            ctx._replace(**{name: ex[name] for name in _EXPOSURE_CTX if name in ex}))
+
+
+def exposures(params: ModelParameters, ctx: ModelContext, config: ModelConfig,
+              indices: Optional[Sequence[int]] = None
+              ) -> Iterator[Tuple[ModelParameters, ModelContext]]:
+    """Single-exposure ``(params, ctx)`` of every exposure of a night, or of those at
+    ``indices``, one after the other: for loops on the host."""
+    mapped = exposure_inputs(params, ctx, config)
+    for i in range(config.n_exp) if indices is None else indices:
+        yield exposure_slice(params, ctx, jax.tree_util.tree_map(lambda a: a[i], mapped))

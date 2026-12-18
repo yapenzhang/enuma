@@ -6,16 +6,18 @@ import numpy as np
 
 from enuma.config import FitConfig
 from enuma.constants import C_KMS
+from enuma.model.atmosphere import (
+    build_altitude_grid,
+    build_profile_priors,
+    build_reference_atmosphere,
+)
 from enuma.model.lines import load_line_tables
-from enuma.model.opacity import OpacityGridInfo, get_opacities, mesh_splines
-from enuma.model.profile import build_altitude_grid, build_profile_priors, build_reference_atmosphere
+from enuma.model.opacity import load_opacities, mesh_splines, opacities_for
 from enuma.model.stellar import build_stellar_from_config
 from enuma.observation import ObsMetaData
 from enuma.state import DRY_PREFIX, ModelConfig, ModelContext
 
 __all__ = [
-    "load_opacities",
-    "opacities_for",
     "setup_model",
 ]
 
@@ -56,7 +58,7 @@ def _order_metadata(model_wave, obs_wave) -> Tuple[int, dict]:
     obs_wave_norm = (obs_wave_np - obs_mean) / obs_half
 
     # The terms of the log-resolution model on each order's model chunk
-    # (forward.order_ln_resolution): the order's own coordinate, as obs_wave_norm's, and
+    # (instrument.order_ln_resolution): the order's own coordinate, as obs_wave_norm's, and
     # D = ln(λ / (dλ/dpix)) of its pixels, constant past its ends. The references are
     # the means of ln λ (where R₀ is quoted) and D over the observed pixels.
     disp = np.log(obs_wave_np / np.abs(np.gradient(obs_wave_np, axis=1)))
@@ -76,45 +78,6 @@ def _order_metadata(model_wave, obs_wave) -> Tuple[int, dict]:
         res_disp=res_disp,                  # (n_orders, order_size) D on the chunk
         res_ref=np.array([np.log(obs_wave_np).mean(), disp.mean()]),   # ln λ_ref, D_ref
     )
-
-
-def _opacity_wave_range(obs_wave) -> Tuple[float, float]:
-    """Padded (min, max) wavelength span to load opacities over."""
-    OPACITY_WAVE_PAD_FRAC = 0.01
-    return (float(obs_wave[0, 0]) * (1.0 - OPACITY_WAVE_PAD_FRAC),
-            float(obs_wave[-1, -1]) * (1.0 + OPACITY_WAVE_PAD_FRAC))
-
-
-def load_opacities(fit_config: FitConfig, *obs_waves) -> Tuple[dict, OpacityGridInfo, np.ndarray]:
-    """The opacity grids over the padded span of an observed wavelength grid, or of
-    several, such as the nights of :func:`~enuma.inference.fit.fit_nights`, which
-    then share one set: ``({species: grid}, mesh, wave)``, as
-    :func:`~enuma.model.opacity.get_opacities` returns them."""
-    lo, hi = zip(*(_opacity_wave_range(w) for w in obs_waves))
-    return get_opacities(list(fit_config.species), (min(lo), max(hi)),
-                         opacity_dir=fit_config.opacity_dir)
-
-
-def _slice_opacities(opacities: Tuple[dict, OpacityGridInfo, np.ndarray],
-                     wave_range: Tuple[float, float]) -> Tuple[dict, OpacityGridInfo, np.ndarray]:
-    """Slice prebuilt opacity grids (from :func:`load_opacities`) to ``wave_range``.
-    """
-    full_grids, mesh, full_wave = opacities
-    w_lo, w_hi = wave_range
-    i0 = int(np.searchsorted(full_wave, w_lo))
-    i1 = int(np.searchsorted(full_wave, w_hi, side="right"))
-    if i0 >= i1:
-        raise ValueError(f"No prebuilt opacity data in range {w_lo:.3f}-{w_hi:.3f} nm.")
-    sub_wave = full_wave[i0:i1]
-    sub_grids = {s: g[..., i0:i1] for s, g in full_grids.items()}
-    return sub_grids, mesh, sub_wave
-
-
-def opacities_for(opacities: Tuple[dict, OpacityGridInfo, np.ndarray],
-                  obs_wave) -> Tuple[dict, OpacityGridInfo, np.ndarray]:
-    """The grids of :func:`load_opacities` over the padded span of ``obs_wave``, the
-    model grid of :func:`setup_model`."""
-    return _slice_opacities(opacities, _opacity_wave_range(obs_wave))
 
 
 def _bspline_basis(x, knots, degree: int) -> np.ndarray:
@@ -205,8 +168,8 @@ def setup_model(fit_config: FitConfig, obs_wave, obs_meta: ObsMetaData, *,
     ``obs_meta``. The per-exposure terms (airmass, barycentric RV, line-of-sight winds)
     carry a leading ``(N,)`` axis for a night, as do the parameters
     ``config.per_exposure`` names (the ``*_per_exposure`` knobs of ``fit_config``).
-    ``opacities`` are grids from :func:`load_opacities` that several setups share,
-    sliced to ``obs_wave``; without them, the grids for ``obs_wave`` are loaded.
+    ``opacities`` are grids from :func:`~enuma.model.opacity.load_opacities` that several
+    setups share, sliced to ``obs_wave``; without them, the grids for ``obs_wave`` are loaded.
 
     Everything is computed with NumPy (the reference atmosphere in float64) and put on
     the device at once at the end: run op by op, JAX would compile each operation on

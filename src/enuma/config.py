@@ -7,10 +7,12 @@ from typing import Optional, Tuple
 
 from enuma.priors import Priors
 
-__all__ = ["FitConfig", "LSF_PROFILE_CHOICES"]
+__all__ = ["FitConfig", "LSF_PROFILE_CHOICES", "REFERENCE_PROFILE_CHOICES"]
 
 #: The instrument LSF shapes (``FitConfig.lsf_profile``).
 LSF_PROFILE_CHOICES = ("gaussian", "voigt", "tophat", "custom")
+
+REFERENCE_PROFILE_CHOICES = ("mipas", "gdas")
 
 
 @dataclass(frozen=True)
@@ -239,7 +241,7 @@ class FitConfig:
     #: Fit a strength correction ``ln(S / S_list)`` for every line of the line tables
     #: that is strong enough (``line_strength_tau_min``) and that the spectrum measures
     #: (``line_min_singular_value``). The tables are built once, with
-    #: :func:`~enuma.model.lines.build_line_table`.
+    #: :func:`~enuma.model.linelist.build_line_table`.
     fit_line_strengths: bool = False
     #: Fit a correction ``ln(γ / γ_list)`` of the collisional half-width of the strong
     #: lines (``line_width_tau_min``), with their strength: needs ``fit_line_strengths``.

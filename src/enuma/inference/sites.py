@@ -12,7 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from enuma.config import FitConfig
-from enuma.model.forward import resolution_prior, resolution_scatter_prior, wave_shift_prior
+from enuma.constants import R_UNIT
 from enuma.state import (
     DRY_PREFIX,
     ModelConfig,
@@ -81,6 +81,28 @@ def _normal(prior) -> Tuple[float, float]:
     return prior.loc, prior.sigma
 
 
+def wave_shift_prior(config: ModelConfig) -> Tuple[np.ndarray, np.ndarray]:
+    """Prior mean and σ (pixels) of the wavelength-shift coefficients, constant term
+    first, from ``config.priors.wave_shift``. NumPy constants, so that building them
+    compiles nothing."""
+    return config.priors.wave_shift.coefficients(config.n_wave_coeffs)
+
+
+def resolution_prior(config: ModelConfig) -> Tuple[float, float]:
+    """Prior mean and σ of ``ModelParameters.resolution_level``, ln(R₀ / 1e5), from
+    ``config.priors.resolution``: about the log of its median over 1e5."""
+    prior = config.priors.resolution
+    return float(np.log(prior.median / R_UNIT)), float(prior.sigma)
+
+
+def resolution_scatter_prior(config: ModelConfig) -> Tuple[np.ndarray, np.ndarray]:
+    """Prior mean and σ of each order's departure from the instrument's log-resolution
+    model (``ModelParameters.resolution_coeffs``), constant term first: about 0, with
+    the widths of ``config.priors.resolution_scatter``."""
+    n = config.n_resolution_coeffs
+    return np.zeros(n), config.priors.resolution_scatter_widths(n)
+
+
 # The T and H2O profiles: x − x_a = basis @ latent, the basis S_a^½ (or S_a^½ V_k once
 # enuma.inference.profile_modes keeps the measured modes), so the latents are N(0, I).
 # The GP priors (priors.temperature, priors.h2o) are in the basis, built by the setup.
@@ -96,7 +118,7 @@ _H2O_LATENT = Param(
     prior=lambda c, cfg: (0.0, 1.0),
     is_free=lambda f: "h2o" in resolve_fit_species(f),
 )
-# The resolving power of every order (forward.order_ln_resolution): the instrument's
+# The resolving power of every order (instrument.order_ln_resolution): the instrument's
 # model, ln R = level + κ (D − D_ref) + b P₂(x) with D = ln(λ / (dλ/dpix)) from the
 # wavelength grid, plus the order's departure, a Legendre series across it. The level
 # (priors.resolution, how well the instrument's R is known), κ

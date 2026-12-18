@@ -82,7 +82,7 @@ To build the input data :class:`~enuma.observation.Spectra` by hand:
               ),
     )
 
-Alternatively, :func:`~enuma.io.data_loader.load_fits_spectra` reads the spectra from 
+Alternatively, :func:`~enuma.observation.load_fits_spectra` reads the spectra from 
 a FITS file with ``FLUX``, ``FLUX_ERR`` and ``WAVE`` extensions (names configurable with
 ``ext_flux``/``ext_err``/``ext_wave``). Pass the metadata through the FITS header (ESO keywords), 
 FITS extensions, or keyword aruguments.
@@ -93,7 +93,7 @@ FITS extensions, or keyword aruguments.
 Preprocessing data
 ------------------
 
-Once loaded, the data will be passed through :func:`~enuma.io.data_loader.prepare_spectra`, 
+Once loaded, the data will be passed through :func:`~enuma.observation.prepare_spectra`, 
 which
 
 * masks the pixels whose flux or error is not finite, besides those ``mask`` leaves out;
@@ -349,7 +349,7 @@ return a :class:`~enuma.inference.fit.FitResult` with the following fields:
      - Loss (i.e. negative log-likelihood) history.
    * - ``data``, ``obs_mask``
      - The :class:`~enuma.observation.Spectra` the fit used, masked and normalised by
-       :func:`~enuma.io.data_loader.prepare_spectra`, and the pixel mask the
+       :func:`~enuma.observation.prepare_spectra`, and the pixel mask the
        likelihood used (:func:`~enuma.inference.fit.likelihood_mask`).
    * - ``context``, ``config``
      - Model context (opacities, reference atmosphere) and static model configuration. 
@@ -453,7 +453,7 @@ diagnostic plots into it:
 
 ``model_params.pkl``
     The best fit: the fields of the ``FitResult`` as a pickled dict.
-    :func:`~enuma.io.results.load_model_params` rebuilds the ``FitResult`` from it:
+    :func:`~enuma.inference.result.load_model_params` rebuilds the ``FitResult`` from it:
 
     .. code-block:: python
 

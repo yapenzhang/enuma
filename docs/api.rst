@@ -8,6 +8,5 @@ API reference
 
    model.rst
    inference.rst
-   io.rst
    plotting.rst
    core.rst

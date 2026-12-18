@@ -15,6 +15,13 @@ Forward model
    :no-inheritance-diagram:
 
 
+Instrument response
+-------------------
+
+.. automodapi:: enuma.model.instrument
+   :no-inheritance-diagram:
+
+
 Setup
 -----
 
@@ -36,10 +43,24 @@ Line list, line tables and line corrections
    :no-inheritance-diagram:
 
 
+Line-list builder
+-----------------
+
+.. automodapi:: enuma.model.linelist
+   :no-inheritance-diagram:
+
+
 Reference atmosphere & GP priors
 --------------------------------
 
-.. automodapi:: enuma.model.profile
+.. automodapi:: enuma.model.atmosphere
+   :no-inheritance-diagram:
+
+
+GDAS profiles
+-------------
+
+.. automodapi:: enuma.model.gdas
    :no-inheritance-diagram:
 
 

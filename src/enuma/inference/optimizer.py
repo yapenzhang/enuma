@@ -178,7 +178,7 @@ def optimize(misfit: Callable[[Dict[str, jnp.ndarray]],
     ``K_iᵀ S_ε⁻¹ K_i`` at the state ``sites``:
     one ``(index, K_eᵀ S_ε,e⁻¹ K_e)`` per exposure, the matrix possibly as a function
     that returns it (see :class:`_ShatInv` and
-    :func:`~enuma.inference.profile_modes.gauss_newton_blocks`). The fit stops once the
+    :func:`~enuma.inference.information.gauss_newton_blocks`). The fit stops once the
     Gauss-Newton step would lower the loss by less than ``tolerance``
     (``d_i² < 2 tolerance``), or after ``max_iterations``.
 

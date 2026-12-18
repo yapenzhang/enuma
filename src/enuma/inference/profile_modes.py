@@ -1,35 +1,8 @@
 """Profile modes: the directions of the T and H2O profiles that a spectrum measures.
 
-The notation is that of Rodgers (2000), *Inverse Methods for Atmospheric Sounding:
-Theory and Practice*, linearised about a parameter point::
-
-    x      state vector: every free element of the fit, the per-layer T and H2O
-           deviations x_p first, then the other free parameters x_b (dry-species
-           column offsets, LSF, wavelength solution, continuum, stellar RV, ln vsini)
-    S_a    a priori covariance: the GP priors on x_p
-           (:func:`enuma.model.profile.build_profile_priors`), diagonal on x_b
-    y      the observed spectrum, S_ε its noise covariance (diagonal, err²)
-    F(x)   the forward model, K = ∂F/∂x its weighting functions (Jacobian)
-    Ŝ      retrieval covariance (Kᵀ S_ε⁻¹ K + S_a⁻¹)⁻¹
-    A      averaging kernel Ŝ Kᵀ S_ε⁻¹ K
-    K̃      pre-whitened weighting functions S_ε^-½ K S_a^½ = U Λ Vᵀ
-    λ_i    singular values of K̃
-    d_s    degrees of freedom for signal (DOFS), tr A = Σ λ_i² / (1 + λ_i²)
-
-In the code ``KtSeK`` is ``Kᵀ S_ε⁻¹ K``, ``Sa_sqrt`` is ``S_a^½`` (for a profile the
-Cholesky factor ``*_prior_chol``; any square root gives the same ``λ_i`` and modes),
-``Shat`` is ``Ŝ`` and ``lam`` is ``λ``.
-
-Everything here is a block of the one ``Ŝ`` of the whole state. The block of the
-elements ``k`` (one profile, say), with every other free element ``r`` retrieved
-jointly, is::
-
-    Ŝ_kk = (K_kᵀ S_y⁻¹ K_k + S_a,k⁻¹)⁻¹,    S_y = S_ε + K_r S_a,r K_rᵀ
-
-The others' prior uncertainty enters as extra noise, correlated across pixels
-(Rodgers's forward-model parameters ``b``), so each profile is a retrieval of the
-standard form with ``S_ε`` replaced by ``S_y``: below, ``K̃`` and ``λ_i`` are those of
-``S_y^-½ K_k S_a,k^½``.
+The notation is that of :mod:`enuma.inference.information`; ``K̃`` and ``λ_i`` of a
+profile ``k`` are those of ``S_y^-½ K_k S_a,k^½``, with every other free element
+retrieved jointly.
 
 In prior-whitened coordinates, ``x_p = S_a^½ z``, the spectrum measures the component
 of ``z`` along ``v_i`` (column ``i`` of ``V``) ``λ_i²`` times as precisely as the prior
@@ -43,30 +16,32 @@ information.
 
 :func:`profile_posterior` evaluates ``Ŝ`` and ``A`` at a best fit (per-layer σ,
 averaging kernels, DOFS, σ of the dry columns), from the linearisation
-:func:`best_fit_information` gives. :func:`gauss_newton_blocks` gives
-the same ``Kᵀ S_ε⁻¹ K`` along the fit's own coordinates, the mode amplitudes ``w``,
-for the Gauss-Newton steps of the fit (:mod:`enuma.inference.optimizer`).
+:func:`~enuma.inference.information.best_fit_information` gives.
 """
 
 import logging
-from functools import partial
-from typing import Dict, FrozenSet, List, NamedTuple, Optional, Tuple
+from typing import Dict, NamedTuple, Optional, Tuple
 
-import jax
 import jax.numpy as jnp
 import numpy as np
-from scipy import sparse
 
 from enuma.config import FitConfig
-from enuma.constants import C_KMS
-from enuma.inference.sites import LINE_SITES, PER_ORDER_SITES, iter_sites, partition_sites
-from enuma.model.forward import exposures, forward_model, profile_deviations
+from enuma.inference.information import (
+    _PROFILES,
+    _StateVector,
+    _build_state_vector,
+    _free_sites,
+    _middle_exposure,
+    _normal_equations,
+    _profile_roots,
+    _site_information,
+    best_fit_information,
+)
+from enuma.inference.sites import partition_sites
 from enuma.state import (
     DRY_PREFIX,
     ModelConfig,
     ModelContext,
-    ModelParameters,
-    params_to_sites,
     sites_to_params,
 )
 
@@ -74,370 +49,15 @@ __all__ = [
     "ProfileInfo",
     "profile_basis",
     "fit_profile_modes",
-    "gauss_newton_blocks",
-    "best_fit_information",
     "profile_posterior",
 ]
 
 logger = logging.getLogger("enuma.inference.profile_modes")
 
-# Columns of K pushed through the linearised model at once.
-_JVP_BATCH = 16
-# (label, site) of the two profiles, in the order of x_p.
-_PROFILES = (("T", "t_latent"), ("H2O", "h2o_latent"))
-# Sites that act through the stellar template alone.
-_STELLAR = ("rv_systemic", "ln_vsini")
-
-
-# ---------------------------------------------------------------------------
-# The state vector x and its prior S_a
-# ---------------------------------------------------------------------------
-
-def _profile_roots(ctx: ModelContext) -> Tuple[np.ndarray, np.ndarray]:
-    """``S_a^½`` of the T and of the H2O deviation, in the order of ``_PROFILES``."""
-    return np.asarray(ctx.temp_prior_chol), np.asarray(ctx.h2o_prior_chol)
-
-
-class _StateVector(NamedTuple):
-    """The free elements of ``x`` at one exposure: the free sites in order, each
-    flattened, the profiles as their per-layer deviations."""
-    names: Tuple[str, ...]          # the free sites, in the order of iter_sites
-    spans: Dict[str, np.ndarray]    # each site's elements, as a mask over x
-    Sa_sqrt: np.ndarray             # (m, m) S_a^½: the GP factors on x_p, the prior σ on x_b
-    shared: np.ndarray              # (m,) whether a night shares the element (else one per exposure)
-    n_exp: int                      # exposures sharing the shared elements; 1 for one exposure
-
-
-def _build_state_vector(ctx: ModelContext, config: ModelConfig,
-                        free: FrozenSet[str], dry_species: Tuple[str, ...]) -> _StateVector:
-    """The ``free`` sites as the elements of ``x``, with their prior ``S_a^½``."""
-    roots = dict(zip((site for _, site in _PROFILES), _profile_roots(ctx)))
-    one = config._replace(n_exp=0)          # the sites' shapes at one exposure
-    names, blocks, shared = [], [], []
-    for site in iter_sites(dry_species):
-        if site.name not in free:
-            continue
-        if site.name in roots:
-            root = roots[site.name]
-        else:
-            _, sd = site.normal(ctx, one)
-            root = np.diag(np.broadcast_to(sd, site.shape(ctx, one)).ravel())
-        names.append(site.name)
-        blocks.append(root)
-        shared.append(np.full(root.shape[0], not (config.n_exp and site.name in config.per_exposure)))
-    index = np.arange(sum(root.shape[0] for root in blocks))
-    Sa_sqrt, spans, start = np.zeros((index.size, index.size)), {}, 0
-    for name, root in zip(names, blocks):
-        end = start + root.shape[0]
-        Sa_sqrt[start:end, start:end] = root
-        spans[name] = (index >= start) & (index < end)
-        start = end
-    return _StateVector(tuple(names), spans, Sa_sqrt,
-                        np.concatenate(shared) if shared else np.zeros(0, bool),
-                        max(config.n_exp, 1))
-
-
-# ---------------------------------------------------------------------------
-# Kᵀ S_ε⁻¹ K on the free elements
-# ---------------------------------------------------------------------------
-
-@partial(jax.jit, static_argnames=("config", "names", "shapes"))
-def _weighting_functions(x, tangents, held, ctx, config, names, shapes):
-    """``F(x)`` and its derivatives along the rows of ``tangents``, each with the
-    model's shape: ``x`` is the ``names`` sites, flattened, with the other sites at
-    their values in ``held``. ``ctx`` has identity bases, so the profile sites are the
-    per-layer deviations. Compiled once per setup and reused for every exposure."""
-    edges = np.cumsum([0] + [int(np.prod(s, dtype=int)) for s in shapes])
-
-    def forward(x):
-        vals = [x[a:b].reshape(s) for a, b, s in zip(edges[:-1], edges[1:], shapes)]
-        return forward_model(sites_to_params({**held, **dict(zip(names, vals))}), ctx, config)
-
-    fx, k_jvp = jax.linearize(forward, x)
-    return fx, jax.lax.map(k_jvp, tangents, batch_size=_JVP_BATCH)
-
-
-def _site_columns_K(sites: Dict[str, jnp.ndarray], names: Tuple[str, ...],
-                    ctx_layers: ModelContext, config: ModelConfig):
-    """``F`` and the columns of ``K`` along the ``names`` sites, by site: one per element
-    of a site that acts on every order; one per coefficient of a per-order site, its
-    derivative along that coefficient of every order at once."""
-    # form the state vector of the free sites
-    pieces = [np.asarray(sites[name]) for name in names]
-    # the directions to differentiate along. The per-order sites are block-diagonal, one per coefficient of every order.
-    blocks = [np.tile(np.eye(p.shape[1]), (1, p.shape[0])) if name in PER_ORDER_SITES
-              else np.eye(p.size) for name, p in zip(names, pieces)]
-    # put the block of each site together along the diagnal of a big matrix
-    tangents = np.zeros((sum(b.shape[0] for b in blocks), sum(b.shape[1] for b in blocks)))
-    row = col = 0
-    for b in blocks:
-        tangents[row:row + b.shape[0], col:col + b.shape[1]] = b
-        row, col = row + b.shape[0], col + b.shape[1]
-    # put to the device to avoid recompling
-    x, tangents, held = jax.device_put(
-        (np.concatenate([p.ravel() for p in pieces]), tangents,
-         {k: np.asarray(v) for k, v in sites.items() if k not in names}),
-        jax.devices()[0])
-    # compute F(x) and jacobians
-    fx, kt = _weighting_functions(x, tangents, held, ctx_layers, config, names,
-                                  tuple(p.shape for p in pieces))
-    # split K at the block boundaries of the sites
-    split = np.cumsum([b.shape[0] for b in blocks])[:-1]
-    return np.asarray(fx), dict(zip(names, np.split(np.asarray(kt), split)))
-
-
-def _line_tangents(ctx: ModelContext, config: ModelConfig, names: Tuple[str, ...]):
-    """The directions that give the columns of ``K`` of the line sites ``names``, a
-    group of lines at a time, and where each column lies.
-
-    A line correction changes the model grid only within the line's core window and
-    as far as its wings are taken (``CorrectedLines.window``), a stretch that the LSF
-    kernel widens and the wavelength solution may shift, by as much as it does with
-    every coefficient within :data:`~enuma.priors.POLYNOMIAL_N_SIGMA` σ of its prior
-    mean (:meth:`~enuma.priors.Normal.polynomial_bound`). Elements whose
-    stretches of the grid, so widened, do not overlap share no pixel: they are given
-    one colour, and one JVP along the sum of their directions holds the column of
-    each, apart. The elements of one line (its strength, width and shift) overlap and
-    get different colours, and so does a strong line and every line under its wings.
-
-    Returns ``(tangents, colour, rows, cols)``: ``tangents`` ``(n_colours, n)``, one
-    direction per colour over the ``n`` elements of ``names``; ``colour`` ``(n,)``; and
-    the nonzero entries of ``K``, element ``rows[k]`` at pixel ``cols[k]`` of the
-    flattened spectrum.
-    """
-    tables = ctx.line_tables
-    window = np.concatenate([np.asarray(tables.lines.window if name == LINE_SITES[0]
-                                        else tables.shape_lines.window) for name in names])
-    wave, obs = np.asarray(ctx.model_wave), np.asarray(ctx.obs_wave)
-    n_orders, n_pix = obs.shape
-    kernel = (np.shape(ctx.lsf_kernel)[0] if config.lsf_profile == "custom"
-              else config.lsf_kernel_width) // 2
-    # Pixels either side that the wavelength solution may bring in (the fit warns of
-    # coefficients further out than this allows), and one for the bin.
-    margin = int(np.ceil(config.priors.wave_shift.polynomial_bound(config.n_wave_coeffs))) + 2
-    lo = np.clip(window[:, 0] - kernel, 0, wave.size - 1)
-    hi = np.clip(window[:, 1] + kernel, 1, wave.size)                 # model samples [lo, hi)
-
-    rows, cols = [], []
-    step = np.abs(np.asarray(ctx.obs_d_wave))
-    for o in range(n_orders):
-        reach = margin * step[o].max()
-        inside = (wave[hi - 1] >= obs[o, 0] - reach) & (wave[lo] <= obs[o, -1] + reach)
-        first = np.maximum(np.searchsorted(obs[o], wave[lo]) - margin, 0)
-        last = np.minimum(np.searchsorted(obs[o], wave[hi - 1], side="right") + margin, n_pix)
-        length = np.where(inside, np.maximum(last - first, 0), 0)
-        total = int(length.sum())
-        within = np.arange(total) - np.repeat(np.cumsum(length) - length, length)
-        rows.append(np.repeat(np.arange(window.shape[0]), length))
-        cols.append(o * n_pix + np.repeat(first, length) + within)
-    rows, cols = np.concatenate(rows), np.concatenate(cols)
-
-    # Colours: a stretch of the grid takes the first colour that is free where it starts.
-    # The stretches are widened by the pixel margin, in model samples, each c/dv in λ/Δλ.
-    samples = int(np.ceil(margin * np.max(step / obs) * C_KMS / float(ctx.model_dv_kms))) + 1
-    start, stop = lo - samples, hi + samples
-    colour, ends = np.empty(window.shape[0], np.int64), []
-    for j in np.argsort(start, kind="stable"):
-        for c, end in enumerate(ends):
-            if end <= start[j]:
-                ends[c], colour[j] = stop[j], c
-                break
-        else:
-            ends.append(stop[j])
-            colour[j] = len(ends) - 1
-    tangents = (colour[None, :] == np.arange(len(ends))[:, None]).astype(float)
-    return tangents, colour, rows, cols
-
-
-def _line_columns_K(sites: Dict[str, jnp.ndarray], names: Tuple[str, ...], ctx: ModelContext,
-                    config: ModelConfig) -> sparse.csr_matrix:
-    """The columns of ``K`` along the line sites ``names``, as the rows of a sparse
-    ``(elements, pixels)`` matrix over the flattened spectrum: one JVP per colour of
-    :func:`_line_tangents`, in a linearisation of their own, with every other site
-    held, so that no tangent passes through the opacity grids."""
-    tangents, colour, rows, cols = _line_tangents(ctx, config, names)
-    pieces = [np.asarray(sites[name]) for name in names]
-    x, directions, held = jax.device_put(
-        (np.concatenate([p.ravel() for p in pieces]), tangents,
-         {k: np.asarray(v) for k, v in sites.items() if k not in names}),
-        jax.devices()[0])
-    _, kt = _weighting_functions(x, directions, held, ctx, config, names,
-                                 tuple(p.shape for p in pieces))
-    kt = np.asarray(kt).reshape(tangents.shape[0], -1)
-    return sparse.csr_matrix((kt[colour[rows], cols], (rows, cols)),
-                             shape=(tangents.shape[1], kt.shape[1]))
-
-
-def _normal_equations(params: ModelParameters, ctx: ModelContext, config: ModelConfig,
-                      err, mask, names: Tuple[str, ...], *, layers: bool = True) -> np.ndarray:
-    """One exposure's ``Kᵀ S_ε⁻¹ K`` on ``x`` = the ``names`` sites, flattened in order,
-    at ``params``, the profiles as their per-layer deviations (``layers``) or as the
-    fit's mode latents.
-
-    A per-order site's element ``(o, k)`` acts on order ``o`` alone, so ``K`` is block
-    sparse: one JVP along coefficient ``k`` of every order gives that coefficient's
-    columns for all orders. The continuum's columns are in closed form, ``X ⊙ B`` per
-    order, the model being ``F = X ⊙ (B c)`` with ``B`` the continuum's B-spline basis
-    and ``c`` its weights. The stellar RV and vsini get their own linearisation, so the
-    other columns do not carry the stellar template's tangents. So do the line
-    corrections, whose columns are local to their line and kept sparse
-    (:func:`_line_columns_K`).
-    """
-    sites, ctx_k = params_to_sites(params), ctx
-    if layers:
-        n = ctx.z_centers.shape[0]
-        # The latents are replaced by the layer deviations, as the model forms them.
-        t_dev, h2o_dex = profile_deviations(ctx, params)
-        sites = {**sites, "t_latent": np.asarray(t_dev), "h2o_latent": np.asarray(h2o_dex)}
-        eye = jnp.asarray(np.eye(n))
-        ctx_k = ctx._replace(temp_basis=eye, h2o_basis=eye)
-    fx, columns = None, {}
-    lines = tuple(k for k in names if k in LINE_SITES)
-    for group in ([k for k in names if k not in _STELLAR + LINE_SITES and k != "continuum_coeffs"],
-                  [k for k in names if k in _STELLAR]):
-        if group:
-            f, cols = _site_columns_K(sites, tuple(group), ctx_k, config)
-            fx = f if fx is None else fx
-            columns.update(cols)
-    if fx is None:                                  # only the continuum is free
-        fx = np.asarray(forward_model(params, ctx, config))
-    if "continuum_coeffs" in names:
-        # closed form for the continuum's columns, F = X (B c) with B the B-spline basis and c its weights
-        # ∂F/∂c = X B
-        basis = np.asarray(ctx.cont_bspline_matrix)                           # (pixels, K)
-        X = fx / (np.asarray(sites["continuum_coeffs"]) @ basis.T)
-        columns["continuum_coeffs"] = X[None] * basis.T[:, None, :]           # (K, orders, pixels)
-
-    use = np.asarray(mask, bool)
-    sigma_e = np.asarray(err)[use]                                            # √diag S_ε
-    k_w = {name: c.reshape(len(c), -1)[:, use.ravel()] / sigma_e               # S_ε^-½ K, transposed
-           for name, c in columns.items()}
-    edges = np.cumsum([0] + [int(np.size(sites[name])) for name in names])
-    span = {name: np.arange(a, b) for name, a, b in zip(names, edges[:-1], edges[1:])}
-    # sites: profiles and dry-species columns
-    every = [name for name in names if name not in PER_ORDER_SITES and name not in lines]
-    # per-prder sites: wavelength solution, LSF, continuum, stellar RV and vsini, etc.
-    local = [name for name in names if name in PER_ORDER_SITES]
-    g = np.concatenate([span[name] for name in every] + [np.zeros(0, int)])
-    G = np.concatenate([k_w[name] for name in every] + [np.zeros((0, sigma_e.size))])
-    KtSeK = np.zeros((edges[-1], edges[-1]))
-    KtSeK[np.ix_(g, g)] = G @ G.T
-    order = np.nonzero(use)[0]
-    # Every order's pixels, the elements of the per-order sites that act on it, and
-    # their columns there.
-    per_order = []
-    for o in range(use.shape[0] if local else 0):
-        rows = np.flatnonzero(order == o)
-        cols = np.concatenate([span[name].reshape(use.shape[0], -1)[o] for name in local])
-        L = np.concatenate([k_w[name][:, rows] for name in local])            # order o's columns
-        per_order.append((rows, cols, L))
-        KtSeK[np.ix_(cols, cols)] = L @ L.T
-        KtSeK[np.ix_(cols, g)] = L @ G[:, rows].T
-        KtSeK[np.ix_(g, cols)] = KtSeK[np.ix_(cols, g)].T
-    if lines:
-        # The line corrections: sparse columns, against themselves, the sites that act
-        # on every order, and each order's own.
-        K_l = _line_columns_K(sites, lines, ctx_k, config)
-        K_l = (K_l.tocsc()[:, np.flatnonzero(use.ravel())] @ sparse.diags(1.0 / sigma_e)).tocsr()
-        l = np.concatenate([span[name] for name in lines])
-        KtSeK[np.ix_(l, l)] = (K_l @ K_l.T).toarray()
-        KtSeK[np.ix_(l, g)] = K_l @ G.T
-        KtSeK[np.ix_(g, l)] = KtSeK[np.ix_(l, g)].T
-        if per_order:
-            by_order = K_l.tocsc()
-            for rows, cols, L in per_order:
-                KtSeK[np.ix_(l, cols)] = by_order[:, rows] @ L.T
-                KtSeK[np.ix_(cols, l)] = KtSeK[np.ix_(l, cols)].T
-    return KtSeK
-
-
-def _middle_exposure(params: ModelParameters, ctx: ModelContext, config: ModelConfig,
-                     err, mask):
-    """``(params, ctx, err, mask)`` of the single exposure, or of the middle exposure of
-    a night, whose ``Kᵀ S_ε⁻¹ K`` stands in for that of every exposure."""
-    if not config.n_exp:
-        return params, ctx, err, mask
-    i = config.n_exp // 2
-    p_i, c_i = next(exposures(params, ctx, config, [i]))
-    return p_i, c_i, err[i], mask[i]
-
-
-def gauss_newton_blocks(params: ModelParameters, ctx: ModelContext, config: ModelConfig,
-                        err, mask, names: Tuple[str, ...]
-                        ) -> List[Tuple[np.ndarray, np.ndarray]]:
-    """``Kᵀ S_ε⁻¹ K`` of every exposure on the ``names`` sites at ``params``, along the
-    fit's own coordinates: the profiles' mode latents, the other sites as they are.
-
-    Returns one ``(index, KᵀS_ε⁻¹K)`` per exposure, ``index`` locating its elements in
-    the vector of all the ``names`` sites, each flattened with its full shape: a
-    per-exposure site's leading exposure axis included, so a night's elements shared
-    by every exposure appear in every block and an exposure's own ones in its block
-    alone. For a night each ``KᵀS_ε⁻¹K`` is a function to call for the matrix, so that
-    the matrices of the exposures need not all be held at once.
-    """
-    if not config.n_exp:
-        KtSeK = _normal_equations(params, ctx, config, err, mask, names, layers=False)
-        return [(np.arange(KtSeK.shape[0]), KtSeK)]
-    sites = params_to_sites(params)
-    own = [name in config.per_exposure for name in names]
-    size = [int(np.size(sites[name])) // (config.n_exp if o else 1) for name, o in zip(names, own)]
-    start = np.cumsum([0] + [n * (config.n_exp if o else 1) for n, o in zip(size, own)])
-    blocks = []
-    for i, (p_i, c_i) in enumerate(exposures(params, ctx, config)):
-        index = np.concatenate([a + (i * n if o else 0) + np.arange(n)
-                                for a, n, o in zip(start[:-1], size, own)])
-        blocks.append((index, partial(
-            lambda p, c, e, m: _normal_equations(p, c, config, e, m, names, layers=False),
-            p_i, c_i, err[i], mask[i])))
-    return blocks
-
 
 # ---------------------------------------------------------------------------
 # One block of Ŝ, with the other free elements retrieved jointly
 # ---------------------------------------------------------------------------
-
-def _marginal_information(KtSeK: np.ndarray, Sa_sqrt: np.ndarray, keep: np.ndarray) -> np.ndarray:
-    """``K_kᵀ S_y⁻¹ K_k``, the information on the elements ``keep`` (a mask over ``x``)
-    with every other element ``r`` marginalised over its prior (retrieved jointly),
-    ``S_y = S_ε + K_r S_a,r K_rᵀ``. With ``S_a,k⁻¹`` added it is the inverse of the
-    ``keep`` block of ``Ŝ``.
-
-    By Woodbury, with ``L = S_a,r^½`` (so a GP's badly conditioned ``S_a⁻¹`` is never
-    formed), ``K_kᵀS_ε⁻¹K_k − K_kᵀS_ε⁻¹K_r L (I + Lᵀ K_rᵀS_ε⁻¹K_r L)⁻¹ Lᵀ K_rᵀS_ε⁻¹K_k``.
-    """
-    rest = ~keep
-    KtSeK_kk = KtSeK[np.ix_(keep, keep)]
-    if not rest.any():
-        return KtSeK_kk
-    L = Sa_sqrt[np.ix_(rest, rest)]
-    cross = KtSeK[np.ix_(keep, rest)] @ L
-    return KtSeK_kk - cross @ np.linalg.solve(
-        np.eye(L.shape[0]) + L.T @ KtSeK[np.ix_(rest, rest)] @ L, cross.T)
-
-
-def _site_information(KtSeK: np.ndarray, state: _StateVector, site: str) -> np.ndarray:
-    """``K_kᵀ S_y⁻¹ K_k`` of the whole fit on the elements of ``site``, with every other
-    free element of the fit marginalised (:func:`_marginal_information`), from one
-    exposure's ``Kᵀ S_ε⁻¹ K`` on the elements of ``state`` (for a night, that of its
-    middle exposure).
-
-    A night has N copies of one exposure's ``Kᵀ S_ε⁻¹ K``. A site the night shares sees
-    all N, each with that exposure's own sites retrieved jointly; one exposure's own
-    site sees the shared sites as the other N − 1 exposures constrain them too.
-    """
-    keep, shared, n_exp = state.spans[site], state.shared, state.n_exp
-    if not shared.any():                    # every site per exposure: independent exposures
-        return _marginal_information(KtSeK, state.Sa_sqrt, keep)
-    if shared.all():                        # a single exposure, or nothing per exposure
-        return _marginal_information(n_exp * KtSeK, state.Sa_sqrt, keep)
-    on_shared = _marginal_information(KtSeK, state.Sa_sqrt, shared)
-    if shared[keep].all():
-        s = np.flatnonzero(shared)
-        return _marginal_information(n_exp * on_shared, state.Sa_sqrt[np.ix_(s, s)], keep[s])
-    KtSeK = KtSeK.copy()
-    KtSeK[np.ix_(shared, shared)] += (n_exp - 1) * on_shared
-    return _marginal_information(KtSeK, state.Sa_sqrt, keep)
-
 
 def _prewhitened_svd(KtSeK: np.ndarray, Sa_sqrt: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     """Singular values ``λ`` (descending) and right singular vectors ``V`` of
@@ -545,27 +165,9 @@ class ProfileInfo(NamedTuple):
     dry_sigma_prior_dex: Dict[str, float]  # its prior σ (dex)
 
 
-def _free_sites(result) -> FrozenSet[str]:
-    _, init = partition_sites(result.context, result.config, result.fit_config)
-    return frozenset(init)
-
-
-def best_fit_information(result) -> Tuple[_StateVector, np.ndarray]:
-    """``(x, Kᵀ S_ε⁻¹ K)`` about the best fit of a
-    :class:`~enuma.inference.fit.FitResult`: its free sites as the elements of ``x``,
-    the profiles as their per-layer deviations, and ``K`` re-evaluated at the best fit,
-    for a night at its middle exposure. :func:`profile_posterior` and
-    :func:`~enuma.inference.lines.line_posterior` share this linearisation."""
-    state = _build_state_vector(result.context, result.config, _free_sites(result),
-                                result.fit_config.dry_species)
-    p, c, e, m = _middle_exposure(result.params, result.context, result.config,
-                                  result.likelihood_err, result.obs_mask)
-    return state, _normal_equations(p, c, result.config, e, m, state.names)
-
-
 def profile_posterior(result, information: Optional[Tuple[_StateVector, np.ndarray]] = None
                       ) -> ProfileInfo:
-    """What a :class:`~enuma.inference.fit.FitResult` measures of the atmosphere: the
+    """What a :class:`~enuma.inference.result.FitResult` measures of the atmosphere: the
     linearised retrieval about its best fit, with the full GP prior ``S_a`` on the T
     and H2O profiles.
 
@@ -575,7 +177,7 @@ def profile_posterior(result, information: Optional[Tuple[_StateVector, np.ndarr
     fit pins at the reference keep about their prior σ there, since the spectrum
     barely measures them. The dry-species column offsets get their σ from the same
     ``Ŝ``. For a night, ``K`` is that of its middle exposure. ``information`` is
-    :func:`best_fit_information` of ``result``, when already computed.
+    :func:`~enuma.inference.information.best_fit_information` of ``result``, when already computed.
     """
     ctx = result.context
     free = _free_sites(result)

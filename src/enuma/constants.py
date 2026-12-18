@@ -12,7 +12,7 @@ __all__ = [
     "MMW_H2O",
     "C_KMS",
     "LSF_FWHM_TO_SIGMA",
-    "MATMUL_PRECISION",
+    "R_UNIT",
 ]
 
 # ---------- Physical constants (cgs) ----------
@@ -25,7 +25,7 @@ ATM = 101325.0            # Standard atmosphere (Pa)
 
 # ---------- Molar masses (g/mol) — single source for molecular masses ----------
 # The radiative transfer needs per-molecule masses (``* AMU``, below); the
-# specific-humidity -> VMR conversions (``enuma.model.profile._load_gdas_profile`` and
+# specific-humidity -> VMR conversions (``enuma.model.gdas.read_gdas_profile`` and
 # the plotting profile overlays) need only dry-air/species ratios. Both derive from these
 # molar masses, so the values live in exactly one place.
 M_DRY_AIR = 28.9647       # mean molar mass of dry air (g/mol)
@@ -43,7 +43,5 @@ C_KMS = 299792.458
 # Gaussian FWHM -> sigma factor: 2*sqrt(2*ln2).
 LSF_FWHM_TO_SIGMA = 2.35482
 
-# Precision of every matmul in the forward model. JAX's GPU default
-# (TF32 on Ampere, ~3 significant digits) is coarse enough to roughen the loss
-# surface and stall the fit; "highest" is the operands' full precision (a no-op on CPU).
-MATMUL_PRECISION = "highest"
+# Unit of the resolving power in ModelParameters.resolution_level: ln(R / R_UNIT).
+R_UNIT = 1e5

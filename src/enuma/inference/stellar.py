@@ -51,8 +51,9 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 
+from enuma.backend import MATMUL_PRECISION
 from enuma.config import FitConfig
-from enuma.constants import C_KMS, MATMUL_PRECISION
+from enuma.constants import C_KMS
 from enuma.inference.banded import (
     band_to_blocks,
     block_cholesky,
@@ -62,17 +63,12 @@ from enuma.inference.banded import (
     block_solve,
     jacobi_scale,
 )
-from enuma.model.forward import (
-    exposure_inputs,
-    exposure_slice,
-    forward_model,
-    net_stellar_rv,
-    pixel_shift,
-)
+from enuma.model.forward import forward_model, net_stellar_rv
+from enuma.model.instrument import pixel_shift
 from enuma.model.opacity import opacity_wave_grid
 from enuma.model.stellar import apply_stellar, fetch_star_spectrum, normalize_template
 from enuma.observation import Spectra
-from enuma.state import ModelConfig, ModelContext, ModelParameters
+from enuma.state import ModelConfig, ModelContext, ModelParameters, exposure_inputs, exposure_slice
 
 __all__ = [
     "StellarGrid",
@@ -810,7 +806,7 @@ class TemplateSolver:
             mode, of which the solver uses ``context``, ``config``, ``obs_flux``,
             ``obs_err``, ``obs_mask`` and the wavelengths of ``data``, as
             :func:`~enuma.inference.fit.fit_nights` builds them from prepared spectra
-            (:func:`~enuma.io.data_loader.prepare_spectra`).
+            (:func:`~enuma.observation.prepare_spectra`).
         params: per night, the starting tellurics; their wavelength-solution shifts
             set the node margins.
         fit_config: the fit configuration; its ``priors.stellar_template`` and

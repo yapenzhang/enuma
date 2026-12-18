@@ -15,10 +15,24 @@ Fit orchestrators
    :no-inheritance-diagram:
 
 
+Fit results
+-----------
+
+.. automodapi:: enuma.inference.result
+   :no-inheritance-diagram:
+
+
 Parameter sites
 ---------------
 
 .. automodapi:: enuma.inference.sites
+   :no-inheritance-diagram:
+
+
+Linearisation and information
+-----------------------------
+
+.. automodapi:: enuma.inference.information
    :no-inheritance-diagram:
 
 
