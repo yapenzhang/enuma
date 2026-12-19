@@ -14,7 +14,7 @@ import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
 
-from enuma.model.forward import continuum_flux, expand_tp_profiles, forward_model, telluric_only
+from enuma.model.forward import continuum_flux, forward_model, profile_deviations, telluric_only
 from enuma.model.instrument import corrected_wave, legendre_polyval, resolving_power
 from enuma.state import ModelConfig, ModelContext, ModelParameters
 
@@ -157,7 +157,7 @@ def _plot_profile_figure(optimized_params, context, fit_species, output_path,
 
     The initial profile is the reference atmosphere (the profile latents / dex offsets
     all start at zero); the converged profile expands the fitted latents with the
-    same formula the forward model uses (``enuma.model.forward.expand_tp_profiles``),
+    same formula the forward model uses (``enuma.model.forward.profile_deviations``),
     so the plotted T and H2O can never drift from the fitted model. Initial profiles
     are dashed, converged solid. With ``profile_info``, light bands show the ±1σ
     prior about the reference and darker bands the ±1σ posterior about the fit, and
@@ -166,7 +166,7 @@ def _plot_profile_figure(optimized_params, context, fit_species, output_path,
     """
     z_km = jax.device_get(context.z_centers) / 1e5
     colors = [f"C{i}" for i in range(10)]
-    _, t_opt, h2o_dex = expand_tp_profiles(context, optimized_params)
+    _, t_opt, h2o_dex = profile_deviations(optimized_params, context)
 
     fig = plt.figure(figsize=(10, 5))
     gs = fig.add_gridspec(1, 2, width_ratios=[1, 1])
@@ -262,7 +262,7 @@ def plot_instrument_diagnostics(
 
     for i in range(n_orders):
         # Wavelength shift: w_coeffs are already in pixel units (see
-        # model.process_order), so the polynomial on obs_wave_norm is the shift.
+        # enuma.model.instrument.observe), so the polynomial on obs_wave_norm is the shift.
         obs_wn = jax.device_get(context.obs_wave_norm[i])
         w_coeffs = wave_coeffs[i]
         pixel_shift = legendre_polyval(w_coeffs, obs_wn)

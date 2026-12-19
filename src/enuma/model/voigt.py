@@ -1,6 +1,6 @@
+"""The Voigt profile, from the Voigt–Hjerting function of Hui, Armstrong & Wray (1978)."""
 import jax.numpy as jnp
-from jax import jit
-from jax import custom_jvp
+from jax import custom_jvp, jit
 
 __all__ = [
     "hjert",
@@ -41,34 +41,31 @@ def _wofz(x, y):
 
 @custom_jvp
 def hjert(x, a):
-    """Voigt-Hjerting function  H(x, a) = Re[w(x + i·a)]. 
-    Hui, Armstrong & Wray (1978) rational approximation, p = 6. 
-    """
+    """The Voigt–Hjerting function ``H(x, a) = Re w(x + ia)``, ``a ≥ 0``."""
     re, _ = _wofz(x, a)
     return re
 
 
 @hjert.defjvp
 def _hjert_jvp(primals, tangents):
+    """``H`` and its derivatives from one evaluation of ``w``: ``∂H/∂x = 2 (a Im w − x H)``
+    and ``∂H/∂a = 2 (x Im w + a H) − 2/√π``."""
     x, a = primals
-    ux, ua = tangents
-    H_re, H_im = _wofz(x, a)   # compute both in one call
-    dHdx = 2.0 * a * H_im - 2.0 * x * H_re
-    dHda = 2.0 * x * H_im + 2.0 * a * H_re - 2.0 / jnp.sqrt(jnp.pi)
-    return H_re, dHdx * ux + dHda * ua
+    x_dot, a_dot = tangents
+    h_re, h_im = _wofz(x, a)
+    dh_dx = 2.0 * a * h_im - 2.0 * x * h_re
+    dh_da = 2.0 * x * h_im + 2.0 * a * h_re - 2.0 / jnp.sqrt(jnp.pi)
+    return h_re, dh_dx * x_dot + dh_da * a_dot
 
 
 @jit
-def voigt_profile(nu, sigmaD, gammaL):
-    """Normalised Voigt profile (:func:`hjert`) of a line centred at 0.
+def voigt_profile(nu, sigma_d, gamma_l):
+    """The area-normalised Voigt profile of a line centred at 0, from ``hjert``.
 
     Args:
-        nu:     Offset from the line centre (frequency or wavenumber array).
-        sigmaD: Gaussian (Doppler) width σ_D (scalar).
-        gammaL: Lorentzian (pressure) half-width γ_L (scalar).
-
-    Returns:
-        The normalised Voigt profile.
+        nu: offset from the line centre (frequency or wavenumber).
+        sigma_d: σ of the Gaussian (Doppler) part, in the units of ``nu``.
+        gamma_l: half-width of the Lorentzian (pressure) part, in the units of ``nu``.
     """
-    sfac = 1.0 / (jnp.sqrt(2.0) * sigmaD)
-    return sfac * hjert(sfac * nu, sfac * gammaL) / jnp.sqrt(jnp.pi)
+    sfac = 1.0 / (jnp.sqrt(2.0) * sigma_d)
+    return sfac * hjert(sfac * nu, sfac * gamma_l) / jnp.sqrt(jnp.pi)

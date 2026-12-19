@@ -107,7 +107,7 @@ _H2O_LATENT = Param(
     prior=lambda c, cfg: (0.0, 1.0),
     is_free=lambda f: "h2o" in f.free_species,
 )
-# The resolving power of every order (instrument.order_ln_resolution): the instrument's
+# The resolving power of every order (instrument.resolving_power): the instrument's
 # model, ln R = level + κ (D − D_ref) + b P₂(x) with D = ln(λ / (dλ/dpix)) from the
 # wavelength grid, plus the order's departure, a Legendre series across it. The level
 # (priors.resolution, how well the instrument's R is known), κ

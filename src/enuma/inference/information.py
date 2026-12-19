@@ -8,7 +8,7 @@ Theory and Practice*, linearised about a parameter point::
            deviations x_p first, then the other free parameters x_b (dry-species
            column offsets, LSF, wavelength solution, continuum, stellar RV, ln vsini)
     S_a    a priori covariance: the GP priors on x_p
-           (:func:`enuma.model.atmosphere.build_profile_priors`), diagonal on x_b
+           (:meth:`enuma.priors.GaussianProcess.cholesky`), diagonal on x_b
     y      the observed spectrum, S_ε its noise covariance (diagonal, err²)
     F(x)   the forward model, K = ∂F/∂x its weighting functions (Jacobian)
     Ŝ      retrieval covariance (Kᵀ S_ε⁻¹ K + S_a⁻¹)⁻¹
@@ -267,7 +267,7 @@ def _normal_equations(params: ModelParameters, ctx: ModelContext, config: ModelC
     if layers:
         n = ctx.z_centers.shape[0]
         # The latents are replaced by the layer deviations, as the model forms them.
-        t_dev, h2o_dex = profile_deviations(ctx, params)
+        t_dev, _, h2o_dex = profile_deviations(params, ctx)
         sites = {**sites, "t_latent": np.asarray(t_dev), "h2o_latent": np.asarray(h2o_dex)}
         eye = jnp.asarray(np.eye(n))
         ctx_k = ctx._replace(temp_basis=eye, h2o_basis=eye)

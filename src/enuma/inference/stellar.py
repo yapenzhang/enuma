@@ -63,10 +63,10 @@ from enuma.inference.banded import (
     block_solve,
     jacobi_scale,
 )
-from enuma.model.forward import forward_model, net_stellar_rv
-from enuma.model.instrument import pixel_shift
+from enuma.model.forward import forward_model
+from enuma.model.instrument import legendre_polyval
 from enuma.model.opacity import opacity_wave_grid
-from enuma.model.stellar import apply_stellar, fetch_star_spectrum, normalize_template
+from enuma.model.stellar import apply_stellar, newera_template
 from enuma.observation import Spectra
 from enuma.state import ModelConfig, ModelContext, ModelParameters, exposure_inputs, exposure_slice
 
@@ -329,7 +329,7 @@ def mask_order_overlaps(datasets: Union[Spectra, Sequence[Spectra]],
     # Sizes as in build_stellar_grid. The gap the template needs leaves room for the
     # wavelength shift on each side, and the velocity spread widens every gap.
     if model_wave is None:
-        model_wave = opacity_wave_grid(fc.species, fc.opacity_dir)
+        model_wave = opacity_wave_grid(fc.species, opacity_dir=fc.opacity_dir)
     dlnlam, stride, pix_samples, _, room = _node_sizes(model_wave, waves, fc.stellar_node_kms,
                                                        fc.lsf_kernel_width)
     h_ln = stride * dlnlam
@@ -541,10 +541,10 @@ def normal_equations(params: ModelParameters, ctx: ModelContext, config: ModelCo
 
         # Each pixel's probe window starts half a block before the node nearest the
         # pixel's rest-frame centre.
-        shift = pixel_shift(params_n.wave_coeffs, ctx_n.obs_wave_norm) * ctx_n.obs_d_wave
+        shift = legendre_polyval(params_n.wave_coeffs, ctx_n.obs_wave_norm) * ctx_n.obs_d_wave
         lam_off = ctx_n.obs_wave_off + shift + geom.ref_minus_node0[:, None]
         x = (jnp.log1p(lam_off / geom.lam_node0[:, None])
-             - jnp.log1p(net_stellar_rv(ctx_n, params_n) / C_KMS))
+             - jnp.log1p((params_n.rv_systemic + ctx_n.baryrv) / C_KMS))
         s = jnp.round(x / spec.h_ln).astype(jnp.int32) - B // 2     # (O, P)
         R = jnp.take_along_axis(Y, (s[None] + u[:, None, None]) % B, axis=0)
         R = jnp.moveaxis(R, 0, -1)                                  # (O, P, B): A[o, p, s + u]
@@ -701,7 +701,7 @@ class _Night(NamedTuple):
 
 def _max_wave_shift_pix(params: ModelParameters, ctx: ModelContext) -> float:
     """Largest wavelength-solution shift (pixels) of ``params``, in any exposure."""
-    shift = pixel_shift(np.asarray(params.wave_coeffs), np.asarray(ctx.obs_wave_norm))
+    shift = legendre_polyval(np.asarray(params.wave_coeffs), np.asarray(ctx.obs_wave_norm))
     return float(np.max(np.abs(shift)))
 
 
@@ -757,9 +757,9 @@ def _reference_on_nodes(fc: FitConfig, grid: StellarGrid, vsini_kms: float) -> n
             raise ValueError("The 'newera' reference of priors.stellar_template needs "
                              "stellar_teff and stellar_logg (or use "
                              "TemplatePrior(reference='flat')).")
-        s_wave, s_flux = fetch_star_spectrum(fc, float(np.nanmin(grid.wave)),
-                                             float(np.nanmax(grid.wave)))
-        s_norm = normalize_template(s_wave, s_flux)
+        s_wave, s_norm = newera_template(fc.stellar_teff, fc.stellar_logg, fc.stellar_feh,
+                                         fc.stellar_alpha, float(np.nanmin(grid.wave)),
+                                         float(np.nanmax(grid.wave)), cache_dir=fc.cache_dir)
         half = int(fc.stellar_rot_half_width)
         for o in range(grid.node_lo.size):
             # A fine lattice around the order's nodes, rotated like the fixed template.

@@ -14,7 +14,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from enuma._paths import add_suffix, output_paths
-from enuma.model.forward import expand_tp_profiles, forward_model_batched
+from enuma.model.forward import model_flux, profile_deviations
 from enuma.model.instrument import corrected_wave, resolving_power
 from enuma.plotting.spectrum import (
     plot_instrument_diagnostics,
@@ -57,7 +57,7 @@ def plot_timeseries_residuals(result, output_path: str = "timeseries_residuals.p
     ``output_path`` with ``_std`` before the extension.
 
     ``result`` is a :class:`enuma.inference.result.FitResult` from a time-series fit;
-    ``model`` its best-fit model (:func:`~enuma.model.forward.forward_model_batched`)
+    ``model`` its best-fit model (:func:`~enuma.model.forward.model_flux`)
     when already computed.
     """
     if std_output_path is None:
@@ -65,7 +65,7 @@ def plot_timeseries_residuals(result, output_path: str = "timeseries_residuals.p
     wave = night_wave(result)                            # (O, P)
     obs = result.data.flux                # (N, O, P)
     msk = np.asarray(jax.device_get(result.obs_mask)).astype(bool)  # (N, O, P)
-    full = np.asarray(model if model is not None else forward_model_batched(
+    full = np.asarray(model if model is not None else model_flux(
         result.params, result.context, result.config))
     N, O, P = obs.shape
     # Masked / zero-model pixels are nan; columns masked in every exposure give an
@@ -128,7 +128,7 @@ def _timeseries_profiles(result) -> dict:
 
     Expands each exposure's profile latents, its own or the night's shared ones (the
     exposures of :func:`enuma.state.exposures`), with the canonical
-    forward-model formula (:func:`enuma.model.forward.expand_tp_profiles`).
+    forward-model formula (:func:`enuma.model.forward.profile_deviations`).
     Returns numpy arrays keyed by name; the per-exposure 2D arrays are
     ``(n_layers, N)`` so a column is one exposure (line family) and a row is one
     altitude across the night (heatmap).
@@ -138,7 +138,7 @@ def _timeseries_profiles(result) -> dict:
     t_ref = np.asarray(jax.device_get(ctx.t_ref_centers))            # (n_layers,)
     vmr_ref_h2o = np.asarray(jax.device_get(ctx.vmr_ref_centers["h2o"]))
 
-    expanded = [expand_tp_profiles(c, q) for q, c in exposures(p, ctx, result.config)]
+    expanded = [profile_deviations(q, c) for q, c in exposures(p, ctx, result.config)]
     # (n_layers, N) each: the T deviation, the T profile and the H2O deviation (dex).
     t_dev, t_profile, h2o_dex = (np.stack([np.asarray(e[k]) for e in expanded], axis=1)
                                  for k in range(3))

@@ -1,17 +1,18 @@
 """Offline build of the line tables ``data/lines/<species>.hdf5`` from the HITRAN-format
-``.par`` line list behind the opacity grids, and a check of the grids against it. A fit never
-imports this module: it reads the tables with :mod:`enuma.model.lines`."""
+``.par`` line list behind the opacity grids, and a check of the grids against that list.
+A fit never imports this module: it reads the tables with :mod:`enuma.model.lines`."""
 
 import csv
 import hashlib
 import logging
 import time
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple
+from typing import NamedTuple
 
 import h5py
 import numpy as np
-from scipy.special import erfcx
+from scipy.special import erfcx, wofz
 
 from enuma._paths import data_root
 from enuma.constants import ATM, C2, C_CGS
@@ -19,79 +20,85 @@ from enuma.model.atmosphere import dry_air_column, molecule_name, read_atm
 from enuma.model.lines import (
     T_REF,
     WING_CUTOFF,
-    NodeLines,
-    cross_section,
     doppler_width,
     line_table_path,
     lorentz_width,
     mixing_ratio,
-    natural_width,
+    wing_normalisation,
 )
 from enuma.model.opacity import opacity_path
 
 __all__ = [
-    "CORE_CLASSES",
     "DEFAULT_PRIORS",
-    "reference_atmosphere",
-    "Isotopologue",
     "Lines",
     "read_lines",
-    "lines_at_node",
-    "check_species",
-    "peak_optical_depth",
     "build_line_table",
+    "check_opacity_grid",
 ]
 
 logger = logging.getLogger(__name__)
 
-# ---------- Conventions of the pyROX run that made the opacity grids ----------
+# Conventions of the pyROX run that made the opacity grids.
 _LOCAL_CUTOFF = 0.25            # fraction of a bin's strength merged into its strongest line
 _LOCAL_SUBSAMPLING = 5          # bins per grid step
 # pyROX's 1e-45, applied in its own units (s^-1 m^2): in cm^-1/(molecule cm^-2).
 _GLOBAL_CUTOFF = 1e-47 / (C_CGS * 1e-4)
-_LOG10_DECIMALS = 3
+_LOG10_DECIMALS = 3             # decimals of the grids' log10 cross sections
 _RECORD = 161                   # bytes per line of the .par: 160 characters and the newline
 
-# ---------- The line tables ----------
-#: Half-widths of a line's core window, in grid samples: a line takes the smallest
-#: that holds ``_CORE_WIDTHS`` Lorentz half-widths at ``_CORE_NODE``.
-CORE_CLASSES = (32, 64, 128, 256, 512, 1024)
+# The line tables. A line's core window takes the smallest of the half-widths
+# _CORE_CLASSES (grid samples) that holds _CORE_WIDTHS Lorentz half-widths at _CORE_NODE.
+_CORE_CLASSES = (32, 64, 128, 256, 512, 1024)
 _CORE_WIDTHS = 4.0
 _CORE_NODE = (1.0e5, 260.0)     # (Pa, K): the widest lines of a real atmosphere
 # The node at which a line merged into a stronger neighbour is left out of the table.
 _MERGE_NODE = (74989.42093324558, 275.0)
 #: Default prior σ of the corrections of a line: (ln strength, ln collisional width,
-#: line shift in km/s). The ATM list carries no uncertainties, so these are per species.
-#: :func:`build_line_table` writes them into the line tables; the ``line_*`` fields of
-#: :class:`~enuma.priors.Priors` replace them in a fit.
+#: line shift in km/s), per species as the ATM list carries no uncertainties; other species
+#: take (0.10, 0.10, 0.1). :func:`build_line_table` writes them into the line tables; the
+#: ``line_*`` fields of :class:`~enuma.priors.Priors` replace them in a fit.
 DEFAULT_PRIORS = {
-    "h2o": (0.10, 0.10, 0.1), "ch4": (0.10, 0.10, 0.1), "co2": (0.10, 0.10, 0.1), 
+    "h2o": (0.10, 0.10, 0.1), "ch4": (0.10, 0.10, 0.1), "co2": (0.10, 0.10, 0.1),
     "n2o": (0.05, 0.05, 0.1), "o3": (0.05, 0.05, 0.1),
     "co": (0.05, 0.05, 0.1), "o2": (0.05, 0.05, 0.1),
 }
-_FALLBACK_PRIOR = (0.10, 0.10, 0.1)
+
+# Units. The grid files hold wavelengths in m and cross sections in m²; day.atm holds
+# pressures in hPa and mixing ratios in ppmv.
+_NM_PER_CM = 1e7                # λ (nm) = 1e7 / ν (cm^-1)
+_M_PER_CM = 1e-2                # λ (m) = 1e-2 / ν (cm^-1)
+_M_PER_NM = 1e-9
+_M2_PER_CM2 = 1e-4
+_PA_PER_HPA = 1e2
+_BA_PER_PA = 10.0               # 1 Pa = 10 Ba (dyn/cm²)
+_VMR_PER_PPMV = 1e-6
+_LOG10_PPMV_PER_VMR = 6.0       # log10 of the 1e6 ppmv in a unit VMR
 
 
 # ---------------------------------------------------------------------------
-# The grids' formulas, once: NumPy for the tables, JAX in the fit
+# The reference atmosphere
 # ---------------------------------------------------------------------------
 
-def reference_atmosphere(species: str, z_ref_km: float = 2.0):
+def _reference_atmosphere(species: str, *, z_ref_km: float = 2.0):
     """``(mixing, column)`` of ``species`` in the mid-latitude reference atmosphere
-    (``day.atm``). ``mixing`` is ``(log10 P [Pa], log10 VMR)``, by increasing pressure: the
-    mixing ratio that sets the self-broadened part of the collisional widths in the
-    opacity grids (:func:`~enuma.model.lines.mixing_ratio`). ``column`` is
-    ``(pressure [Pa], temperature [K],
-    column [molecules/cm²])`` in the layers above ``z_ref_km``, looking at the zenith:
-    what a line's peak optical depth is taken through (:func:`peak_optical_depth`)."""
+    (``day.atm``).
+
+    ``mixing`` is ``(log10 P [Pa], log10 VMR)``, by increasing pressure: the mixing ratio
+    that sets the self-broadened part of the collisional widths in the opacity grids.
+    ``column`` is ``(pressure [Pa], temperature [K], column [molecules/cm²])`` in the
+    layers above ``z_ref_km``, looking at the zenith: what a line's peak optical depth is
+    taken through.
+    """
     atm = read_atm(str(data_root() / "day.atm"))
     name = molecule_name(species)
     if name not in atm:
         raise ValueError(f"Species '{species}' is not in day.atm.")
-    mixing = np.log10(atm["pre"][::-1] * 1e2), np.log10(atm[name][::-1]) - 6.0
-    keep = atm["hgt"] >= z_ref_km - 1e-9
-    p, t, vmr = atm["pre"][keep] * 1e2, atm["tem"][keep], atm[name][keep] * 1e-6
-    air = dry_air_column(p * 10.0)                          # Pa -> Ba; molecules of air per cm^2
+    mixing = (np.log10(atm["pre"][::-1] * _PA_PER_HPA),
+              np.log10(atm[name][::-1]) - _LOG10_PPMV_PER_VMR)
+    keep = atm["hgt"] >= z_ref_km - 1e-9                            # the level at z_ref_km too
+    p, t = atm["pre"][keep] * _PA_PER_HPA, atm["tem"][keep]
+    vmr = atm[name][keep] * _VMR_PER_PPMV
+    air = dry_air_column(p * _BA_PER_PA)                           # molecules of air per cm²
     return mixing, (np.sqrt(p[:-1] * p[1:]), 0.5 * (t[:-1] + t[1:]),
                     np.sqrt(vmr[:-1] * vmr[1:]) * air)
 
@@ -100,44 +107,60 @@ def reference_atmosphere(species: str, z_ref_km: float = 2.0):
 # Reading the line list
 # ---------------------------------------------------------------------------
 
-class Isotopologue(NamedTuple):
+class _Isotopologue(NamedTuple):
+    """An isotopologue of ``molparam.csv``."""
     species: str        # lower-case molecule name, as the opacity grid's file
     molecule: int       # HITRAN molecule number
     local_id: int       # isotopologue number within the molecule, as the line list writes it
-    global_id: int      # HITRAN global isotopologue number: its partition sums are q<global_id>.txt
+    global_id: int      # HITRAN global isotopologue number, of the partition sums q<id>.txt
     mass: float         # molar mass (g/mol)
 
 
 class Lines(NamedTuple):
     """The transitions of one isotopologue, by increasing wavenumber."""
-    row: np.ndarray         # row of the .par file
-    nu: np.ndarray          # cm^-1, vacuum
-    sw: np.ndarray          # cm^-1/(molecule cm^-2) at 296 K
-    a: np.ndarray           # Einstein A (s^-1)
-    gamma_air: np.ndarray   # cm^-1/atm at 296 K
-    gamma_self: np.ndarray  # cm^-1/atm at 296 K
-    elower: np.ndarray      # cm^-1
-    n_air: np.ndarray       # temperature exponent of the collisional width
-    delta_air: np.ndarray   # cm^-1/atm
+
+    #: Row of the ``.par`` file.
+    row: np.ndarray
+    #: Wavenumber (cm⁻¹, vacuum).
+    nu: np.ndarray
+    #: Strength at 296 K (cm⁻¹/(molecule cm⁻²)).
+    sw: np.ndarray
+    #: Einstein A coefficient (s⁻¹).
+    a: np.ndarray
+    #: Air-broadened half-width at 296 K (cm⁻¹/atm).
+    gamma_air: np.ndarray
+    #: Self-broadened half-width at 296 K (cm⁻¹/atm).
+    gamma_self: np.ndarray
+    #: Lower-state energy (cm⁻¹).
+    elower: np.ndarray
+    #: Temperature exponent of the collisional width.
+    n_air: np.ndarray
+    #: Pressure shift (cm⁻¹/atm).
+    delta_air: np.ndarray
 
     def take(self, index) -> "Lines":
+        """The lines ``index``."""
         return Lines(*(field[index] for field in self))
 
     @property
     def gamma_nat(self) -> np.ndarray:
         """Natural half-width ``A/4πc`` (cm⁻¹)."""
-        return natural_width(self.a)
+        return self.a / (4.0 * np.pi * C_CGS)
 
 
-def read_lines(par_path, molecule: int,
-               nu_range: Optional[Tuple[float, float]] = None) -> Dict[int, Lines]:
-    """The transitions of HITRAN molecule number ``molecule`` in a 160-column ``.par``
-    file, by isotopologue digit (0–9; those written with a letter are not in the opacity
-    grids), each sorted by wavenumber. ``nu_range`` keeps the lines within it (cm⁻¹)."""
+def read_lines(par_path: str | Path, molecule: int, *,
+               nu_range: tuple[float, float] | None = None) -> dict[int, Lines]:
+    """The transitions of HITRAN molecule number ``molecule`` in a 160-column ``.par`` file,
+    within ``nu_range`` (cm⁻¹) if given.
+
+    Returns:
+        The lines of each isotopologue digit (0–9; those written with a letter are not in
+        the opacity grids), each sorted by wavenumber.
+    """
     def floats(records, start, stop):
         """Columns ``start:stop`` of the records as floats; a blank field is NaN."""
         field = np.ascontiguousarray(records[:, start:stop])
-        blank = np.all(field == 32, axis=1)
+        blank = np.all(field == ord(" "), axis=1)
         out = np.full(field.shape[0], np.nan)
         out[~blank] = field[~blank].view(f"S{stop - start}")[:, 0].astype(np.float64)
         return out
@@ -147,14 +170,14 @@ def read_lines(par_path, molecule: int,
         raise ValueError(f"{par_path} is not made of {_RECORD - 1}-character lines.")
     records = records.reshape(-1, _RECORD)
     tens, ones = np.asarray(records[:, 0], np.int16), np.asarray(records[:, 1], np.int16)
-    number = np.where(tens == 32, 0, tens - 48) * 10 + (ones - 48)
+    number = np.where(tens == ord(" "), 0, tens - ord("0")) * 10 + (ones - ord("0"))
     rows = np.flatnonzero(number == molecule)
     chosen = np.asarray(records[rows])
     nu = floats(chosen, 3, 15)
     if nu_range is not None:
         keep = (nu >= nu_range[0]) & (nu <= nu_range[1])
         rows, chosen, nu = rows[keep], chosen[keep], nu[keep]
-    iso = chosen[:, 2].astype(np.int16) - 48          # '0'..'9' -> 0..9
+    iso = chosen[:, 2].astype(np.int16) - ord("0")
     fields = Lines(
         row=rows, nu=nu, sw=floats(chosen, 15, 25), a=floats(chosen, 25, 35),
         gamma_air=floats(chosen, 35, 40), gamma_self=floats(chosen, 40, 45),
@@ -169,7 +192,7 @@ def read_lines(par_path, molecule: int,
     return out
 
 
-def _line_list(species: str, input_dir: Path, par_file: Optional[str]):
+def _line_list(species: str, input_dir: Path, par_file: str | None):
     """``(par, isotopologues)``: the ``.par`` file of the line list in ``input_dir`` (its one
     ``hitran_numbering_atm_*.par``, or ``par_file``), and the isotopologues of ``species``
     in the opacity grid, each with its partition sums ``(T, Q)``: those of
@@ -187,9 +210,9 @@ def _line_list(species: str, input_dir: Path, par_file: Optional[str]):
     isotopologues = []
     with open(input_dir / "molparam.csv", encoding="utf-8-sig", newline="") as fh:
         for row in csv.DictReader(fh):
-            iso = Isotopologue(row["Molecule_Name"].lower(), int(row["Molecule_Number"]),
-                               int(row["Local_ID"]), int(row["Global_ID"]),
-                               float(row["Molar_Mass_g_mol"]))
+            iso = _Isotopologue(row["Molecule_Name"].lower(), int(row["Molecule_Number"]),
+                                int(row["Local_ID"]), int(row["Global_ID"]),
+                                float(row["Molar_Mass_g_mol"]))
             q = input_dir / f"q{iso.global_id}.txt"
             if iso.species == species and 0 <= iso.local_id <= 9 and q.exists():
                 table = np.loadtxt(q)
@@ -199,21 +222,21 @@ def _line_list(species: str, input_dir: Path, par_file: Optional[str]):
     return par, tuple(isotopologues)
 
 
-def _opacity_grid(species: str, opacity_dir=None):
-    """``(path, wavelength [m], pressure [Pa], temperature [K])``: the opacity grid of
-    ``species``, ``<opacity_dir>/<species>.hdf5`` (by default in ``opacities/`` of the data
-    directory), and its axes as stored."""
-    path = opacity_path(species, opacity_dir)
-    with h5py.File(path, "r") as f:
-        return path, f["wave"][:], f["P"][:], f["T"][:]
-
-
 # ---------------------------------------------------------------------------
 # A line as the opacity grid holds it
 # ---------------------------------------------------------------------------
 
+class _NodeLines(NamedTuple):
+    """The lines of one isotopologue at one (P, T) node of the opacity grid."""
+    nu: np.ndarray          # pressure-shifted centre (cm^-1)
+    strength: np.ndarray    # after the cutoffs (0: dropped, or merged into a neighbour),
+                            # before the wing normalisation
+    gamma_l: np.ndarray     # Lorentz half-width (cm^-1)
+    gamma_g: np.ndarray     # Doppler 1/e half-width (cm^-1)
+
+
 def _line_strength(lines: Lines, nu: np.ndarray, temperature: float,
-                   partition: Tuple[np.ndarray, np.ndarray]) -> np.ndarray:
+                   partition: tuple[np.ndarray, np.ndarray]) -> np.ndarray:
     """Strength of every line at ``temperature``, from the listed one at 296 K."""
     t, q = partition
     ratio = np.interp(T_REF, t, q) / np.interp(temperature, t, q)
@@ -250,9 +273,9 @@ def _local_cutoff(strength: np.ndarray, nu: np.ndarray, nu_grid: np.ndarray) -> 
     return strength
 
 
-def lines_at_node(lines: Lines, mass: float, partition: Tuple[np.ndarray, np.ndarray],
-                  mixing: Tuple[np.ndarray, np.ndarray], pressure: float,
-                  temperature: float, nu_grid: np.ndarray) -> NodeLines:
+def _lines_at_node(lines: Lines, mass: float, partition: tuple[np.ndarray, np.ndarray],
+                   mixing: tuple[np.ndarray, np.ndarray], pressure: float,
+                   temperature: float, nu_grid: np.ndarray) -> _NodeLines:
     """The lines of one isotopologue as the opacity grid holds them at the node
     (``pressure`` Pa, ``temperature`` K), on the grid's wavenumbers ``nu_grid``
     (increasing, cm⁻¹)."""
@@ -265,69 +288,100 @@ def lines_at_node(lines: Lines, mass: float, partition: Tuple[np.ndarray, np.nda
     kept[~(kept > _GLOBAL_CUTOFF)] = 0.0
     strength = np.zeros(nu.shape)
     strength[inside] = kept
-    return NodeLines(nu, strength, gamma_l, gamma_g)
+    return _NodeLines(nu, strength, gamma_l, gamma_g)
+
+
+def _cross_section(nu_grid: np.ndarray, lo: int, hi: int, node: _NodeLines) -> np.ndarray:
+    """Cross section (cm² per molecule) of the lines ``node`` on ``nu_grid[lo:hi]``: every
+    line a Voigt profile cut off ``WING_CUTOFF`` from its centre, as pyROX sums them."""
+    out = np.zeros(hi - lo)
+    present = np.flatnonzero(node.strength > 0.0)
+    nu = node.nu[present]
+    start = np.maximum(np.searchsorted(nu_grid, nu - WING_CUTOFF) - 1, lo)
+    stop = np.minimum(np.searchsorted(nu_grid, nu + WING_CUTOFF), hi)
+    scale = (node.strength[present] * wing_normalisation(node.gamma_l[present])
+             / (node.gamma_g[present] * np.sqrt(np.pi)))
+    for i in np.flatnonzero(start < stop):
+        p = present[i]
+        z = (nu_grid[start[i]:stop[i]] - nu[i]) / node.gamma_g[p] + 1j * (
+            node.gamma_l[p] / node.gamma_g[p])
+        out[start[i] - lo:stop[i] - lo] += scale[i] * wofz(z).real
+    return out
 
 
 # ---------------------------------------------------------------------------
 # The grid recomputed from the line list
 # ---------------------------------------------------------------------------
 
-def check_species(species: str, input_dir, windows_nm: Sequence[Tuple[float, float]], *,
-                  opacity_dir=None, par_file: Optional[str] = None,
-                  nodes: Optional[Sequence[Tuple[int, int]]] = None) -> List[dict]:
+def check_opacity_grid(species: str, input_dir: str | Path,
+                       windows_nm: Sequence[tuple[float, float]], *,
+                       opacity_dir: str | None = None, par_file: str | None = None,
+                       nodes: Sequence[tuple[int, int]] | None = None) -> list[dict]:
     """Recompute the opacity grid of ``species`` from the line list over the
     ``windows_nm`` and compare it with the grid.
 
-    The comparison is in ``log10`` of the cross-section, which the grid stores rounded to
-    three decimals per isotopologue: the recomputed values are rounded the same way, so
-    the two agree exactly, but for a rounding step (0.001) where a value falls on a
-    rounding boundary. ``nodes`` are ``(pressure index, temperature index)`` pairs; by
-    default every node.
+    The comparison is in ``log10`` of the cross section, which the grid stores rounded to
+    three decimals per isotopologue: the recomputed values are rounded the same way, so the
+    two agree exactly but for a rounding step (0.001) where a value falls on a rounding
+    boundary.
 
-    Returns one dict per window: ``max_abs`` (the largest difference in ``log10``),
-    ``frac_exact`` (the fraction of values within 1e-6) and ``frac_step`` (within one
-    rounding step), over the values the grid holds as finite.
+    Args:
+        species: lower-case molecule name.
+        input_dir: directory of the line list (see :func:`build_line_table`).
+        windows_nm: ``(start, end)`` of each wavelength window (nm).
+        opacity_dir: where the opacity grids are; by default ``opacities/`` of the data
+            directory.
+        par_file: name of the ``.par`` file in ``input_dir`` when it holds several.
+        nodes: ``(pressure index, temperature index)`` pairs; by default every node.
+
+    Returns:
+        One dict per window, over the values the grid holds as finite: ``values``, their
+        number; ``max_abs``, the largest difference in ``log10``; ``frac_exact``, the
+        fraction within 1e-6; ``frac_step``, the fraction within one rounding step.
     """
     input_dir = Path(input_dir)
-    opacity_path, wave, p_nodes, t_nodes = _opacity_grid(species, opacity_dir)
-    nu_grid = (1e-2 / wave)[::-1]
+    grid_path = opacity_path(species, opacity_dir=opacity_dir)
+    with h5py.File(grid_path, "r") as f:
+        wave, p_nodes, t_nodes = f["wave"][:], f["P"][:], f["T"][:]       # m, Pa, K
+    nu_grid = (_M_PER_CM / wave)[::-1]
     par, isos = _line_list(species, input_dir, par_file)
-    mixing, _ = reference_atmosphere(species)
+    mixing, _ = _reference_atmosphere(species)
     if nodes is None:
         nodes = [(i, k) for i in range(p_nodes.size) for k in range(t_nodes.size)]
     results = []
     for w_lo, w_hi in windows_nm:
-        k_lo, k_hi = np.searchsorted(wave, [w_lo * 1e-9, w_hi * 1e-9])
+        k_lo, k_hi = np.searchsorted(wave, [w_lo * _M_PER_NM, w_hi * _M_PER_NM])
         lo, hi = wave.size - k_hi, wave.size - k_lo           # on the wavenumber grid
         margin = WING_CUTOFF + 1.0
         lines = read_lines(par, isos[0][0].molecule,
-                           (nu_grid[lo] - margin, nu_grid[hi - 1] + margin))
-        with h5py.File(opacity_path, "r") as f:
+                           nu_range=(nu_grid[lo] - margin, nu_grid[hi - 1] + margin))
+        with h5py.File(grid_path, "r") as f:
             stored = f["log10(xsec)"][k_lo:k_hi][::-1]         # (n, P, T), by wavenumber
-        worst, exact, step, count = 0.0, 0, 0, 0
+        worst, n_exact, n_step, n_values = 0.0, 0, 0, 0
         for i, k in nodes:
             total = np.zeros(hi - lo)
             for iso, partition in isos:
                 if iso.local_id not in lines:
                     continue
-                node = lines_at_node(lines[iso.local_id], iso.mass, partition, mixing,
-                                     p_nodes[i], t_nodes[k], nu_grid)
-                sigma = cross_section(nu_grid, lo, hi, node) * 1e-4      # m^2
+                node = _lines_at_node(lines[iso.local_id], iso.mass, partition, mixing,
+                                      p_nodes[i], t_nodes[k], nu_grid)
+                sigma = _cross_section(nu_grid, lo, hi, node) * _M2_PER_CM2
                 with np.errstate(divide="ignore"):
                     total += 10.0 ** np.around(np.log10(sigma), _LOG10_DECIMALS)
             with np.errstate(divide="ignore"):
                 diff = np.log10(total) - stored[:, i, k]
             finite = np.isfinite(stored[:, i, k]) & np.isfinite(diff)
             worst = max(worst, float(np.max(np.abs(diff[finite]), initial=0.0)))
-            exact += int(np.sum(np.abs(diff[finite]) < 1e-6))
-            step += int(np.sum(np.abs(diff[finite]) < 1.5 * 10.0 ** -_LOG10_DECIMALS))
-            count += int(finite.sum())
+            n_exact += int(np.sum(np.abs(diff[finite]) < 1e-6))
+            n_step += int(np.sum(np.abs(diff[finite]) < 1.5 * 10.0 ** -_LOG10_DECIMALS))
+            n_values += int(finite.sum())
+        frac_exact, frac_step = n_exact / max(n_values, 1), n_step / max(n_values, 1)
         results.append(dict(window_nm=(float(w_lo), float(w_hi)), nodes=len(nodes),
-                            values=count, max_abs=worst,
-                            frac_exact=exact / max(count, 1), frac_step=step / max(count, 1)))
+                            values=n_values, max_abs=worst,
+                            frac_exact=frac_exact, frac_step=frac_step))
         logger.info("%s %.1f-%.1f nm: largest log10 difference %.2e; %.4f%% of %d values "
                     "exact, %.4f%% within a rounding step.", species, w_lo, w_hi, worst,
-                    100.0 * exact / max(count, 1), count, 100.0 * step / max(count, 1))
+                    100.0 * frac_exact, n_values, 100.0 * frac_step)
     return results
 
 
@@ -335,13 +389,13 @@ def check_species(species: str, input_dir, windows_nm: Sequence[Tuple[float, flo
 # Which lines: the peak optical depth through a reference column
 # ---------------------------------------------------------------------------
 
-def peak_optical_depth(lines: Lines, mass: float, partition, mixing, column,
-                       resolution: float = 1e5) -> np.ndarray:
-    """Optical depth of every line at its centre through the layers ``column``
-    (:func:`reference_atmosphere`), each layer taken at its own line centre, as a
-    spectrograph of resolving power ``resolution`` sees it: the optical depth convolved
-    with a Gaussian of FWHM ``ν/resolution``. The Doppler cores of the upper layers,
-    far narrower than that, then count for what they absorb."""
+def _peak_optical_depth(lines: Lines, mass: float, partition, mixing, column, *,
+                        resolution: float) -> np.ndarray:
+    """Optical depth of every line at its centre through the layers ``column`` of the
+    reference atmosphere, each layer taken at its own line centre, as a spectrograph of
+    resolving power ``resolution`` sees it: the optical depth convolved with a Gaussian of
+    FWHM ``ν/resolution``. The Doppler cores of the upper layers, far narrower than that,
+    then count for what they absorb."""
     tau = np.zeros(lines.nu.size)
     # 1/e half-width of the instrument profile, added in quadrature to the Doppler one.
     instrument = lines.nu / (resolution * 2.0 * np.sqrt(np.log(2.0)))
@@ -357,7 +411,7 @@ def peak_optical_depth(lines: Lines, mass: float, partition, mixing, column,
 # The line table
 # ---------------------------------------------------------------------------
 
-def _sha256(path, limit: int = 1 << 26) -> str:
+def _sha256(path, *, limit: int = 1 << 26) -> str:
     """SHA-256 of the first and last ``limit`` bytes of a file and of its size: enough
     to tell two line lists or grids apart without reading gigabytes."""
     path = Path(path)
@@ -371,20 +425,20 @@ def _sha256(path, limit: int = 1 << 26) -> str:
     return digest.hexdigest()
 
 
-def build_line_table(species: str, input_dir, *, opacity_dir=None, line_dir=None,
-                     par_file: Optional[str] = None, tau_min: float = 0.05,
-                     wave_range_nm: Optional[Tuple[float, float]] = None,
+def build_line_table(species: str, input_dir: str | Path, *, opacity_dir: str | None = None,
+                     line_dir: str | None = None, par_file: str | None = None,
+                     tau_min: float = 0.05, wave_range_nm: tuple[float, float] | None = None,
                      z_ref_km: float = 2.0, resolution: float = 1e5) -> Path:
     """Tabulate the lines of ``species`` that matter and write its line table.
 
-    A line is kept when its peak optical depth through the reference column
-    (:func:`reference_atmosphere`, above ``z_ref_km`` at the zenith), seen at a resolving
-    power ``resolution`` (:func:`peak_optical_depth`), reaches ``tau_min``, unless the
-    opacity grid merged it into a stronger neighbour. For each one the table holds its
-    parameters, its peak optical depth, the half-width of its core window, its prior σ
-    and its strength at every (P, T) node of the opacity grid, after the grid's merges.
-    A fit computes the line from these as the grid holds it, and in every layer when it
-    computes the line exactly (:func:`~enuma.model.lines.load_line_tables`).
+    A line is kept when its peak optical depth through the reference column (above
+    ``z_ref_km`` at the zenith), seen at a resolving power ``resolution``, reaches
+    ``tau_min``, unless the opacity grid merged it into a stronger neighbour. For each one
+    the table holds its parameters, its peak optical depth, the half-width of its core
+    window, its prior σ and its strength at every (P, T) node of the opacity grid, after
+    the grid's merges. A fit computes the line from these as the grid holds it, and in
+    every layer when it computes the line exactly
+    (:func:`~enuma.model.lines.load_line_tables`).
 
     Args:
         species: lower-case molecule name; its opacity grid must exist.
@@ -406,16 +460,18 @@ def build_line_table(species: str, input_dir, *, opacity_dir=None, line_dir=None
     """
     t_start = time.perf_counter()
     input_dir = Path(input_dir)
-    opacity_path, wave, p_nodes, t_nodes = _opacity_grid(species, opacity_dir)
-    nu_grid = (1e-2 / wave)[::-1]
+    grid_path = opacity_path(species, opacity_dir=opacity_dir)
+    with h5py.File(grid_path, "r") as f:
+        wave, p_nodes, t_nodes = f["wave"][:], f["P"][:], f["T"][:]       # m, Pa, K
+    nu_grid = (_M_PER_CM / wave)[::-1]
     step = float(np.median(np.diff(np.log(wave))))        # the grid is uniform in ln λ
     par, isos = _line_list(species, input_dir, par_file)
-    mixing, column = reference_atmosphere(species, z_ref_km)
+    mixing, column = _reference_atmosphere(species, z_ref_km=z_ref_km)
     nu_range = None
     if wave_range_nm is not None:
         # The margin keeps every line that can merge with, or reach, a line in range.
-        nu_range = (1e7 / wave_range_nm[1] - 1.0, 1e7 / wave_range_nm[0] + 1.0)
-    lines = read_lines(par, isos[0][0].molecule, nu_range)
+        nu_range = (_NM_PER_CM / wave_range_nm[1] - 1.0, _NM_PER_CM / wave_range_nm[0] + 1.0)
+    lines = read_lines(par, isos[0][0].molecule, nu_range=nu_range)
     x_core = mixing_ratio(mixing, _CORE_NODE[0])
 
     # Which lines: strong enough, not merged away, and their core inside the grid; and
@@ -426,26 +482,31 @@ def build_line_table(species: str, input_dir, *, opacity_dir=None, line_dir=None
     for iso, partition in isos:
         if iso.local_id not in lines:
             continue
-        ls = lines[iso.local_id]
-        tau = peak_optical_depth(ls, iso.mass, partition, mixing, column, resolution)
-        merged = lines_at_node(ls, iso.mass, partition, mixing, *_MERGE_NODE,
-                               nu_grid).strength <= 0.0
-        gamma_ref = lorentz_width(ls, _CORE_NODE[0] / ATM, _CORE_NODE[1], x_core)
+        iso_lines = lines[iso.local_id]
+        tau = _peak_optical_depth(iso_lines, iso.mass, partition, mixing, column,
+                                  resolution=resolution)
+        merged = _lines_at_node(iso_lines, iso.mass, partition, mixing, *_MERGE_NODE,
+                                nu_grid).strength <= 0.0
+        gamma_ref = lorentz_width(iso_lines, _CORE_NODE[0] / ATM, _CORE_NODE[1], x_core)
         # Samples to hold the core, the largest pressure shift, and a margin.
-        need = np.ceil((_CORE_WIDTHS * gamma_ref + np.abs(ls.delta_air)) / (ls.nu * step)) + 2
-        half = np.asarray(CORE_CLASSES)[np.minimum(np.searchsorted(CORE_CLASSES, need),
-                                                   len(CORE_CLASSES) - 1)]
-        center = np.searchsorted(wave, 1e-2 / ls.nu)          # first sample at or beyond the centre
+        need = np.ceil((_CORE_WIDTHS * gamma_ref + np.abs(iso_lines.delta_air))
+                       / (iso_lines.nu * step)) + 2
+        half = np.asarray(_CORE_CLASSES)[np.minimum(np.searchsorted(_CORE_CLASSES, need),
+                                                    len(_CORE_CLASSES) - 1)]
+        # The first sample at or beyond the line centre.
+        center = np.searchsorted(wave, _M_PER_CM / iso_lines.nu)
         keep = (tau >= tau_min) & ~merged & (center - half >= 0) & (center + half < wave.size)
         if wave_range_nm is not None:
-            keep &= (1e7 / ls.nu >= wave_range_nm[0]) & (1e7 / ls.nu <= wave_range_nm[1])
+            line_wave = _NM_PER_CM / iso_lines.nu
+            keep &= (line_wave >= wave_range_nm[0]) & (line_wave <= wave_range_nm[1])
         index = np.flatnonzero(keep)
         if not index.size:
             continue
-        strength = np.stack([lines_at_node(ls, iso.mass, partition, mixing, p, t,
-                                           nu_grid).strength[index]
+        strength = np.stack([_lines_at_node(iso_lines, iso.mass, partition, mixing, p, t,
+                                            nu_grid).strength[index]
                              for p in p_nodes for t in t_nodes], axis=1)
-        pieces.append(dict(ls.take(index)._asdict(), iso=np.full(index.size, iso.local_id),
+        pieces.append(dict(iso_lines.take(index)._asdict(),
+                           iso=np.full(index.size, iso.local_id),
                            global_id=np.full(index.size, iso.global_id),
                            mass=np.full(index.size, iso.mass), tau_peak=tau[index],
                            gamma_ref=gamma_ref[index], half=half[index], center=center[index],
@@ -459,8 +520,8 @@ def build_line_table(species: str, input_dir, *, opacity_dir=None, line_dir=None
     table = {key: np.concatenate([p[key] for p in pieces])[order] for key in pieces[0]}
     n = order.size
 
-    priors = DEFAULT_PRIORS.get(species, _FALLBACK_PRIOR)
-    out = line_table_path(species, line_dir)
+    priors = DEFAULT_PRIORS.get(species, (0.10, 0.10, 0.1))
+    out = line_table_path(species, line_dir=line_dir)
     out.parent.mkdir(parents=True, exist_ok=True)
     with h5py.File(out, "w") as f:
         f.attrs.update(species=species, tau_min=float(tau_min),
@@ -468,16 +529,18 @@ def build_line_table(species: str, input_dir, *, opacity_dir=None, line_dir=None
                        wing_cutoff=WING_CUTOFF,
                        core_widths=_CORE_WIDTHS, grid_step=step, grid_size=int(wave.size),
                        par_file=par.name, par_sha256=_sha256(par),
-                       opacity_sha256=_sha256(opacity_path),
-                       wave_range_nm=np.asarray(wave_range_nm if wave_range_nm else (np.nan, np.nan)))
+                       opacity_sha256=_sha256(grid_path),
+                       wave_range_nm=np.asarray(wave_range_nm if wave_range_nm
+                                                else (np.nan, np.nan)))
         f["P"], f["T"] = p_nodes, t_nodes
         f["reference/log10_pressure"], f["reference/log10_vmr"] = mixing
         g = f.create_group("lines")
-        g["wave_nm"] = 1e7 / table["nu"]
+        g["wave_nm"] = _NM_PER_CM / table["nu"]
         for name in ("nu", "sw", "a", "gamma_air", "gamma_self", "elower", "n_air", "delta_air",
                      "row", "mass", "gamma_ref", "strength"):
             g[name] = table[name]
-        g["iso"], g["global_id"] = table["iso"].astype(np.int8), table["global_id"].astype(np.int16)
+        g["iso"] = table["iso"].astype(np.int8)
+        g["global_id"] = table["global_id"].astype(np.int16)
         g["tau_peak"] = table["tau_peak"].astype(np.float32)
         g["half"], g["center"] = table["half"].astype(np.int32), table["center"].astype(np.int64)
         for name, value in zip(("prior_strength", "prior_width", "prior_shift"), priors):

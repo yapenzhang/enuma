@@ -40,9 +40,8 @@ class FitResult(NamedTuple):
     :func:`~enuma.inference.fit.fit_timeseries`.
 
     Pass ``params``, ``context`` and ``config`` to
-    :func:`~enuma.model.forward.forward_model` (single exposure) or
-    :func:`~enuma.model.forward.forward_model_batched` (time series) to regenerate the
-    best-fit model.
+    :func:`~enuma.model.forward.model_flux` (single exposure or time series) to
+    regenerate the best-fit model.
     """
     #: Best-fit (MAP) parameters, free and pinned, as a
     #: :class:`~enuma.state.ModelParameters`.
@@ -166,7 +165,7 @@ class FitResult(NamedTuple):
 class MultiNightResult(NamedTuple):
     """Result of :func:`~enuma.inference.fit.fit_nights`."""
     #: Final fit of every night: the learned template is in ``context`` (so
-    #: ``forward_model_batched`` reproduces the model) and in ``stellar``.
+    #: ``model_flux`` reproduces the model) and in ``stellar``.
     nights: Tuple[FitResult, ...]
     #: The learned template with error bars and hyperparameters.
     stellar: StellarTemplate
@@ -242,8 +241,7 @@ def load_model_params(path: Union[str, os.PathLike], data: Spectra) -> "FitResul
     fit_config = saved["fit_config"]
 
     # Without the star: the saved template replaces the one setup would load.
-    context, _ = setup_model(dataclasses.replace(fit_config, stellar_enabled=False),
-                             data.wave, data.meta, n_exp=data.n_exp)
+    context, _ = setup_model(data, dataclasses.replace(fit_config, stellar_enabled=False))
     if saved["stellar"] is not None:     # fit_nights masked where orders overlap
         data = mask_order_overlaps(data, fit_config, model_wave=np.asarray(context.model_wave))
     # The lines the fit corrected, of those the line tables hold; none when it
@@ -343,7 +341,7 @@ def telluric_at_airmass(result, airmass, *, iwv_mm=None) -> np.ndarray:
         iwv = np.asarray(iwv_mm, dtype=float)
         if not np.all(np.isfinite(iwv) & (iwv >= 0)):
             raise ValueError(f"iwv_mm must be non-negative and finite; got {iwv}.")
-        fitted_iwv = integrated_water_vapour(context, params)
+        fitted_iwv = integrated_water_vapour(params, context)
         if not fitted_iwv > 0:
             raise ValueError("The fitted H2O profile holds no water to scale.")
         logger.info("Fitted H2O profile: IWV %.3f mm; scaling it to iwv_mm.", fitted_iwv)

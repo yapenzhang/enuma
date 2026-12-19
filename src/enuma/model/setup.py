@@ -1,71 +1,73 @@
+"""The setup of the forward model: :func:`setup_model` turns the spectra and a
+:class:`~enuma.config.FitConfig` into the model's context and configuration."""
 import logging
-from typing import Optional, Tuple
 
 import jax
 import numpy as np
 
 from enuma.config import FitConfig
 from enuma.constants import C_KMS
-from enuma.model.atmosphere import (
-    build_altitude_grid,
-    build_profile_priors,
-    build_reference_atmosphere,
-)
+from enuma.model.atmosphere import reference_atmosphere
+from enuma.model.gdas import fetch_gdas_profile, read_gdas_profile
 from enuma.model.lines import load_line_tables
-from enuma.model.opacity import load_opacities, mesh_splines, opacities_for
-from enuma.model.stellar import build_stellar_from_config
-from enuma.observation import ObsMetaData
+from enuma.model.opacity import Opacities, load_opacities, mesh_splines, slice_opacities
+from enuma.model.stellar import newera_template
+from enuma.observation import Spectra
 from enuma.state import DRY_PREFIX, ModelConfig, ModelContext
 
 __all__ = [
     "setup_model",
 ]
 
-logger = logging.getLogger("enuma.model.setup")
+logger = logging.getLogger(__name__)
+
+_CM_PER_M = 100.0
+_CM_PER_KM = 1e5
+# Each order's model chunk is this many times as long as the longest order, and starts
+# this far (nm) bluer than the order.
+_ORDER_MARGIN = 1.2
+_ORDER_LEAD_NM = 1.0
 
 
-def _order_metadata(model_wave, obs_wave) -> Tuple[int, dict]:
+def _order_geometry(model_wave: np.ndarray, obs_wave: np.ndarray) -> tuple[int, dict]:
     """``(order_size, fields)``: the extent of every order on the model grid, and the
     per-order geometry of the context by field name (start index, pixel spacing and
     wavelength offsets). Precomputed once so the jitted forward model carries no
     searchsorted work.
     """
-    model_wave_np = np.asarray(model_wave)
-    obs_wave_np = np.asarray(obs_wave)
+    obs_len = obs_wave[:, -1] - obs_wave[:, 0]
+    obs_center = (obs_wave[:, -1] + obs_wave[:, 0]) / 2.0
+    model_dwave = np.interp(obs_center, model_wave[:-1], np.diff(model_wave))
+    order_size = int((obs_len / model_dwave).max() * _ORDER_MARGIN)
 
-    obs_len = obs_wave_np[:, -1] - obs_wave_np[:, 0]
-    obs_center = (obs_wave_np[:, -1] + obs_wave_np[:, 0]) / 2.0
-    model_dwave = np.interp(obs_center, model_wave_np[:-1], np.diff(model_wave_np))
-    order_size = int((obs_len / model_dwave).max() * 1.2)
-
-    max_start = max(model_wave_np.shape[0] - order_size, 0)
+    max_start = max(model_wave.shape[0] - order_size, 0)
     order_start_idx = np.clip(
-        np.searchsorted(model_wave_np, obs_wave_np[:, 0] - 1.0), 0, max_start,
+        np.searchsorted(model_wave, obs_wave[:, 0] - _ORDER_LEAD_NM), 0, max_start,
     ).astype(np.int32)
 
     # Per-order model chunk and its midpoint reference. The model and obs grids are
     # both stored as offsets from this same reference so the resampler's coordinates
     # (edges, bin offsets, the cumulative integral's abscissa) stay near zero, where
     # rounding them costs the least.
-    model_chunks = np.stack([model_wave_np[s: s + order_size] for s in order_start_idx])
+    model_chunks = np.stack([model_wave[s: s + order_size] for s in order_start_idx])
     order_ref_wave = 0.5 * (model_chunks[:, 0] + model_chunks[:, -1])
     model_wave_off = model_chunks - order_ref_wave[:, None]
-    obs_wave_off = obs_wave_np - order_ref_wave[:, None]
+    obs_wave_off = obs_wave - order_ref_wave[:, None]
 
     # Per-order [-1, 1] coordinate for the wave-shift polynomial.
-    obs_mean = obs_wave_np.mean(axis=1, keepdims=True)
-    obs_half = np.abs(obs_wave_np - obs_mean).max(axis=1, keepdims=True)
-    obs_wave_norm = (obs_wave_np - obs_mean) / obs_half
+    obs_mean = obs_wave.mean(axis=1, keepdims=True)
+    obs_half = np.abs(obs_wave - obs_mean).max(axis=1, keepdims=True)
+    obs_wave_norm = (obs_wave - obs_mean) / obs_half
 
     # The terms of the log-resolution model on each order's model chunk
-    # (instrument.order_ln_resolution): the order's own coordinate, as obs_wave_norm's, and
+    # (instrument.resolving_power): the order's own coordinate, as obs_wave_norm's, and
     # D = ln(λ / (dλ/dpix)) of its pixels, constant past its ends. The references are
     # the means of ln λ (where R₀ is quoted) and D over the observed pixels.
-    disp = np.log(obs_wave_np / np.abs(np.gradient(obs_wave_np, axis=1)))
+    disp = np.log(obs_wave / np.abs(np.gradient(obs_wave, axis=1)))
     res_disp = np.stack([np.interp(chunk, wave, d)
-                         for chunk, wave, d in zip(model_chunks, obs_wave_np, disp)])
+                         for chunk, wave, d in zip(model_chunks, obs_wave, disp)])
 
-    d = np.diff(obs_wave_np, axis=1)
+    d = np.diff(obs_wave, axis=1)
     obs_d_wave = np.concatenate([d, d[:, -1:]], axis=1)
 
     return order_size, dict(
@@ -76,7 +78,7 @@ def _order_metadata(model_wave, obs_wave) -> Tuple[int, dict]:
         obs_wave_off=obs_wave_off,          # (n_orders, n_pix) obs λ − ref
         res_x=(model_chunks - obs_mean) / obs_half,   # (n_orders, order_size)
         res_disp=res_disp,                  # (n_orders, order_size) D on the chunk
-        res_ref=np.array([np.log(obs_wave_np).mean(), disp.mean()]),   # ln λ_ref, D_ref
+        res_ref=np.array([np.log(obs_wave).mean(), disp.mean()]),   # ln λ_ref, D_ref
     )
 
 
@@ -91,20 +93,21 @@ def _bspline_basis(x, knots, degree: int) -> np.ndarray:
     basis[x == t[-1], np.flatnonzero(t[:-1] < t[1:])[-1]] = 1.0
     for k in range(1, degree + 1):
         left, right = t[k:-1] - t[:-k - 1], t[k + 1:] - t[1:-k]
-        a = np.divide(x[:, None] - t[:-k - 1], left, out=np.zeros((x.size, left.size)), where=left > 0)
-        b = np.divide(t[k + 1:] - x[:, None], right, out=np.zeros((x.size, right.size)), where=right > 0)
+        a = np.divide(x[:, None] - t[:-k - 1], left, out=np.zeros((x.size, left.size)),
+                      where=left > 0)
+        b = np.divide(t[k + 1:] - x[:, None], right, out=np.zeros((x.size, right.size)),
+                      where=right > 0)
         basis = a * basis[:, :-1] + b * basis[:, 1:]
     return basis
 
 
 def _load_lsf_kernel(path: str, model_dv_kms: float) -> np.ndarray:
-    """Load an empirical LSF from a text file and resample it onto the model grid.
+    """An empirical LSF from a text file, resampled onto the model grid.
 
-    The file is two whitespace-separated columns — velocity offset (km/s) and kernel
-    amplitude (``#`` comment lines allowed). Velocity is the instrument-natural,
-    wavelength-independent unit, and the model grid is uniform in velocity
-    (``model_dv_kms``), so the kernel maps onto integer model-grid offsets exactly.
-    The result is centred at zero offset, odd-length, and normalised to unit sum.
+    The file has two whitespace-separated columns, velocity offset (km/s) and amplitude
+    (``#`` comment lines allowed). The model grid is uniform in velocity, of step
+    ``model_dv_kms``, so the kernel maps onto whole model-grid offsets. The result is
+    centred at zero offset, odd-length and normalised to unit sum.
     """
     raw = np.loadtxt(path, comments="#")
     if raw.ndim != 2 or raw.shape[1] < 2:
@@ -125,127 +128,163 @@ def _load_lsf_kernel(path: str, model_dv_kms: float) -> np.ndarray:
     return kernel / total
 
 
-def _airmass(obs_meta: ObsMetaData, n_exp: int) -> np.ndarray:
-    """The context's airmass: ``(N,)`` for a night, which needs one per exposure;
-    ``(1,)`` for a single exposure, 1.0 (with a warning) when unknown."""
-    if n_exp:
-        if obs_meta.airmass is None:
-            raise ValueError("A night needs the airmass of every exposure "
-                             "(ObsMetaData.airmass, shape (N,)).")
-        return np.asarray(obs_meta.airmass)
-    if obs_meta.airmass is None:
-        logger.warning("No airmass in the observation metadata; using 1.0.")
-        return np.array([1.0])
-    return np.array([float(obs_meta.airmass)])
-
-
-def _per_exposure_sites(fit_config: FitConfig) -> frozenset:
+def _per_exposure_sites(fit_config: FitConfig) -> frozenset[str]:
     """The sites with one value per exposure in a night: the continuum always; the T and
     H2O profiles, the dry-species columns, the resolution and the wavelength solution as
     the ``*_per_exposure`` knobs of ``fit_config`` say."""
-    fc = fit_config
     names = {"continuum_coeffs"}
-    if fc.temperature_per_exposure:
+    if fit_config.temperature_per_exposure:
         names.add("t_latent")
-    if fc.h2o_per_exposure:
+    if fit_config.h2o_per_exposure:
         names.add("h2o_latent")
-    if fc.dry_vmr_per_exposure:
-        names |= {f"{DRY_PREFIX}{s}" for s in fc.dry_species}
-    if fc.resolution_per_exposure:
+    if fit_config.dry_vmr_per_exposure:
+        names |= {f"{DRY_PREFIX}{s}" for s in fit_config.dry_species}
+    if fit_config.resolution_per_exposure:
         names |= {"resolution_level", "resolution_coeffs"}
-    if fc.wave_per_exposure:
+    if fit_config.wave_per_exposure:
         names.add("wave_coeffs")
     return frozenset(names)
 
 
-def setup_model(fit_config: FitConfig, obs_wave, obs_meta: ObsMetaData, *,
-                n_exp: int = 0, opacities: Optional[Tuple[dict, np.ndarray]] = None,
-                ) -> Tuple[ModelContext, ModelConfig]:
-    """Build the (context, config) pair consumed by ``forward_model``, for a single
-    exposure (``n_exp=0``) or a night of ``n_exp`` exposures on the ``obs_wave`` grid.
+def setup_model(data: Spectra, fit_config: FitConfig, *, opacities: Opacities | None = None
+                ) -> tuple[ModelContext, ModelConfig]:
+    """The context and configuration of the forward model for ``data``, the spectra of one
+    exposure or of a night (``data.n_exp``), as ``fit_config`` sets it up.
 
-    The reference atmosphere is that of the site, time and conditions of
-    ``obs_meta``. The per-exposure terms (airmass, barycentric RV, line-of-sight winds)
-    carry a leading ``(N,)`` axis for a night, as do the parameters
-    ``config.per_exposure`` names (the ``*_per_exposure`` knobs of ``fit_config``).
-    ``opacities`` are grids from :func:`~enuma.model.opacity.load_opacities` that several
-    setups share, sliced to ``obs_wave``; without them, the grids for ``obs_wave`` are loaded.
-
-    Everything is computed with NumPy (the reference atmosphere in float64) and put on
-    the device at once at the end: run op by op, JAX would compile each operation on
-    its first call.
+    The reference atmosphere is that of the site, time and conditions of ``data.meta``, a
+    night's median ones. A night's per-exposure terms (airmass, barycentric RV,
+    line-of-sight winds) and the sites ``config.per_exposure`` names carry a leading
+    ``(N,)`` axis. ``opacities`` are grids that several setups share
+    (:func:`~enuma.model.opacity.load_opacities`); without them, the grids for
+    ``data.wave`` are loaded. Everything is computed with NumPy and put on the device at
+    once at the end: run op by op, JAX would compile each operation on its first call.
     """
-    fc = fit_config
-    location = obs_meta.location
+    obs_wave, meta, n_exp = data.wave, data.meta, data.n_exp
+    location = meta.location
     if location is None:
         raise ValueError(
             "Observatory location is unavailable. Set the observatory of the ObsMetaData "
             "(e.g. load_fits_spectra(..., observatory='paranal')) to a site name astropy can "
             "resolve, an EarthLocation, or (lat_deg, lon_deg, alt_m).")
 
-    obs_wave = np.asarray(obs_wave)
     if opacities is None:
-        opacity_grids, opacity_mesh, model_wave = load_opacities(fc, obs_wave)
+        opacities = load_opacities(fit_config.species, obs_wave,
+                                   opacity_dir=fit_config.opacity_dir)
     else:
-        opacity_grids, opacity_mesh, model_wave = opacities_for(opacities, obs_wave)
-    missing = [s for s in fc.species if s not in opacity_grids]
+        opacities = slice_opacities(opacities, obs_wave)
+    opacity_grids, opacity_mesh, model_wave = opacities
+    missing = [s for s in fit_config.species if s not in opacity_grids]
     if missing:
         raise ValueError(f"Missing opacity grids for species: {missing}.")
 
-    order_size, order_fields = _order_metadata(model_wave, obs_wave)
+    order_size, order_fields = _order_geometry(model_wave, obs_wave)
 
-    z_boundaries = build_altitude_grid(fc, location.height.to_value("m"))
-    z_centers, t_ref_centers, p_ref_centers, p_ref_boundaries, vmr_ref_centers, winds = (
-        build_reference_atmosphere(fc, z_boundaries, obs_meta))
-    temp_prior_chol, h2o_prior_chol = build_profile_priors(fc, z_centers, t_ref_centers)
+    # The layer boundaries from the site up to z_top_km, packed by the power law near the
+    # surface, where most of the absorbing mass sits.
+    z_surface = location.height.to_value("m") * _CM_PER_M
+    z_top = fit_config.z_top_km * _CM_PER_KM
+    s = np.linspace(0.0, 1.0, fit_config.n_layers) ** fit_config.z_sampling_exponent
+    z_boundaries = z_surface + s * (z_top - z_surface)
 
-    # Model grid velocity step (the opacity grid is uniform in velocity) and the
-    # GDAS winds on the layer grid (zeros when winds are unavailable).
+    # A night's reference atmosphere is that of its median time and conditions, with the
+    # GDAS column of that time and the site unless one is given.
+    median_meta = meta.median()
+    gdas = None
+    if fit_config.reference_profile_source == "gdas":
+        path = fit_config.reference_profile_nc_path
+        if path is None:
+            if median_meta.mjd is None:
+                raise ValueError("reference_profile_source='gdas' requires either "
+                                 "reference_profile_nc_path or the observation's MJD and "
+                                 "observatory.")
+            path = fetch_gdas_profile(median_meta.mjd, location.lat.deg, location.lon.deg,
+                                      cache_dir=fit_config.cache_dir)
+        gdas = read_gdas_profile(path)
+    atmosphere = reference_atmosphere(fit_config.species, z_boundaries, median_meta, gdas=gdas)
+
+    # The Cholesky factors S_a^½ of the GP priors of the T and H2O deviations. The model
+    # perturbs T relatively, T = T_ref (1 + δ), but the prior's sigma is in kelvin (about
+    # a GDAS analysis's error, nearly the same at every height), so δ has σ sigma / T_ref.
+    z_km = atmosphere.z_centers / _CM_PER_KM
+    t_prior = fit_config.priors.temperature
+    temp_prior_chol = t_prior.cholesky(z_km, sigma=t_prior.sigma / atmosphere.t_ref_centers)
+    h2o_prior_chol = fit_config.priors.h2o.cholesky(z_km)
+
+    # The velocity step of the model grid, which the opacity grids make uniform in velocity.
     model_dv_kms = float(np.median(np.diff(np.log(model_wave))) * C_KMS)
-    wind_u_centers, wind_v_centers = (
-        winds if winds is not None else (np.zeros_like(z_centers), np.zeros_like(z_centers)))
 
     # Empirical LSF: resample the measured kernel onto the (velocity-uniform) model
     # grid once; the analytic profiles leave the sentinel in place.
-    lsf_kernel = (_load_lsf_kernel(fc.lsf_kernel_file, model_dv_kms)
-                  if fc.lsf_profile == "custom" else np.zeros(1))
+    lsf_kernel = (_load_lsf_kernel(fit_config.lsf_kernel_file, model_dv_kms)
+                  if fit_config.lsf_profile == "custom" else np.zeros(1))
 
     # Continuum basis: clamped cubic B-splines on per-pixel x in [0, 1], one per weight
     # (FitConfig keeps continuum_n_nodes >= 4).
-    knots = np.concatenate(([0.0] * 3, np.linspace(0.0, 1.0, fc.continuum_n_nodes - 2), [1.0] * 3))
+    knots = np.concatenate(([0.0] * 3, np.linspace(0.0, 1.0, fit_config.continuum_n_nodes - 2),
+                            [1.0] * 3))
     cont_bspline_matrix = _bspline_basis(np.linspace(0.0, 1.0, obs_wave.shape[1]), knots, 3)
 
-    stellar_template = build_stellar_from_config(fc, model_wave)
+    # The NewEra template of the star on the model grid; a placeholder without the star.
+    stellar_template = np.zeros(1)
+    if fit_config.stellar_enabled:
+        # FitConfig checks this only for stellar_model="newera", not for a "gp"
+        # configuration passed to setup_model directly.
+        if fit_config.stellar_teff is None or fit_config.stellar_logg is None:
+            raise ValueError("stellar_enabled=True requires stellar_teff and stellar_logg.")
+        star_wave, star_flux = newera_template(
+            fit_config.stellar_teff, fit_config.stellar_logg, fit_config.stellar_feh,
+            fit_config.stellar_alpha, float(model_wave[0]), float(model_wave[-1]),
+            cache_dir=fit_config.cache_dir)
+        stellar_template = np.interp(model_wave, star_wave, star_flux, left=1.0, right=1.0)
+        logger.info("Stellar template: PHOENIX NewEra Teff=%.0f logg=%.2f [M/H]=%.2f",
+                    fit_config.stellar_teff, fit_config.stellar_logg, fit_config.stellar_feh)
 
     # The lines the fit may correct: those of the line tables on the model grid that are
     # strong enough; the lines with a width and a shift are computed in every layer. The
     # fit then keeps the corrections the data measure (enuma.inference.lines.select_lines).
     line_tables = None
-    if fc.fit_line_strengths:
-        # The species by sorted name, as forward._optical_depth stacks their columns.
+    if fit_config.fit_line_strengths:
+        # The species by sorted name, as the forward model stacks their columns.
         line_tables = load_line_tables(
-            sorted(opacity_grids), model_wave, p_ref_centers, opacity_mesh,
-            strength_tau_min=fc.line_strength_tau_min,
-            shape_tau_min=(fc.line_width_tau_min
-                           if fc.fit_line_widths or fc.fit_line_shifts else None),
-            priors=fc.priors, line_dir=fc.line_dir, opacity_dir=fc.opacity_dir)
+            sorted(opacity_grids), model_wave, atmosphere.p_ref_centers, opacity_mesh,
+            strength_tau_min=fit_config.line_strength_tau_min,
+            shape_tau_min=(fit_config.line_width_tau_min
+                           if fit_config.fit_line_widths or fit_config.fit_line_shifts
+                           else None),
+            priors=fit_config.priors, line_dir=fit_config.line_dir,
+            opacity_dir=fit_config.opacity_dir)
 
-    # The per-exposure terms. A night always carries its barycentric RV: the learned
-    # template of fit_nights is shifted by it with stellar_enabled off.
-    airmass = _airmass(obs_meta, n_exp)
-    baryrv = (obs_meta.barycentric_rv(n_exp=n_exp)
-              if n_exp or fc.stellar_enabled else np.zeros_like(airmass))
-    wind_v_los = (obs_meta.wind_los_kms(wind_u_centers, wind_v_centers, n_exp=n_exp)
-                  if fc.wind_enabled else np.zeros_like(z_centers))
+    # The per-exposure terms. A night needs the airmass of every exposure; a single
+    # exposure without one is taken at airmass 1. A night always carries its barycentric
+    # RV: the learned template of fit_nights is shifted by it with stellar_enabled off.
+    if n_exp:
+        if meta.airmass is None:
+            raise ValueError("A night needs the airmass of every exposure "
+                             "(ObsMetaData.airmass, shape (N,)).")
+        airmass = np.asarray(meta.airmass)
+    elif meta.airmass is None:
+        logger.warning("No airmass in the observation metadata; using 1.0.")
+        airmass = np.array([1.0])
+    else:
+        airmass = np.array([float(meta.airmass)])
+    baryrv = (meta.barycentric_rv(n_exp=n_exp)
+              if n_exp or fit_config.stellar_enabled else np.zeros_like(airmass))
+    # Each layer's line-of-sight wind (km/s): zeros without wind_enabled, and calm air where
+    # the GDAS column has no winds.
+    no_wind = np.zeros_like(atmosphere.z_centers)
+    wind_v_los = no_wind
+    if fit_config.wind_enabled:
+        u_ms, v_ms = (no_wind, no_wind) if atmosphere.winds is None else atmosphere.winds
+        wind_v_los = meta.wind_los_kms(u_ms, v_ms, n_exp=n_exp)
 
     # Every array in float64 (the order starts int32, the opacity grids float32), the
     # velocity step a weakly typed scalar, as a Python float put on the device.
-    context = ModelContext(opacity_grids=opacity_grids, line_tables=line_tables, **jax.device_put(dict(
-        z_centers=z_centers,
-        t_ref_centers=t_ref_centers,
-        p_ref_centers=p_ref_centers,
-        p_ref_boundaries=p_ref_boundaries,
-        vmr_ref_centers=vmr_ref_centers,
+    arrays = jax.device_put(dict(
+        z_centers=atmosphere.z_centers,
+        t_ref_centers=atmosphere.t_ref_centers,
+        p_ref_centers=atmosphere.p_ref_centers,
+        p_ref_boundaries=atmosphere.p_ref_boundaries,
+        vmr_ref_centers=atmosphere.vmr_ref_centers,
         opacity_mesh=opacity_mesh,
         opacity_splines=mesh_splines(opacity_mesh),
         model_wave=model_wave,
@@ -262,20 +301,21 @@ def setup_model(fit_config: FitConfig, obs_wave, obs_meta: ObsMetaData, *,
         wind_v_los=wind_v_los,
         model_dv_kms=model_dv_kms,
         lsf_kernel=lsf_kernel,
-    )))
+    ))
+    context = ModelContext(opacity_grids=opacity_grids, line_tables=line_tables, **arrays)
     config = ModelConfig(
-        lsf_kernel_width=int(fc.lsf_kernel_width),
-        lsf_n_chunks=int(fc.lsf_n_chunks),
+        lsf_kernel_width=int(fit_config.lsf_kernel_width),
+        lsf_n_chunks=int(fit_config.lsf_n_chunks),
         order_size=order_size,
-        n_wave_coeffs=int(fc.n_wave_coeffs),
-        n_resolution_coeffs=int(fc.n_resolution_coeffs),
-        priors=fc.priors,
-        lsf_profile=fc.lsf_profile,
-        stellar_enabled=bool(fc.stellar_enabled),
-        stellar_rot_half_width=int(fc.stellar_rot_half_width),
-        stellar_epsilon=float(fc.stellar_epsilon),
-        wind_enabled=bool(fc.wind_enabled),
+        n_wave_coeffs=int(fit_config.n_wave_coeffs),
+        n_resolution_coeffs=int(fit_config.n_resolution_coeffs),
+        priors=fit_config.priors,
+        lsf_profile=fit_config.lsf_profile,
+        stellar_enabled=bool(fit_config.stellar_enabled),
+        stellar_rot_half_width=int(fit_config.stellar_rot_half_width),
+        stellar_epsilon=float(fit_config.stellar_epsilon),
+        wind_enabled=bool(fit_config.wind_enabled),
         n_exp=int(n_exp),
-        per_exposure=_per_exposure_sites(fc) if n_exp else frozenset(),
+        per_exposure=_per_exposure_sites(fit_config) if n_exp else frozenset(),
     )
     return context, config

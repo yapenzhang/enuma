@@ -14,7 +14,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from enuma._paths import output_paths
-from enuma.model.forward import forward_model_batched
+from enuma.model.forward import model_flux
 from enuma.plotting.timeseries import night_wave
 
 __all__ = [
@@ -73,14 +73,14 @@ def plot_static_residuals(result, output_path: str = "static_residuals.pdf", mod
     this plot is its complement.
 
     ``result`` is a :class:`~enuma.inference.result.FitResult` from a time-series fit;
-    ``model`` its best-fit model (:func:`~enuma.model.forward.forward_model_batched`)
+    ``model`` its best-fit model (:func:`~enuma.model.forward.model_flux`)
     when already computed.
     """
     wave = night_wave(result)                                      # (O, P)
     obs = result.data.flux                          # (N, O, P)
     err = result.data.err
     msk = np.asarray(jax.device_get(result.obs_mask)).astype(bool)
-    full = np.asarray(model if model is not None else forward_model_batched(
+    full = np.asarray(model if model is not None else model_flux(
         result.params, result.context, result.config))
     with np.errstate(divide="ignore", invalid="ignore"), warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)

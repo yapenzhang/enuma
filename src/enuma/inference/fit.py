@@ -184,8 +184,7 @@ class FitProblem(NamedTuple):
         t_start = time.perf_counter()
         obs_flux, obs_err = on_device(data.flux), on_device(data.err)
         obs_mask = on_device(likelihood_mask(data, fit_config))
-        context, config = setup_model(fit_config, data.wave, data.meta, n_exp=data.n_exp,
-                                      opacities=opacities)
+        context, config = setup_model(data, fit_config, opacities=opacities)
         t_setup = time.perf_counter()
         # The NewEra template's error joins the noise before anything weighs the data;
         # the learned template (template_rv) carries its own.
@@ -356,14 +355,14 @@ def _fit_windowed(data: Spectra, fit_config: FitConfig) -> FitResult:
     if order_idx.size >= n_total:   # windows already cover every order
         return FitProblem.build(data, fit_config).solve()
 
-    opacities = load_opacities(fit_config, data.wave)
+    opacities = load_opacities(fit_config.species, data.wave,
+                               opacity_dir=fit_config.opacity_dir)
 
     logger.info("Stage 1: fit windows %s, %d/%d orders.",
                 list(fit_config.fit_windows), order_idx.size, n_total)
     sub = FitProblem.build(fit_data, fit_config, opacities=opacities).solve()
 
-    full_context, full_config = setup_model(fit_config, data.wave, data.meta,
-                                            n_exp=data.n_exp, opacities=opacities)
+    full_context, full_config = setup_model(data, fit_config, opacities=opacities)
     full_context = _with_bases(full_context, sub.context)
     seeded = _scatter_to_full(sub.params, full_context, full_config, fit_config, order_idx)
 
@@ -443,7 +442,7 @@ def _warn_outlying_instrument(result: FitResult) -> None:
 def _log_resolution(result: FitResult) -> None:
     """Log the instrument's fitted log-resolution model: R₀ at the reference wavelength
     and the FWHM in pixels it gives there, κ and b
-    (:func:`~enuma.model.instrument.order_ln_resolution`)."""
+    (:func:`~enuma.model.instrument.resolving_power`)."""
     if result.config.lsf_profile == "custom":
         return
     p = result.params
@@ -711,7 +710,8 @@ def fit_nights(datasets: Sequence[Spectra], fit_config: FitConfig = FitConfig(),
     # One set of opacity grids serves every night. Every order gets its own template
     # nodes: overlapping orders are masked apart first, so that the seed fits see the
     # same pixels.
-    opacities = load_opacities(fc, *(d.wave for d in datasets))
+    opacities = load_opacities(fc.species, *(d.wave for d in datasets),
+                               opacity_dir=fc.opacity_dir)
     datasets = mask_order_overlaps(datasets, fc, model_wave=opacities[-1])
 
     # 0. Seed fits with the fixed template: the tellurics, and the stellar rest frame.

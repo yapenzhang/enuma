@@ -121,6 +121,10 @@ class LogNormal:
         return math.log(self.median) if self.median > 0 else -math.inf
 
 
+# The diagonal jitter of a GP prior covariance, relative to each layer's variance.
+_PRIOR_JITTER = 1e-6
+
+
 @dataclass(frozen=True)
 class GaussianProcess:
     """A zero-mean Gaussian-process prior over altitude on the deviation of an
@@ -144,6 +148,30 @@ class GaussianProcess:
             if self.kernel not in GP_KERNEL_CHOICES:
                 raise ValueError(f"GaussianProcess: unknown kernel {self.kernel!r}. "
                                  f"Choices: {GP_KERNEL_CHOICES}.")
+
+    def cholesky(self, z_km: np.ndarray, *, sigma: float | np.ndarray | None = None
+                 ) -> np.ndarray:
+        """The Cholesky factor (float64) of the prior covariance of the deviations at the
+        altitudes ``z_km`` (km), ``σ_i σ_j k(|z_i − z_j| / length_scale_km)``, with
+        ``1e-6 σ_i²`` added on the diagonal. ``sigma``, one value or one per altitude,
+        replaces :attr:`sigma`."""
+        z = np.asarray(z_km)
+        diff = z[:, None] - z[None, :]                          # (n, n)
+        if self.kernel == "matern52":
+            arg = np.sqrt(5.0) * np.abs(diff) / self.length_scale_km
+            corr = (1.0 + arg + arg ** 2 / 3.0) * np.exp(-arg)
+        elif self.kernel == "matern32":
+            arg = np.sqrt(3.0) * np.abs(diff) / self.length_scale_km
+            corr = (1.0 + arg) * np.exp(-arg)
+        elif self.kernel == "rbf":                              # ExpSquared / RBF
+            corr = np.exp(-0.5 * (diff / self.length_scale_km) ** 2)
+        elif self.kernel == "rq":                               # RationalQuadratic, alpha = 2
+            corr = (1.0 + 0.25 * (diff / self.length_scale_km) ** 2) ** -2.0
+        else:
+            raise ValueError(f"Unknown GP kernel '{self.kernel}'. Choices: {GP_KERNEL_CHOICES}")
+        sigma = np.broadcast_to(self.sigma if sigma is None else sigma, np.shape(z_km))
+        cov = sigma[:, None] * corr * sigma[None, :]
+        return np.linalg.cholesky(cov + np.diag(_PRIOR_JITTER * sigma ** 2))
 
 
 @dataclass(frozen=True)

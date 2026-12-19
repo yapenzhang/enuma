@@ -115,7 +115,7 @@ class ModelContext(NamedTuple):
     #: Cross sections of each species on the (P, T) mesh and the model grid,
     #: ``(n_P, n_T, n_model)`` float32, by species.
     opacity_grids: dict[str, jnp.ndarray]
-    #: The (P, T) mesh of the opacity grids, an :class:`~enuma.model.opacity.OpacityGridInfo`.
+    #: The (P, T) mesh of the opacity grids, an :class:`~enuma.model.opacity.OpacityMesh`.
     opacity_mesh: tuple
     #: The cubic splines in log P and in T that interpolate the grids between the mesh's
     #: nodes, a :class:`~enuma.model.opacity.MeshSplines`.
