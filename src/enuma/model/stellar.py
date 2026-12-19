@@ -83,7 +83,7 @@ def fetch_phoenix_spectrum(teff: float, logg: float, feh: float = 0.0,
     if a != 0.0:
         filename += ".alpha=" + f"{a:0=+3.1f}"
     filename += _NEWERA_SUFFIX
-    dest = cache_root(cache_dir, subdir="phoenix-newera") / filename
+    dest = cache_root("phoenix-newera", cache_dir=cache_dir) / filename
 
     if not dest.exists() or force_refresh:
         primary = _NEWERA_FDR_V3 if t >= 5000.0 else _NEWERA_FDR
@@ -161,6 +161,8 @@ def build_stellar_from_config(fc: FitConfig, model_wave):
     """
     if not fc.stellar_enabled:
         return np.zeros(1)
+    # FitConfig checks this only for stellar_model="newera", not for a "gp" configuration
+    # passed to setup_model directly.
     if fc.stellar_teff is None or fc.stellar_logg is None:
         raise ValueError("stellar_enabled=True requires stellar_teff and stellar_logg.")
     mw = np.asarray(model_wave)

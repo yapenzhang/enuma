@@ -19,8 +19,8 @@ from typing import Optional
 
 import numpy as np
 
-from enuma._paths import ENV_VAR, data_root
-from enuma.config import REFERENCE_PROFILE_CHOICES, FitConfig
+from enuma._paths import DATA_ENV_VAR, data_root
+from enuma.config import FitConfig
 from enuma.constants import G_EARTH, MMW_DRY_AIR, MMW_H2O
 from enuma.model.gdas import fetch_gdas_profile, read_gdas_profile, saturation_vapour_pressure
 from enuma.observation import ObsMetaData
@@ -86,7 +86,7 @@ def _read_standard_atmosphere(model_name, species_list):
     if not path.exists():
         raise FileNotFoundError(
             f"Reference atmosphere '{model_name}.atm' not found at {path}. "
-            f"Set ${ENV_VAR} to the data directory.")
+            f"Set ${DATA_ENV_VAR} to the data directory.")
     atm = read_atm(str(path))
     height = atm["hgt"] * 1e5      # km → cm (increasing)
     press = atm["pre"] * 1e3       # hPa → Ba (decreasing)
@@ -174,9 +174,6 @@ def standard_atmosphere(
     global means at ``obs_mjd``, each profile keeping its shape. Without ``obs_mjd``
     they keep the MIPAS abundances (with a warning).
     """
-    if source not in REFERENCE_PROFILE_CHOICES:
-        raise ValueError(f"Unknown reference-profile source '{source}'. Choices: {REFERENCE_PROFILE_CHOICES}")
-
     # MIPAS is always loaded: canonical dry-species VMRs (+ T/P/H2O for "mipas").
     mipas_height, mipas_press, mipas_temp, mipas_vmr_log = \
         _read_standard_atmosphere(mipas_model, species_list)
@@ -342,15 +339,13 @@ def _reference_profile_path(fc: FitConfig, obs_meta: ObsMetaData):
     source, nc_path = fc.reference_profile_source, fc.reference_profile_nc_path
     if source == "mipas" or nc_path is not None:
         return nc_path
-    site = obs_meta.site()
-    if obs_meta.mjd is None or site is None:
+    location = obs_meta.location
+    if obs_meta.mjd is None or location is None:
         raise ValueError(
             f"reference_profile_source='{source}' requires either "
             "reference_profile_nc_path or the observation's MJD and observatory.")
-    if source == "gdas":
-        return fetch_gdas_profile(obs_meta.mjd, site.lat_deg, site.lon_deg,
-                                  cache_dir=fc.cache_dir)
-    raise NotImplementedError(f"Auto-fetch for source='{source}' is not implemented.")
+    return fetch_gdas_profile(obs_meta.mjd, location.lat.deg, location.lon.deg,
+                              cache_dir=fc.cache_dir)
 
 
 def build_reference_atmosphere(fc: FitConfig, z_boundaries, obs_meta: ObsMetaData):

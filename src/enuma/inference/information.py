@@ -45,6 +45,7 @@ import jax.numpy as jnp
 import numpy as np
 from scipy import sparse
 
+from enuma.backend import on_device
 from enuma.constants import C_KMS
 from enuma.inference.sites import LINE_SITES, PER_ORDER_SITES, iter_sites, partition_sites
 from enuma.model.forward import forward_model, profile_deviations
@@ -155,10 +156,9 @@ def _site_columns_K(sites: Dict[str, jnp.ndarray], names: Tuple[str, ...],
         tangents[row:row + b.shape[0], col:col + b.shape[1]] = b
         row, col = row + b.shape[0], col + b.shape[1]
     # put to the device to avoid recompling
-    x, tangents, held = jax.device_put(
+    x, tangents, held = on_device(
         (np.concatenate([p.ravel() for p in pieces]), tangents,
-         {k: np.asarray(v) for k, v in sites.items() if k not in names}),
-        jax.devices()[0])
+         {k: np.asarray(v) for k, v in sites.items() if k not in names}))
     # compute F(x) and jacobians
     fx, kt = _weighting_functions(x, tangents, held, ctx_layers, config, names,
                                   tuple(p.shape for p in pieces))
@@ -238,10 +238,9 @@ def _line_columns_K(sites: Dict[str, jnp.ndarray], names: Tuple[str, ...], ctx: 
     held, so that no tangent passes through the opacity grids."""
     tangents, colour, rows, cols = _line_tangents(ctx, config, names)
     pieces = [np.asarray(sites[name]) for name in names]
-    x, directions, held = jax.device_put(
+    x, directions, held = on_device(
         (np.concatenate([p.ravel() for p in pieces]), tangents,
-         {k: np.asarray(v) for k, v in sites.items() if k not in names}),
-        jax.devices()[0])
+         {k: np.asarray(v) for k, v in sites.items() if k not in names}))
     _, kt = _weighting_functions(x, directions, held, ctx, config, names,
                                  tuple(p.shape for p in pieces))
     kt = np.asarray(kt).reshape(tangents.shape[0], -1)
@@ -339,7 +338,7 @@ def _middle_exposure(params: ModelParameters, ctx: ModelContext, config: ModelCo
     if not config.n_exp:
         return params, ctx, err, mask
     i = config.n_exp // 2
-    p_i, c_i = next(exposures(params, ctx, config, [i]))
+    p_i, c_i = next(exposures(params, ctx, config, indices=[i]))
     return p_i, c_i, err[i], mask[i]
 
 

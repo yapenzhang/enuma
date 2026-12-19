@@ -13,7 +13,7 @@ from h5py import h5z
 from jax import device_put
 from scipy.interpolate import CubicSpline
 
-from enuma._paths import ENV_VAR, data_root
+from enuma._paths import DATA_ENV_VAR, data_root
 from enuma.config import FitConfig
 from enuma.state import ModelContext
 
@@ -253,7 +253,7 @@ def get_opacities(species_list: list, wave_range: tuple, opacity_dir: Optional[s
             if not path.exists():
                 raise FileNotFoundError(
                     f"Opacity grid for '{species}' not found at {path}. "
-                    f"Set ${ENV_VAR} or FitConfig.opacity_dir to the data directory.")
+                    f"Set ${DATA_ENV_VAR} or FitConfig.opacity_dir to the data directory.")
             try:
                 grid, info, wave = load_pyrox_opacity(str(path), species, *wave_range, pool=pool)
             except Exception as exc:
@@ -323,4 +323,5 @@ def opacity_wave_grid(species_list: list, opacity_dir: Optional[str] = None) -> 
                 return _read_all(f["wave"], pool) * 1e9   # m -> nm
     raise FileNotFoundError(f"No opacity grid for {list(species_list)} "
                             f"({opacity_path('<species>', opacity_dir)}). "
-                            f"Set ${ENV_VAR} or FitConfig.opacity_dir to the data directory.")
+                            f"Set ${DATA_ENV_VAR} or FitConfig.opacity_dir to the data "
+                            "directory.")

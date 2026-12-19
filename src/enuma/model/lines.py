@@ -312,10 +312,6 @@ def load_line_tables(species: Sequence[str], model_wave: np.ndarray, p_layers: n
 
     Each correction has the prior σ of its line table, unless the ``line_strength``,
     ``line_width`` or ``line_shift`` of ``priors`` sets one for its species."""
-    if shape_tau_min is not None and shape_tau_min < strength_tau_min:
-        raise ValueError(f"shape_tau_min ({shape_tau_min}) is below strength_tau_min "
-                         f"({strength_tau_min}): a line's width and shift are corrected only "
-                         "with its strength.")
     model_wave = np.asarray(model_wave)
     nu_grid = 1e7 / model_wave
     columns, reference, p_nodes, t_nodes = _read_line_tables(

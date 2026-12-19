@@ -8,7 +8,7 @@ version = "0.1.0"
 authors = [
     {name = "Yapeng Zhang", email = "yazhang@mpia.de"},
 ]
-description = ""
+description = "A JAX forward model and fitter for telluric absorption in high-resolution spectra"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.12"
@@ -17,11 +17,11 @@ dependencies = [
     "optax",
     "h5py",
     "numpy",
+    "scipy",
     "matplotlib",
     "astropy",
-    "tqdm",
     "s3fs",      # download GDAS GRIB2 from the public AWS mirror
-    "xarray",    # GDAS GRIB2/NetCDF column handling (fetch_gdas_profile, _load_gdas_profile)
+    "xarray",    # GDAS GRIB extraction (enuma.model.gdas); the cached columns are read with h5py
     "cfgrib",    # GRIB2 backend for xarray (pulls the eccodes Python bindings only)
     "eccodeslib",  # binary wheel shipping the native libeccodes that cfgrib needs
     "h5netcdf",  # NetCDF engine that avoids the netCDF4/libhdf5 dlopen clash on macOS

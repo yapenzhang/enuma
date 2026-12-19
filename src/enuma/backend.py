@@ -1,50 +1,55 @@
+"""JAX settings (float64, matmul precision, device placement) and enuma's log output."""
 import logging
-from typing import Union
+
+import jax
+import jax.numpy as jnp
 
 __all__ = [
     "MATMUL_PRECISION",
+    "on_device",
     "set_device",
     "set_log_level",
 ]
 
-logger = logging.getLogger("enuma.backend")
-
-_LOG_HANDLER = "enuma"
-
-import jax
+logger = logging.getLogger(__name__)
 
 # enuma computes in float64, except the opacity grids and their contraction into the
-# optical depth, which stay float32 (enuma.model.forward._optical_depth).
+# optical depth, which stay float32.
 jax.config.update("jax_enable_x64", True)
 
 # Backend discovery logs a TPU/GPU probe failure at INFO on every CPU-only run.
 logging.getLogger("jax._src.xla_bridge").setLevel(logging.WARNING)
 
-# Precision of every matmul in the forward model. JAX's GPU default
-# (TF32 on Ampere, ~3 significant digits) is coarse enough to roughen the loss
-# surface and stall the fit; "highest" is the operands' full precision (a no-op on CPU).
+#: Precision of every matmul of the forward model: the operands' full precision. JAX's
+#: GPU default (TF32 on Ampere, ~3 significant digits) roughens the loss surface enough
+#: to stall the fit; on the CPU it changes nothing.
 MATMUL_PRECISION = "highest"
 
+# The name of the handler set_log_level gives the "enuma" logger.
+_LOG_HANDLER = "enuma"
 
-def set_device(device: str = "cpu"):
-    """Globally configure JAX to use 'cpu' or 'cuda'.
 
-    Must be called BEFORE any JAX arrays are created or compiled.
-    """
+def on_device(tree):
+    """A copy of ``tree``, an array or a pytree of arrays, committed to the first JAX
+    device; it shares no memory with a NumPy input."""
+    return jax.device_put(jax.tree.map(jnp.asarray, tree), jax.devices()[0])
+
+
+def set_device(device: str = "cpu") -> None:
+    """Run JAX on ``"cpu"`` or ``"cuda"``; call it before any JAX array is created."""
     device = device.lower()
-    if device not in ('cpu', 'cuda'):
-        raise ValueError("Device must be 'cpu' or 'cuda'")
-
+    if device not in ("cpu", "cuda"):
+        raise ValueError(f"device must be 'cpu' or 'cuda'; got {device!r}.")
     jax.config.update("jax_platforms", device)
     logger.info("JAX set to run on %s.", device.upper())
 
 
-def set_log_level(level: Union[str, int] = "INFO"):
-    """Set which of enuma's messages are printed: ``"DEBUG"``, ``"INFO"`` (the
-    default from import on), ``"WARNING"`` or ``"ERROR"``, or a ``logging`` level.
+def set_log_level(level: str | int = "INFO") -> None:
+    """Set which of enuma's messages are printed: ``"DEBUG"``, ``"INFO"`` (the default),
+    ``"WARNING"`` or ``"ERROR"``, or a ``logging`` level.
 
-    The messages go to standard error with the time and the module, through a handler
-    of the ``enuma`` logger. They do not reach the root logger's handlers, so a
+    The messages go to standard error with the time and the module, through a handler of
+    the ``enuma`` logger. They do not reach the root logger's handlers, so a
     ``logging.basicConfig`` of your own neither repeats them nor changes their level.
     """
     package_logger = logging.getLogger("enuma")

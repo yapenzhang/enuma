@@ -23,7 +23,6 @@ __all__ = [
     "Param",
     "PER_ORDER_SITES",
     "LINE_SITES",
-    "resolve_fit_species",
     "iter_sites",
     "registry",
     "partition_sites",
@@ -66,15 +65,6 @@ def _filled(value, shape) -> jnp.ndarray:
     return jnp.asarray(np.broadcast_to(value, shape))
 
 
-def resolve_fit_species(fit_config: FitConfig) -> Tuple[str, ...]:
-    """Species whose columns are free (``fit_species`` or, if None, all of ``species``)."""
-    if fit_config.fit_species is None:
-        return tuple(fit_config.species)
-    return tuple(fit_config.fit_species)
-
-
-
-
 def _normal(prior) -> Tuple[float, float]:
     """``(loc, scale)`` of a scalar prior of :class:`~enuma.priors.Priors`: the Normal on
     the fitted coordinate, ``ln x`` for a :class:`~enuma.priors.LogNormal`."""
@@ -97,10 +87,9 @@ def resolution_prior(config: ModelConfig) -> Tuple[float, float]:
 
 def resolution_scatter_prior(config: ModelConfig) -> Tuple[np.ndarray, np.ndarray]:
     """Prior mean and σ of each order's departure from the instrument's log-resolution
-    model (``ModelParameters.resolution_coeffs``), constant term first: about 0, with
-    the widths of ``config.priors.resolution_scatter``."""
-    n = config.n_resolution_coeffs
-    return np.zeros(n), config.priors.resolution_scatter_widths(n)
+    model (``ModelParameters.resolution_coeffs``), constant term first, from
+    ``config.priors.resolution_scatter``."""
+    return config.priors.resolution_scatter.coefficients(config.n_resolution_coeffs)
 
 
 # The T and H2O profiles: x − x_a = basis @ latent, the basis S_a^½ (or S_a^½ V_k once
@@ -116,7 +105,7 @@ _H2O_LATENT = Param(
     "h2o_latent",
     shape=lambda c, cfg: cfg.lead("h2o_latent") + (c.h2o_basis.shape[1],),
     prior=lambda c, cfg: (0.0, 1.0),
-    is_free=lambda f: "h2o" in resolve_fit_species(f),
+    is_free=lambda f: "h2o" in f.free_species,
 )
 # The resolving power of every order (instrument.order_ln_resolution): the instrument's
 # model, ln R = level + κ (D − D_ref) + b P₂(x) with D = ln(λ / (dλ/dpix)) from the
@@ -241,7 +230,7 @@ def _dry_site(species: str) -> Param:
         name,
         shape=lambda c, cfg: cfg.lead(name) + (1,),
         prior=lambda c, cfg: _normal(cfg.priors.dry_vmr_for(species)),
-        is_free=lambda f, s=species: s in resolve_fit_species(f),
+        is_free=lambda f, s=species: s in f.free_species,
     )
 
 

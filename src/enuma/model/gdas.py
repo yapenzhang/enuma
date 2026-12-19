@@ -46,7 +46,8 @@ def fetch_gdas_profile(mjd: float, lat: float, lon: float,
     )
     lat_cell, lon_cell = round(lat * 4) / 4.0, round((lon % 360.0) * 4) / 4.0
 
-    out_path = cache_root(cache_dir, subdir="gdas") / f"gdas_{cycle:%Y%m%d_%H}_lat{lat_cell:+06.2f}_lon{lon_cell:06.2f}.nc"
+    out_path = cache_root("gdas", cache_dir=cache_dir) / (
+        f"gdas_{cycle:%Y%m%d_%H}_lat{lat_cell:+06.2f}_lon{lon_cell:06.2f}.nc")
     if out_path.exists() and not force_refresh:
         logger.debug("GDAS cache hit: %s", out_path)
         return str(out_path)

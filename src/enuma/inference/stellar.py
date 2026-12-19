@@ -226,7 +226,7 @@ def build_stellar_grid(model_waves: Sequence[np.ndarray], obs_waves: Sequence[np
                 f"Orders {a} and {b} {where} in the stellar rest frame; the learned "
                 f"template needs about {(2 * room + 2) * h_kms:.0f} km/s between their "
                 "unmasked pixels. Mask the overlap in one of them, as "
-                "enuma.mask_order_overlaps does (fit_nights applies it).")
+                "enuma.inference.stellar.mask_order_overlaps does (fit_nights applies it).")
         if valid_only:
             node_hi[a] = int(np.ceil(hi)) + margin
             node_lo[b] = int(np.floor(lo)) - margin
@@ -323,7 +323,7 @@ def mask_order_overlaps(datasets: Union[Spectra, Sequence[Spectra]],
         valid[i] = ok.any(axis=0)
         snr2[i] = (np.where(ok, np.where(ok, flux, 0.0) / np.where(ok, err, 1.0), 0.0)
                    ** 2).sum(axis=0)
-        bary = np.atleast_1d(d.meta.barycentric_rv(len(flux)))
+        bary = np.atleast_1d(d.meta.barycentric_rv(n_exp=len(flux)))
         u.append(np.log1p((fc.priors.rv.mean + bary) / C_KMS))
 
     # Sizes as in build_stellar_grid. The gap the template needs leaves room for the
@@ -751,6 +751,8 @@ def _reference_on_nodes(fc: FitConfig, grid: StellarGrid, vsini_kms: float) -> n
     ref = fc.priors.stellar_template.reference
     beta_ref = np.ones(grid.real.shape)
     if ref == "newera":
+        # FitConfig checks this only for stellar_model="gp", which fit_nights and
+        # TemplateSolver do not read.
         if fc.stellar_teff is None or fc.stellar_logg is None:
             raise ValueError("The 'newera' reference of priors.stellar_template needs "
                              "stellar_teff and stellar_logg (or use "

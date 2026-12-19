@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.scipy.special import erf
 
-from enuma.constants import C_KMS, LSF_FWHM_TO_SIGMA, R_UNIT
+from enuma.constants import C_KMS, FWHM_PER_SIGMA, R_UNIT
 from enuma.model.voigt import voigt_profile
 from enuma.state import ModelContext, ModelParameters
 
@@ -52,7 +52,7 @@ def _tophat_fwhm(ratio):
     """
     a = ratio / 2
     half_peak = erf(a / np.sqrt(2))
-    v = jnp.sqrt(a ** 2 + (LSF_FWHM_TO_SIGMA / 2) ** 2)    # the half width at half maximum
+    v = jnp.sqrt(a ** 2 + (FWHM_PER_SIGMA / 2) ** 2)    # the half width at half maximum
     for _ in range(4):
         excess = erf((v + a) / np.sqrt(2)) - erf((v - a) / np.sqrt(2)) - half_peak
         slope = np.sqrt(2 / np.pi) * (jnp.exp(-0.5 * (v + a) ** 2)
@@ -115,14 +115,14 @@ def apply_variable_lsf(model_flux: jnp.ndarray,
         # 2.355^2)). Otherwise wider wings would also widen the core, and the fit
         # could not trade the ratio against R.
         ratio = shape_ratio
-        core = safe_s * LSF_FWHM_TO_SIGMA / (
-            1.0692 * ratio + jnp.sqrt(0.8664 * ratio ** 2 + LSF_FWHM_TO_SIGMA ** 2))
+        core = safe_s * FWHM_PER_SIGMA / (
+            1.0692 * ratio + jnp.sqrt(0.8664 * ratio ** 2 + FWHM_PER_SIGMA ** 2))
         gamma = jnp.maximum(ratio * core, 1e-8)
         kernels = voigt_profile(x[None, :], core, gamma)
     elif profile == "tophat":
         # A top hat convolved with a Gaussian
         ratio = jnp.maximum(shape_ratio, 1e-3)
-        core = safe_s * LSF_FWHM_TO_SIGMA / _tophat_fwhm(ratio)
+        core = safe_s * FWHM_PER_SIGMA / _tophat_fwhm(ratio)
         half = 0.5 * ratio * core
         kernels = (erf((x[None, :] + half) / (np.sqrt(2) * core))
                    - erf((x[None, :] - half) / (np.sqrt(2) * core)))
@@ -244,7 +244,7 @@ def _process_order(wave_coeffs, ln_res, pixel_dwave, start_idx, obs_wave_norm, m
     else:
         R = R_UNIT * jnp.exp(ln_res)
         sigma_pix = (
-            C_KMS / (LSF_FWHM_TO_SIGMA * dv_kms) / R
+            C_KMS / (FWHM_PER_SIGMA * dv_kms) / R
         )
         conv_flux = apply_variable_lsf(
             m_flux, sigma_pix,

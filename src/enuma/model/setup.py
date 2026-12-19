@@ -176,11 +176,8 @@ def setup_model(fit_config: FitConfig, obs_wave, obs_meta: ObsMetaData, *,
     its first call.
     """
     fc = fit_config
-    if fc.wind_enabled and fc.reference_profile_source != "gdas":
-        raise ValueError("wind_enabled=True requires reference_profile_source='gdas' "
-                         "(winds are read from the GDAS analysis).")
-    site = obs_meta.site()
-    if site is None:
+    location = obs_meta.location
+    if location is None:
         raise ValueError(
             "Observatory location is unavailable. Set the observatory of the ObsMetaData "
             "(e.g. load_fits_spectra(..., observatory='paranal')) to a site name astropy can "
@@ -197,7 +194,7 @@ def setup_model(fit_config: FitConfig, obs_wave, obs_meta: ObsMetaData, *,
 
     order_size, order_fields = _order_metadata(model_wave, obs_wave)
 
-    z_boundaries = build_altitude_grid(fc, site.alt_m)
+    z_boundaries = build_altitude_grid(fc, location.height.to_value("m"))
     z_centers, t_ref_centers, p_ref_centers, p_ref_boundaries, vmr_ref_centers, winds = (
         build_reference_atmosphere(fc, z_boundaries, obs_meta))
     temp_prior_chol, h2o_prior_chol = build_profile_priors(fc, z_centers, t_ref_centers)
@@ -236,9 +233,9 @@ def setup_model(fit_config: FitConfig, obs_wave, obs_meta: ObsMetaData, *,
     # The per-exposure terms. A night always carries its barycentric RV: the learned
     # template of fit_nights is shifted by it with stellar_enabled off.
     airmass = _airmass(obs_meta, n_exp)
-    baryrv = (obs_meta.barycentric_rv(n_exp)
+    baryrv = (obs_meta.barycentric_rv(n_exp=n_exp)
               if n_exp or fc.stellar_enabled else np.zeros_like(airmass))
-    wind_v_los = (obs_meta.wind_los_kms(wind_u_centers, wind_v_centers, n_exp)
+    wind_v_los = (obs_meta.wind_los_kms(wind_u_centers, wind_v_centers, n_exp=n_exp)
                   if fc.wind_enabled else np.zeros_like(z_centers))
 
     # Every array in float64 (the order starts int32, the opacity grids float32), the

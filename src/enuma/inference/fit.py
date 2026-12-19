@@ -9,6 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from enuma.backend import on_device
 from enuma.model.opacity import load_opacities
 from enuma.model.setup import setup_model
 from enuma.model.forward import model_flux
@@ -18,7 +19,6 @@ from enuma.inference.sites import (
     PER_ORDER_SITES,
     partition_sites,
     registry,
-    resolve_fit_species,
 )
 from enuma.inference.information import best_fit_information, gauss_newton_blocks
 from enuma.inference.lines import line_posterior, select_lines
@@ -45,11 +45,6 @@ __all__ = [
 ]
 
 logger = logging.getLogger("enuma.inference.fit")
-
-
-def _on_device(a) -> jnp.ndarray:
-    """``a`` committed to the JAX device, as every array of the observation is."""
-    return jax.device_put(jnp.asarray(a), jax.devices()[0])
 
 
 @partial(jax.jit, static_argnames=("config",))
@@ -187,8 +182,8 @@ class FitProblem(NamedTuple):
         ``pinned`` holds sites at the given values, whether ``fit_config`` frees them
         or not, as the second stage of a windowed fit holds the atmosphere."""
         t_start = time.perf_counter()
-        obs_flux, obs_err = _on_device(data.flux), _on_device(data.err)
-        obs_mask = _on_device(likelihood_mask(data, fit_config))
+        obs_flux, obs_err = on_device(data.flux), on_device(data.err)
+        obs_mask = on_device(likelihood_mask(data, fit_config))
         context, config = setup_model(fit_config, data.wave, data.meta, n_exp=data.n_exp,
                                       opacities=opacities)
         t_setup = time.perf_counter()
@@ -533,7 +528,7 @@ def fit_spectrum(
                          f"{data.flux.shape}. Fit N exposures with fit_timeseries.")
     logger.info(
         "species=%s, fit_species=%s, backend=%s",
-        list(fit_config.species), list(resolve_fit_species(fit_config)),
+        list(fit_config.species), list(fit_config.free_species),
         jax.default_backend().upper()
     )
     result = _fit(data, fit_config)
