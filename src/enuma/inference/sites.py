@@ -5,25 +5,25 @@ Every prior comes from ``config.priors``, the :class:`~enuma.priors.Priors` of
 :attr:`FitConfig.priors <enuma.config.FitConfig.priors>`, directly or, for the T and H2O
 profiles and the line corrections, through the context the setup built from it.
 """
+
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable, Dict, Tuple
 
 import jax.numpy as jnp
 import numpy as np
 
 from enuma.config import FitConfig
 from enuma.constants import R_UNIT
-from enuma.state import (
-    DRY_PREFIX,
-    ModelConfig,
-    ModelContext,
-)
+from enuma.state import DRY_PREFIX, ModelConfig, ModelContext
 
 __all__ = [
     "Param",
-    "PER_ORDER_SITES",
+    "LINE_STRENGTH",
+    "LINE_WIDTH",
+    "LINE_SHIFT",
     "LINE_SITES",
-    "iter_sites",
+    "STELLAR_SITES",
+    "PER_ORDER_SITES",
     "registry",
     "partition_sites",
 ]
@@ -34,62 +34,68 @@ class Param:
     """A site of the fit: a parameter of the model with an independent Normal prior
     ``N(loc, scale²)`` on each of its elements, on the whole real line.
 
-    ``shape`` and ``prior`` are lazy in ``(context, config)``: ``config.lead(name)``
-    prepends the per-exposure ``(N,)`` axis to the shape of the sites that carry one,
-    and ``prior`` gives ``(loc, scale)``, which broadcast to the shape, from
-    ``config.priors``. The fit starts from the prior mean (:meth:`init`).
+    ``shape`` and ``prior`` are functions of ``(ctx, config)``, where ``config.lead(name)``
+    prepends the per-exposure ``(N,)`` axis of the sites that carry one. The fit starts
+    from the prior mean (:meth:`init`).
     """
+
+    #: The name: a field of :class:`~enuma.state.ModelParameters`, or ``dry_vmr_<species>``.
     name: str
-    shape: Callable[[ModelContext, ModelConfig], Tuple[int, ...]]
-    prior: Callable[[ModelContext, ModelConfig], Tuple[object, object]]   # (mean, σ)
-    is_free: Callable[[FitConfig], bool]                                   # FitConfig toggle
-    # Shape (orders, coefficients), the element (o, k) acting on order o alone.
+    #: ``shape(ctx, config)``, the site's shape.
+    shape: Callable[[ModelContext, ModelConfig], tuple[int, ...]]
+    #: ``prior(ctx, config)``, the prior's ``(loc, scale)``, which broadcast to the shape.
+    prior: Callable[[ModelContext, ModelConfig], tuple]
+    #: ``is_free(fit_config)``, whether the fit frees the site.
+    is_free: Callable[[FitConfig], bool]
+    #: Whether the shape is (orders, coefficients), the element (o, k) acting on order o alone.
     per_order: bool = False
 
-    def init(self, context: ModelContext, config: ModelConfig) -> jnp.ndarray:
-        """The default guess: the prior mean over the site's shape. A scalar site keeps
-        the Python float of the configuration, weakly typed on the device."""
-        (loc, _), shape = self.prior(context, config), self.shape(context, config)
-        return jnp.asarray(loc) if shape == () else _filled(loc, shape)
+    def init(self, ctx: ModelContext, config: ModelConfig) -> jnp.ndarray:
+        """The prior mean over the site's shape, on the device; a scalar site keeps the
+        Python float of the configuration, weakly typed."""
+        (loc, _), shape = self.prior(ctx, config), self.shape(ctx, config)
+        if shape == ():
+            return jnp.asarray(loc)
+        # Broadcast by NumPy: jnp.full and the like compile an op for every new shape.
+        return jnp.asarray(np.broadcast_to(loc, shape))
 
-    def normal(self, context: ModelContext,
-               config: ModelConfig) -> Tuple[np.ndarray, np.ndarray]:
-        """Mean and σ of the prior, NumPy arrays that broadcast to the site's shape."""
-        loc, scale = self.prior(context, config)
+    def normal(self, ctx: ModelContext, config: ModelConfig) -> tuple[np.ndarray, np.ndarray]:
+        """The prior's ``(loc, scale)`` as NumPy arrays, which broadcast to the site's shape."""
+        loc, scale = self.prior(ctx, config)
         return np.asarray(loc), np.asarray(scale)
 
 
-def _filled(value, shape) -> jnp.ndarray:
-    """An array of ``shape`` filled with ``value`` (broadcast), built by NumPy and moved
-    to the device: ``jnp.zeros`` and the like compile an op for every new shape."""
-    return jnp.asarray(np.broadcast_to(value, shape))
+def _scalar(name: str, prior_field: str, is_free: Callable[[FitConfig], bool]) -> Param:
+    """A site of one element under ``config.priors.<prior_field>``: a
+    :class:`~enuma.priors.Normal`, or a :class:`~enuma.priors.LogNormal` on the site's log."""
+    def prior(ctx, config):
+        distribution = getattr(config.priors, prior_field)
+        return distribution.loc, distribution.sigma
+
+    return Param(name, shape=lambda ctx, config: (), prior=prior, is_free=is_free)
 
 
-def _normal(prior) -> Tuple[float, float]:
-    """``(loc, scale)`` of a scalar prior of :class:`~enuma.priors.Priors`: the Normal on
-    the fitted coordinate, ``ln x`` for a :class:`~enuma.priors.LogNormal`."""
-    return prior.loc, prior.sigma
+def _line_site(name: str, prior_field: str, is_free: Callable[[FitConfig], bool]) -> Param:
+    """A line correction: one element per corrected line of ``ctx.line_tables``, under the
+    line's own prior σ, the tables' ``prior_field``; empty without line tables."""
+    def scale(ctx, config):
+        return np.zeros(0) if ctx.line_tables is None else getattr(ctx.line_tables, prior_field)
+
+    return Param(name, shape=lambda ctx, config: np.shape(scale(ctx, config)),
+                 prior=lambda ctx, config: (0.0, scale(ctx, config)), is_free=is_free)
 
 
-def wave_shift_prior(config: ModelConfig) -> Tuple[np.ndarray, np.ndarray]:
-    """Prior mean and σ (pixels) of the wavelength-shift coefficients, constant term
-    first, from ``config.priors.wave_shift``. NumPy constants, so that building them
-    compiles nothing."""
-    return config.priors.wave_shift.coefficients(config.n_wave_coeffs)
+def _dry_site(species: str) -> Param:
+    """The column offset (dex) of a dry species, ``(1,)`` or ``(N, 1)`` when fitted per
+    exposure, under its ``priors.dry_vmr``."""
+    name = f"{DRY_PREFIX}{species}"
 
+    def prior(ctx, config):
+        normal = config.priors.dry_vmr_for(species)
+        return normal.loc, normal.sigma
 
-def resolution_prior(config: ModelConfig) -> Tuple[float, float]:
-    """Prior mean and σ of ``ModelParameters.resolution_level``, ln(R₀ / 1e5), from
-    ``config.priors.resolution``: about the log of its median over 1e5."""
-    prior = config.priors.resolution
-    return float(np.log(prior.median / R_UNIT)), float(prior.sigma)
-
-
-def resolution_scatter_prior(config: ModelConfig) -> Tuple[np.ndarray, np.ndarray]:
-    """Prior mean and σ of each order's departure from the instrument's log-resolution
-    model (``ModelParameters.resolution_coeffs``), constant term first, from
-    ``config.priors.resolution_scatter``."""
-    return config.priors.resolution_scatter.coefficients(config.n_resolution_coeffs)
+    return Param(name, shape=lambda ctx, config: config.lead(name) + (1,), prior=prior,
+                 is_free=lambda fit_config: species in fit_config.free_species)
 
 
 # The T and H2O profiles: x − x_a = basis @ latent, the basis S_a^½ (or S_a^½ V_k once
@@ -97,175 +103,119 @@ def resolution_scatter_prior(config: ModelConfig) -> Tuple[np.ndarray, np.ndarra
 # The GP priors (priors.temperature, priors.h2o) are in the basis, built by the setup.
 _T_LATENT = Param(
     "t_latent",
-    shape=lambda c, cfg: cfg.lead("t_latent") + (c.temp_basis.shape[1],),
-    prior=lambda c, cfg: (0.0, 1.0),
-    is_free=lambda f: f.fit_temperature,
+    shape=lambda ctx, config: config.lead("t_latent") + (ctx.temp_basis.shape[1],),
+    prior=lambda ctx, config: (0.0, 1.0),
+    is_free=lambda fit_config: fit_config.fit_temperature,
 )
 _H2O_LATENT = Param(
     "h2o_latent",
-    shape=lambda c, cfg: cfg.lead("h2o_latent") + (c.h2o_basis.shape[1],),
-    prior=lambda c, cfg: (0.0, 1.0),
-    is_free=lambda f: "h2o" in f.free_species,
+    shape=lambda ctx, config: config.lead("h2o_latent") + (ctx.h2o_basis.shape[1],),
+    prior=lambda ctx, config: (0.0, 1.0),
+    is_free=lambda fit_config: "h2o" in fit_config.free_species,
 )
-# The resolving power of every order (instrument.resolving_power): the instrument's
-# model, ln R = level + κ (D − D_ref) + b P₂(x) with D = ln(λ / (dλ/dpix)) from the
-# wavelength grid, plus the order's departure, a Legendre series across it. The level
-# (priors.resolution, how well the instrument's R is known), κ
-# (priors.resolution_dispersion) and b (priors.resolution_curvature) are the
-# instrument's; the departures (priors.resolution_scatter) let the orders differ. A
-# custom LSF kernel is applied as measured: R(λ) does not enter the model.
+# The resolving power of every order (instrument.resolving_power): the instrument's model,
+# ln R = level + κ (D − D_ref) + b P₂(x), with the level ln(R₀ / R_UNIT), plus each order's
+# departure, a Legendre series across it. A custom LSF kernel is applied as measured: R does
+# not enter the model.
 _RESOLUTION_LEVEL = Param(
     "resolution_level",
-    shape=lambda c, cfg: cfg.lead("resolution_level"),
-    prior=lambda c, cfg: resolution_prior(cfg),
-    is_free=lambda f: f.fit_resolution and f.lsf_profile != "custom",
+    shape=lambda ctx, config: config.lead("resolution_level"),
+    prior=lambda ctx, config: (float(np.log(config.priors.resolution.median / R_UNIT)),
+                               float(config.priors.resolution.sigma)),
+    is_free=lambda fit_config: fit_config.fit_resolution and fit_config.lsf_profile != "custom",
 )
-_RESOLUTION_DISPERSION = Param(
-    "resolution_dispersion",
-    shape=lambda c, cfg: (),
-    prior=lambda c, cfg: _normal(cfg.priors.resolution_dispersion),
-    is_free=lambda f: (f.fit_resolution and f.fit_resolution_dispersion
-                       and f.lsf_profile != "custom"),
-)
-_RESOLUTION_CURVATURE = Param(
-    "resolution_curvature",
-    shape=lambda c, cfg: (),
-    prior=lambda c, cfg: _normal(cfg.priors.resolution_curvature),
-    is_free=lambda f: (f.fit_resolution and f.fit_resolution_curvature
-                       and f.lsf_profile != "custom"),
-)
+_RESOLUTION_DISPERSION = _scalar(
+    "resolution_dispersion", "resolution_dispersion",
+    lambda fit_config: (fit_config.fit_resolution and fit_config.fit_resolution_dispersion
+                        and fit_config.lsf_profile != "custom"))
+_RESOLUTION_CURVATURE = _scalar(
+    "resolution_curvature", "resolution_curvature",
+    lambda fit_config: (fit_config.fit_resolution and fit_config.fit_resolution_curvature
+                        and fit_config.lsf_profile != "custom"))
 _RESOLUTION = Param(
     "resolution_coeffs",
-    shape=lambda c, cfg: (cfg.lead("resolution_coeffs")
-                          + (c.obs_wave.shape[0], cfg.n_resolution_coeffs)),
-    prior=lambda c, cfg: resolution_scatter_prior(cfg),
-    is_free=lambda f: (f.fit_resolution and f.fit_resolution_per_order
-                       and f.lsf_profile != "custom"),
+    shape=lambda ctx, config: (config.lead("resolution_coeffs")
+                               + (ctx.obs_wave.shape[0], config.n_resolution_coeffs)),
+    prior=lambda ctx, config: config.priors.resolution_scatter.coefficients(
+        config.n_resolution_coeffs),
+    is_free=lambda fit_config: (fit_config.fit_resolution and fit_config.fit_resolution_per_order
+                                and fit_config.lsf_profile != "custom"),
     per_order=True,
 )
-# Lorentzian HWHM of the Voigt LSF over its Gaussian sigma: one instrument-wide
-# value, fitted with the resolution. The site is its log, under the LogNormal
-# priors.lsf_gamma_ratio, so the ratio the model uses, its exponential, is positive.
-_LSF_GAMMA = Param(
-    "ln_lsf_gamma_ratio",
-    shape=lambda c, cfg: (),
-    prior=lambda c, cfg: _normal(cfg.priors.lsf_gamma_ratio),
-    is_free=lambda f: f.lsf_profile == "voigt" and f.fit_resolution,
-)
-# Full width of the top hat of the top-hat LSF over the sigma of its Gaussian: one
-# instrument-wide value, fitted with the resolution as its log, under the LogNormal
-# priors.lsf_tophat_ratio.
-_LSF_TOPHAT = Param(
-    "ln_lsf_tophat_ratio",
-    shape=lambda c, cfg: (),
-    prior=lambda c, cfg: _normal(cfg.priors.lsf_tophat_ratio),
-    is_free=lambda f: f.lsf_profile == "tophat" and f.fit_resolution,
-)
+# The shape of the Voigt and of the top-hat LSF, one instrument-wide ratio each, fitted with
+# the resolution as its log: the Lorentzian HWHM, or the full width of the top hat, over the
+# σ of the Gaussian.
+_LSF_GAMMA = _scalar(
+    "ln_lsf_gamma_ratio", "lsf_gamma_ratio",
+    lambda fit_config: fit_config.lsf_profile == "voigt" and fit_config.fit_resolution)
+_LSF_TOPHAT = _scalar(
+    "ln_lsf_tophat_ratio", "lsf_tophat_ratio",
+    lambda fit_config: fit_config.lsf_profile == "tophat" and fit_config.fit_resolution)
 _WAVE = Param(
     "wave_coeffs",
-    shape=lambda c, cfg: cfg.lead("wave_coeffs") + (c.obs_wave.shape[0], cfg.n_wave_coeffs),
-    prior=lambda c, cfg: wave_shift_prior(cfg),
-    is_free=lambda f: f.fit_wave_solution,
+    shape=lambda ctx, config: (config.lead("wave_coeffs")
+                               + (ctx.obs_wave.shape[0], config.n_wave_coeffs)),
+    prior=lambda ctx, config: config.priors.wave_shift.coefficients(config.n_wave_coeffs),
+    is_free=lambda fit_config: fit_config.fit_wave_solution,
     per_order=True,
 )
 _CONTINUUM = Param(
     "continuum_coeffs",
-    shape=lambda c, cfg: (cfg.lead("continuum_coeffs")
-                          + (c.obs_wave.shape[0], c.cont_bspline_matrix.shape[1])),
-    prior=lambda c, cfg: _normal(cfg.priors.continuum),
-    is_free=lambda f: f.fit_continuum,
+    shape=lambda ctx, config: (config.lead("continuum_coeffs")
+                               + (ctx.obs_wave.shape[0], ctx.cont_bspline_matrix.shape[1])),
+    prior=lambda ctx, config: (config.priors.continuum.loc, config.priors.continuum.sigma),
+    is_free=lambda fit_config: fit_config.fit_continuum,
     per_order=True,
 )
+# The star's systemic RV and ln vsini, free only with the stellar template on. The model
+# shifts the template by rv_systemic + context.baryrv, so a single exposure and a night
+# share one systemic site; a vsini median of 0 (fit_nights' unrotated template) pins
+# ln vsini at −inf.
+_RV_SYSTEMIC = _scalar(
+    "rv_systemic", "rv",
+    lambda fit_config: fit_config.stellar_enabled and fit_config.fit_rv)
+_LN_VSINI = _scalar(
+    "ln_vsini", "vsini",
+    lambda fit_config: fit_config.stellar_enabled and fit_config.fit_stellar_vsini)
+#: The sites that act through the stellar template alone.
+STELLAR_SITES = (_RV_SYSTEMIC.name, _LN_VSINI.name)
 
-# Stellar Doppler shift + rotation. Free only when the stellar template is on
-# (``stellar_enabled``); pinned at their prior means otherwise, which the forward model
-# ignores. The free site is the *systemic* velocity; the barycentric term rides on
-# ``context.baryrv`` and the forward model forms the net shift ``rv_systemic + baryrv``
-# (see :func:`enuma.model.forward.forward_model`), so a single exposure and a night
-# share one systemic site. vsini is fitted as ln vsini, whose Normal prior, like every
-# other site's, covers the whole real line; a median of 0, the unrotated template of
-# :func:`~enuma.inference.fit.fit_nights`, pins it at −inf.
-_RV_SYSTEMIC = Param(
-    "rv_systemic",
-    shape=lambda c, cfg: (),
-    prior=lambda c, cfg: _normal(cfg.priors.rv),
-    is_free=lambda f: f.stellar_enabled and f.fit_rv,
-)
-_LN_VSINI = Param(
-    "ln_vsini",
-    shape=lambda c, cfg: (),
-    prior=lambda c, cfg: _normal(cfg.priors.vsini),
-    is_free=lambda f: f.stellar_enabled and f.fit_stellar_vsini,
-)
-
-
-# Per-line corrections of the line list (:mod:`enuma.model.lines`): one element per
-# corrected line of ``context.line_tables``, with the line's own prior σ (that of its
-# line table, or of priors.line_*), shared by every exposure of a night. Without line
-# tables the sites are empty.
-def _line_site(name: str, sigma: str, is_free) -> Param:
-    def scale(c, cfg):
-        return np.zeros(0) if c.line_tables is None else getattr(c.line_tables, sigma)
-
-    return Param(
-        name,
-        shape=lambda c, cfg: np.shape(scale(c, cfg)),
-        prior=lambda c, cfg: (0.0, scale(c, cfg)),
-        is_free=is_free,
-    )
-
-
-_LINE_STRENGTH = _line_site("line_log_strength", "prior_strength", lambda f: f.fit_line_strengths)
-_LINE_WIDTH = _line_site("line_log_width", "prior_width", lambda f: f.fit_line_widths)
-_LINE_SHIFT = _line_site("line_shift_kms", "prior_shift", lambda f: f.fit_line_shifts)
+#: The sites of the line corrections ln(S / S_list), ln(γ / γ_list) and the line shift
+#: (km/s), shared by every exposure of a night.
+LINE_STRENGTH, LINE_WIDTH, LINE_SHIFT = "line_log_strength", "line_log_width", "line_shift_kms"
 #: The sites of the line corrections, whose weighting functions are local to a line.
-LINE_SITES = (_LINE_STRENGTH.name, _LINE_WIDTH.name, _LINE_SHIFT.name)
+LINE_SITES = (LINE_STRENGTH, LINE_WIDTH, LINE_SHIFT)
+_LINE_STRENGTH = _line_site(LINE_STRENGTH, "prior_strength",
+                            lambda fit_config: fit_config.fit_line_strengths)
+_LINE_WIDTH = _line_site(LINE_WIDTH, "prior_width",
+                         lambda fit_config: fit_config.fit_line_widths)
+_LINE_SHIFT = _line_site(LINE_SHIFT, "prior_shift",
+                         lambda fit_config: fit_config.fit_line_shifts)
 
 
-def _dry_site(species: str) -> Param:
-    """A dry-species scalar log10 column-offset site (``(1,)``, or ``(N, 1)`` when
-    fit per exposure), under ``priors.dry_vmr`` of its species."""
-    name = f"{DRY_PREFIX}{species}"
-    return Param(
-        name,
-        shape=lambda c, cfg: cfg.lead(name) + (1,),
-        prior=lambda c, cfg: _normal(cfg.priors.dry_vmr_for(species)),
-        is_free=lambda f, s=species: s in f.free_species,
-    )
-
-
-def iter_sites(dry_species: Tuple[str, ...]) -> Tuple[Param, ...]:
-    """The full ordered site spec, with the dry-column family of ``dry_species``
-    (``FitConfig.dry_species``) spliced in."""
-    return (_T_LATENT, _H2O_LATENT, *(_dry_site(s) for s in dry_species),
-            _RESOLUTION_LEVEL, _RESOLUTION_DISPERSION, _RESOLUTION_CURVATURE,
-            _RESOLUTION, _LSF_GAMMA, _LSF_TOPHAT, _WAVE, _CONTINUUM,
-            _RV_SYSTEMIC, _LN_VSINI, _LINE_STRENGTH, _LINE_WIDTH, _LINE_SHIFT)
-
-
-def registry(dry_species: Tuple[str, ...]) -> Dict[str, Param]:
-    """The sites of :func:`iter_sites` by name."""
-    return {site.name: site for site in iter_sites(dry_species)}
+def registry(dry_species: tuple[str, ...]) -> dict[str, Param]:
+    """Every site by name, in the order of the fit's state vector, with the column offset
+    of each of ``dry_species`` (``FitConfig.dry_species``)."""
+    sites = (_T_LATENT, _H2O_LATENT, *(_dry_site(s) for s in dry_species),
+             _RESOLUTION_LEVEL, _RESOLUTION_DISPERSION, _RESOLUTION_CURVATURE,
+             _RESOLUTION, _LSF_GAMMA, _LSF_TOPHAT, _WAVE, _CONTINUUM,
+             _RV_SYSTEMIC, _LN_VSINI, _LINE_STRENGTH, _LINE_WIDTH, _LINE_SHIFT)
+    return {site.name: site for site in sites}
 
 
 #: The sites of shape (orders, coefficients) whose element (o, k) acts on order o alone.
-PER_ORDER_SITES = frozenset(site.name for site in iter_sites(()) if site.per_order)
+PER_ORDER_SITES = frozenset(name for name, site in registry(()).items() if site.per_order)
 
 
-def partition_sites(
-    context: ModelContext, config: ModelConfig, fit_config: FitConfig,
-) -> Tuple[Dict[str, jnp.ndarray], Dict[str, jnp.ndarray]]:
-    """Split the registry sites into (fixed constants, free-site initialisers).
-
-    Each site's init value comes from ``Param.init(context, config)`` and the
-    free/fixed decision from ``Param.is_free`` — so the policy lives in one place
-    (:func:`iter_sites`) and the same partitioner serves a single exposure and a night,
-    whose ``config`` gives the per-exposure sites their leading ``(N,)`` axis.
-    """
-    fixed, free_init = {}, {}
-    for site in iter_sites(fit_config.dry_species):
-        init = site.init(context, config)
+def partition_sites(ctx: ModelContext, config: ModelConfig, fit_config: FitConfig
+                    ) -> tuple[dict[str, jnp.ndarray], dict[str, jnp.ndarray]]:
+    """``(fixed, free)``: every site at its prior mean, by whether ``fit_config`` frees it,
+    in the order of :func:`registry`. ``config`` gives the per-exposure sites of a night
+    their leading ``(N,)`` axis."""
+    fixed, free = {}, {}
+    for name, site in registry(fit_config.dry_species).items():
+        init = site.init(ctx, config)
         # A site without elements (no line to correct) has nothing to fit.
-        target = free_init if site.is_free(fit_config) and np.size(init) else fixed
-        target[site.name] = init
-    return fixed, free_init
+        target = free if site.is_free(fit_config) and np.size(init) else fixed
+        target[name] = init
+    return fixed, free

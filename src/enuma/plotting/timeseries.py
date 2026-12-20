@@ -270,7 +270,7 @@ def plot_timeseries_parameters(result, output_path: str = "timeseries_parameters
     fit_species = result.fit_config.fit_species
     keep = set(fit_species) if fit_species is not None else None
     dry_traces = []  # (species, values (N,), is_per_exposure)
-    for s in result.dry_species:
+    for s in result.fit_config.dry_species:
         if keep is not None and s not in keep:
             continue
         site = f"{DRY_PREFIX}{s}"

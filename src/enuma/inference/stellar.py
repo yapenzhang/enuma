@@ -1,57 +1,34 @@
 """The learned stellar template (``stellar_model="gp"``): a Gaussian-process spectrum,
 integrated out exactly.
 
-The stellar spectrum is a list of node values ``β`` in the stellar rest frame,
-joined by straight lines (:class:`StellarGrid`). With the telluric and instrument
-parameters fixed, the forward model is affine in ``β``::
+The template is a row of node values ``β`` per order in the stellar rest frame, joined by
+straight lines. At fixed tellurics the model is affine in ``β``:
+``model_n(β) = model_n(β⁰) + A_n (β − β⁰)``. Under the prior ``β ~ N(β_ref, Q⁻¹)``, a
+Matérn-3/2 field about the reference spectrum with a banded precision ``Q``, the
+posterior mean ``m`` solves::
 
-    model_n(β) = model_n(β⁰) + A_n (β − β⁰)
-
-A Gaussian prior ``β ~ N(β_ref, Q⁻¹)`` — a Matérn-3/2 field about the reference
-spectrum ``β_ref``, written as a banded precision ``Q`` (:class:`StellarPrior`) —
-makes the template's posterior Gaussian. Its mean ``m`` solves one banded linear
-system::
-
-    (G + Q)(m − β⁰) = b + Q(β_ref − β⁰),   G = Σ_n A_nᵀ W_n A_n,   b = Σ_n A_nᵀ W_n r_n
+    (G + Q)(m − β⁰) = b + Q(β_ref − β⁰),
+    G = Σ_n A_nᵀ W_n A_n,   b = Σ_n A_nᵀ W_n r_n
 
 with ``W_n`` the inverse noise variances and ``r_n`` the residuals at ``β⁰``. The
-evidence, the probability of the data with the template integrated out, is::
-
-    −2 ln Z = χ²(m) + (m − β_ref)ᵀ Q (m − β_ref) + ln det(G + Q) − ln det Q + Σ ln 2πσ²
-
-and sets the prior's hyperparameters (:func:`fit_hyperparameters`).
-
-``A_n`` is read off the forward model with one JVP per node group, group
-``c`` being the nodes ``c, c + B, c + 2B, …`` for block size ``B``. A pixel sees
-fewer than ``B`` consecutive nodes, so at most one of each group, and the ``B``
-JVPs recover every row (:func:`normal_equations`). The Doppler shift, a phase ramp
-on the template's Fourier transform, lets a node reach further, but only with weights
-that fall as the cube of the distance and flip sign from sample to sample, which the
-LSF averages away. The banded ``A_n`` holds to about ``1e-7``. Everything after the one-off
-geometry setup is JAX — jit-compiled, differentiable, and runs on GPU, with every
-product at full precision (``MATMUL_PRECISION``; TF32, the GPU default, makes the
-evidence too noisy to optimise). The equations are derived in
-``docs/stellar.rst``.
-
-:class:`TemplateSolver` runs the star step of
-:func:`~enuma.inference.fit.fit_nights`, which alternates it with the fit of the
-tellurics. Since every order has its own row of nodes, overlapping orders are first
-masked apart (:func:`mask_order_overlaps`).
+evidence, ``−2 ln Z = χ²(m) + (m − β_ref)ᵀ Q (m − β_ref) + ln det(G + Q) − ln det Q``
+up to a data-only constant, sets the prior's hyperparameters. :class:`TemplateSolver`
+runs the star step of :func:`~enuma.inference.fit.fit_nights`.
 """
 
 import dataclasses
 import logging
 import math
 import time
+from collections.abc import Sequence
 from functools import partial
-from typing import NamedTuple, Optional, Sequence, Union
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
 
-from enuma.backend import MATMUL_PRECISION
 from enuma.config import FitConfig
 from enuma.constants import C_KMS
 from enuma.inference.banded import (
@@ -71,76 +48,69 @@ from enuma.observation import Spectra
 from enuma.state import ModelConfig, ModelContext, ModelParameters, exposure_inputs, exposure_slice
 
 __all__ = [
-    "StellarGrid",
-    "NightGeometry",
-    "ProbeSpec",
-    "StellarPrior",
-    "Hyper",
-    "Posterior",
-    "TemplateSolver",
     "StellarTemplate",
-    "build_stellar_grid",
+    "TemplateSolver",
     "mask_order_overlaps",
-    "nodes_to_grid",
-    "hyper_values",
-    "normal_equations",
-    "posterior",
-    "fit_hyperparameters",
 ]
 
-logger = logging.getLogger("enuma.inference.stellar")
+logger = logging.getLogger(__name__)
 
 # Pixels per chunk when accumulating G (each chunk is one small dense product).
 _CHUNK_PIXELS = 32
-# Least margin (pixels) the node ranges leave for the fitted wavelength-solution shift.
+# Least margin (pixels) the nodes leave for the fitted wavelength-solution shift.
 _WAVE_SHIFT_MARGIN_PIX = 16.0
 # Quadrature points for the Matérn normalisation integral.
 _N_QUAD = 4096
-# Bounds that keep the hyperparameters in a sane range during optimisation.
-_SIGMA_BOUNDS = (1e-4, 2.0)
-_ALPHA_BOUNDS = (1e-4, 10.0)
-# ℓ below ~1 km/s (the thermal width of stellar lines) stops being line-like; above
-# ~10 km/s the template would start to take over continuum-scale structure.
-_ELL_BOUNDS_KMS = (1.0, 10.0)
+# Bounds that keep the hyperparameters in a sane range during their fit, in the order of
+# the fields of Hyper. ℓ below ~1 km/s (the thermal width of stellar lines) stops being
+# line-like; above ~10 km/s the template would start to take over continuum-scale structure.
+_HYPER_BOUNDS = {"sigma": (1e-4, 2.0), "alpha": (1e-4, 10.0), "ell_kms": (1.0, 10.0)}
 # Below this |star − observatory| velocity, stellar and telluric lines of the same
 # molecule overlap within ~1 LSF width.
 _LOW_VELOCITY_KMS = 3.0
 
 
 # ---------------------------------------------------------------------------
-# The node grid, and the order overlaps it cannot hold
+# The template nodes, and the order overlaps they cannot hold
 # ---------------------------------------------------------------------------
 
-class StellarGrid(NamedTuple):
-    """Rest-frame template nodes, one padded row per order.
+class TemplateNodes(NamedTuple):
+    """The template's rest-frame nodes, one row per order padded to ``n_pad`` nodes.
 
-    Node ``j`` of order ``o`` sits at the global model-lattice index
-    ``stride·(node_lo[o] + j)``, i.e. at rest-frame
-    ``ln λ = lnlam0 + stride·(node_lo[o] + j)·dlnlam``. Every order's row is padded
-    to ``n_pad`` nodes, a whole number of blocks; padded nodes see no data and carry
-    a unit prior, so they drop out of every result.
+    Node ``j`` of order ``o`` sits at index ``stride·(node_lo[o] + j)`` of the model's
+    lattice, uniform in ln λ: ``ln λ = lnlam0 + stride·(node_lo[o] + j)·dlnlam``. Padded
+    nodes see no data and carry a unit prior, so they drop out of every result.
     """
-    lnlam0: float          # ln λ (nm) of global lattice index 0
-    dlnlam: float          # model-grid step in ln λ
-    stride: int            # model-grid samples per node
-    node_lo: np.ndarray    # (O,) global node index of each order's first node
-    n_nodes: np.ndarray    # (O,) real nodes per order
-    block: int             # block size = number of node groups (one JVP each)
-    n_pad: int             # nodes per order row, a multiple of the block size
-    h_kms: float           # node spacing (km/s)
-    wave: np.ndarray       # (O, n_pad) rest-frame node wavelengths (nm), NaN on padded nodes
-    real: np.ndarray       # (O, n_pad) real (unpadded) nodes
+
+    #: ln λ (nm) of lattice index 0.
+    lnlam0: float
+    #: Lattice step in ln λ.
+    dlnlam: float
+    #: Lattice samples per node.
+    stride: int
+    #: ``(O,)`` lattice node index of each order's first node.
+    node_lo: np.ndarray
+    #: ``(O,)`` real nodes per order.
+    n_nodes: np.ndarray
+    #: Block size: the number of node groups, one JVP each.
+    block: int
+    #: Nodes per order row, a multiple of ``block``.
+    n_pad: int
+    #: Node spacing (km/s).
+    h_kms: float
+    #: ``(O, n_pad)`` rest-frame node wavelengths (nm), NaN on padded nodes.
+    wave: np.ndarray
+    #: ``(O, n_pad)`` real (unpadded) nodes.
+    real: np.ndarray
 
 
 def _node_sizes(model_wave: np.ndarray, obs_waves: Sequence[np.ndarray], node_kms: float,
-                lsf_kernel_width: int):
-    """Sizes of template nodes ``node_kms`` apart on the model lattice ``model_wave``,
-    for the pixels ``obs_waves`` (one ``(O, P)`` grid per night), as
-    :func:`build_stellar_grid` and :func:`mask_order_overlaps` both need them:
-    ``(dlnlam, stride, pix_samples, block, room)``. These are the lattice step in
-    ln λ, the model samples per node, the widest pixel in model samples, the block
-    size (the number of node groups), and the nodes a split between two orders
-    leaves beyond each one's outermost pixel (half a probe window, plus 2)."""
+                lsf_kernel_width: int) -> tuple[float, int, float, int, int]:
+    """The sizes of nodes ``node_kms`` apart on the ln λ lattice of ``model_wave`` (nm), for
+    the pixels ``obs_waves`` (one ``(O, P)`` array per night): ``(dlnlam, stride,
+    pix_samples, block, room)``, the lattice step in ln λ, the lattice samples per node, the
+    widest pixel in lattice samples, the block size, and the nodes a split between two
+    orders leaves beyond the outermost pixel of each (half a probe window, plus 2)."""
     mw = np.asarray(model_wave)
     dlnlam = float((np.log(mw[-1]) - np.log(mw[0])) / (mw.size - 1))
     stride = max(1, int(round(node_kms / (dlnlam * C_KMS))))
@@ -151,28 +121,27 @@ def _node_sizes(model_wave: np.ndarray, obs_waves: Sequence[np.ndarray], node_km
     return dlnlam, stride, pix_samples, block, block // 2 + 2
 
 
-def build_stellar_grid(model_waves: Sequence[np.ndarray], obs_waves: Sequence[np.ndarray],
-                       velocities: Sequence[np.ndarray], *, node_kms: float,
-                       lsf_kernel_width: int, wave_shift_pix: float,
-                       obs_valid: Sequence[np.ndarray]) -> StellarGrid:
-    """Size the rest-frame node grid for one or several nights of the same setting.
+def template_nodes(model_waves: Sequence[np.ndarray], obs_waves: Sequence[np.ndarray],
+                   velocities: Sequence[np.ndarray], *, node_kms: float,
+                   lsf_kernel_width: int, wave_shift_pix: float,
+                   obs_valid: Sequence[np.ndarray]) -> TemplateNodes:
+    """The rest-frame nodes for one or several nights of the same instrument setting.
 
     Args:
-        model_waves: per night, the float64 model wavelength grid (nm). All nights
-            must be slices of the same opacity lattice (uniform in ln λ).
-        obs_waves: per night, the observed ``(O, P)`` wavelengths (nm).
+        model_waves: per night, the model wavelengths (nm), slices of one opacity lattice
+            uniform in ln λ.
+        obs_waves: per night, the ``(O, P)`` observed wavelengths (nm).
         velocities: per night, the ``(N,)`` stellar velocities relative to the
-            observatory, systemic RV + barycentric term (km/s).
-        node_kms: requested node spacing; rounded to whole model samples.
-        lsf_kernel_width: LSF kernel extent in model samples (sets the block size).
-        wave_shift_pix: largest wavelength-solution shift (pixels) the node ranges
-            must absorb on top of the observed span.
-        obs_valid: per night, the valid pixels (``(O, P)``, or the ``(N, O, P)``
-            mask; valid in any exposure counts). Two orders whose pixels lie too
-            close for each to have its own nodes, such as overlapping orders, are
-            split between their valid pixels instead, so masking the overlap in one of
-            them separates them (:func:`mask_order_overlaps`). Other order edges keep
-            their full pixel span.
+            observatory, systemic RV plus barycentric term (km/s).
+        node_kms: the node spacing, rounded to whole lattice samples.
+        lsf_kernel_width: the LSF kernel's extent in lattice samples (sets the block size).
+        wave_shift_pix: the largest wavelength-solution shift (pixels) the nodes must
+            reach beyond the observed span.
+        obs_valid: per night, the ``(O, P)`` or ``(N, O, P)`` valid pixels (valid in any
+            exposure counts). Two orders too close for each to have its own nodes, such
+            as overlapping orders, are split between their valid pixels instead
+            (:func:`mask_order_overlaps` masks them apart); other order edges keep their
+            full pixel span.
     """
     shapes = {np.shape(w) for w in obs_waves}
     if len(shapes) != 1:
@@ -251,54 +220,37 @@ def build_stellar_grid(model_waves: Sequence[np.ndarray], obs_waves: Sequence[np
     wave = np.where(real, np.exp(lnlam0 + stride * (node_lo[:, None] + j) * dlnlam), np.nan)
     logger.info("Stellar template: %d orders × ≤%d nodes at %.3f km/s, blocks of %d.",
                 n_nodes.size, int(n_nodes.max()), h_kms, block)
-    return StellarGrid(lnlam0, dlnlam, stride, node_lo, n_nodes, block, n_pad, h_kms,
-                       wave, real)
+    return TemplateNodes(lnlam0, dlnlam, stride, node_lo, n_nodes, block, n_pad, h_kms,
+                         wave, real)
 
 
-def mask_order_overlaps(datasets: Union[Spectra, Sequence[Spectra]],
-                        fit_config: FitConfig = FitConfig(), *,
-                        model_wave: Optional[np.ndarray] = None):
-    """Mask where orders overlap, so the learned template can give each order its own
+def mask_order_overlaps(datasets: Spectra | Sequence[Spectra], fit_config: FitConfig, *,
+                        model_wave: np.ndarray | None = None) -> Spectra | list[Spectra]:
+    """Mask where orders overlap, so that the learned template can give each order its own
     nodes.
 
-    The template keeps one row of nodes per order: two orders cannot both have
-    unmasked pixels at one wavelength, nor closer together than the template needs to
-    split its nodes between them. For every pair of neighbouring orders that close,
-    this masks, in every exposure:
-
-    1. the overlap in the order with less S/N there (``Σ (flux/err)²`` over all
-       exposures and nights);
-    2. then, if the two orders' unmasked pixels are still too close, the last pixels
-       of the bluer order or the first ones of the redder order, whichever carry less
-       S/N.
-
-    The gap the template needs is half a probe window plus, on each side, the
-    largest wavelength shift with every coefficient within
-    :data:`~enuma.priors.POLYNOMIAL_N_SIGMA` σ of its ``priors.wave_shift`` mean,
-    widened by the spread of the barycentric velocities, so that it holds in the
-    stellar rest frame. Order pairs the template separates already are left alone.
-    Whole wavelength ranges are masked, whatever their flux, so no saturation
-    threshold of the fit can bring a pixel back. What is masked is logged.
-
-    :func:`~enuma.inference.fit.fit_nights` (and so
-    :func:`~enuma.inference.fit.fit_timeseries` with ``stellar_model="gp"``) applies
-    this itself, with its own configuration; call it to see or reuse the mask.
-    Applying it twice changes nothing.
+    For every pair of neighbouring orders too close for that, it masks in every exposure
+    the overlap in the order with less S/N there (``Σ (flux/err)²`` over all exposures and
+    nights), then, if their unmasked pixels are still too close, the last pixels of the
+    bluer order or the first of the redder one, whichever carry less S/N. The gap the
+    template needs allows for the largest wavelength shift with every coefficient within
+    :data:`~enuma.priors.POLYNOMIAL_N_SIGMA` σ of its ``priors.wave_shift`` mean, and for
+    the spread of the barycentric velocities. Whole wavelength ranges are masked, whatever
+    their flux, and what is masked is logged. :func:`~enuma.inference.fit.fit_nights`
+    applies this itself; applying it twice changes nothing.
 
     Args:
-        datasets: the :class:`~enuma.observation.Spectra` of a night, or a sequence
-            of them as for :func:`~enuma.inference.fit.fit_nights`. All nights are
-            masked at the same wavelengths, since they share the template.
-        fit_config: the fit's configuration. Its node spacing, LSF kernel, and the
+        datasets: the :class:`~enuma.observation.Spectra` of a night, or a list of
+            nights, which are all masked at the same wavelengths.
+        fit_config: the fit's configuration: its node spacing, LSF kernel, and
             wavelength-shift and RV priors apply.
-        model_wave: the opacity wavelength grid (nm); read from the opacity files
-            when omitted.
+        model_wave: the opacity wavelength grid (nm); read from the opacity files when
+            omitted.
 
     Returns:
-        Copies of the nights, as one ``Spectra`` or a list like ``datasets``, with the
-        extra pixels masked in ``mask``.
+        Copies of the nights, one ``Spectra`` or a list like ``datasets``, with the extra
+        pixels masked in ``mask``.
     """
-    fc = fit_config
     single = isinstance(datasets, Spectra)
     nights = [datasets] if single else list(datasets)
     shapes = {d.wave.shape for d in nights}
@@ -324,19 +276,20 @@ def mask_order_overlaps(datasets: Union[Spectra, Sequence[Spectra]],
         snr2[i] = (np.where(ok, np.where(ok, flux, 0.0) / np.where(ok, err, 1.0), 0.0)
                    ** 2).sum(axis=0)
         bary = np.atleast_1d(d.meta.barycentric_rv(n_exp=len(flux)))
-        u.append(np.log1p((fc.priors.rv.mean + bary) / C_KMS))
+        u.append(np.log1p((fit_config.priors.rv.mean + bary) / C_KMS))
 
-    # Sizes as in build_stellar_grid. The gap the template needs leaves room for the
+    # Sizes as in template_nodes. The gap the template needs leaves room for the
     # wavelength shift on each side, and the velocity spread widens every gap.
     if model_wave is None:
-        model_wave = opacity_wave_grid(fc.species, opacity_dir=fc.opacity_dir)
-    dlnlam, stride, pix_samples, _, room = _node_sizes(model_wave, waves, fc.stellar_node_kms,
-                                                       fc.lsf_kernel_width)
+        model_wave = opacity_wave_grid(fit_config.species, opacity_dir=fit_config.opacity_dir)
+    dlnlam, stride, pix_samples, _, room = _node_sizes(model_wave, waves,
+                                                       fit_config.stellar_node_kms,
+                                                       fit_config.lsf_kernel_width)
     h_ln = stride * dlnlam
-    shift_pix = (fc.priors.wave_shift.polynomial_bound(fc.n_wave_coeffs)
-                 if fc.fit_wave_solution else 0.0)
+    shift_pix = (fit_config.priors.wave_shift.polynomial_bound(fit_config.n_wave_coeffs)
+                 if fit_config.fit_wave_solution else 0.0)
     spread = float(np.ptp(np.concatenate(u)))
-    close = (2 * room + 2) * h_ln + spread    # closer: the grid needs the mask
+    close = (2 * room + 2) * h_ln + spread    # closer: the nodes need the mask
     need = 2 * (room + math.ceil(shift_pix * pix_samples / stride) + 1) * h_ln + spread
     total = float(snr2.sum()) or 1.0
     cut = np.zeros(lnw.shape, bool)
@@ -397,33 +350,49 @@ def mask_order_overlaps(datasets: Union[Spectra, Sequence[Spectra]],
 
 
 # ---------------------------------------------------------------------------
-# A night on the grid
+# A night on the nodes
 # ---------------------------------------------------------------------------
 
 class NightGeometry(NamedTuple):
-    """Per-night arrays (JAX) linking template nodes, the model grid and pixels."""
-    phi_q: jnp.ndarray            # (M,) model-grid samples covered by template nodes
-    phi_o: jnp.ndarray            # (M,) their order
-    phi_j: jnp.ndarray            # (M,) left node (row index)
-    phi_w: jnp.ndarray            # (M,) weight of the right node
-    lam_node0: jnp.ndarray        # (O,) λ (nm) of each order's first node
-    ref_minus_node0: jnp.ndarray  # (O,) order reference wavelength − lam_node0 (nm)
-    n_nodes: jnp.ndarray          # (O,) real nodes of each order's row
+    """How a night's model grid and pixels meet the nodes (JAX arrays)."""
+
+    #: ``(M,)`` the model-grid samples within an order's nodes.
+    phi_q: jnp.ndarray
+    #: ``(M,)`` their order.
+    phi_o: jnp.ndarray
+    #: ``(M,)`` their left node (row index).
+    phi_j: jnp.ndarray
+    #: ``(M,)`` the weight of their right node.
+    phi_w: jnp.ndarray
+    #: ``(O,)`` λ (nm) of each order's first node.
+    lam_node0: jnp.ndarray
+    #: ``(O,)`` each order's reference wavelength minus ``lam_node0`` (nm).
+    ref_minus_node0: jnp.ndarray
+    #: ``(O,)`` real nodes in each order's row.
+    n_nodes: jnp.ndarray
 
 
 class ProbeSpec(NamedTuple):
-    """Static sizes for :func:`normal_equations` (hashable, a jit static argument)."""
-    block: int      # block size = node groups = JVPs per exposure
-    chunk: int      # pixels per chunk
-    window: int     # nodes spanned by one chunk's rows
-    n_pad: int      # nodes per order row
-    n_model: int    # model-grid samples of the night
-    h_ln: float     # node spacing in ln λ
+    """The static sizes of a night's :func:`normal_equations` (hashable: a jit static
+    argument)."""
+
+    #: Block size: the number of node groups, one JVP per exposure each.
+    block: int
+    #: Pixels per chunk.
+    chunk: int
+    #: Nodes spanned by one chunk's rows.
+    window: int
+    #: Nodes per order row.
+    n_pad: int
+    #: Model-grid samples of the night.
+    n_model: int
+    #: Node spacing in ln λ.
+    h_ln: float
 
 
 def nodes_to_grid(beta: jnp.ndarray, geom: NightGeometry, n_model: int) -> jnp.ndarray:
-    """Template on the night's model grid (rest frame) from the ``(O, n_pad)`` nodes;
-    samples outside every order's node range are 1."""
+    """The template on the night's model grid (rest frame) from its ``(O, n_pad)`` node
+    values ``beta``; 1 outside every order's nodes."""
     vals = ((1.0 - geom.phi_w) * beta[geom.phi_o, geom.phi_j]
             + geom.phi_w * beta[geom.phi_o, geom.phi_j + 1])
     return jnp.ones(n_model, beta.dtype).at[geom.phi_q].set(vals)
@@ -434,33 +403,97 @@ def nodes_to_grid(beta: jnp.ndarray, geom: NightGeometry, n_model: int) -> jnp.n
 # ---------------------------------------------------------------------------
 
 class StellarPrior(NamedTuple):
-    """Fixed inputs of the template prior (JAX arrays)."""
-    beta_ref: jnp.ndarray   # (O, n_pad) reference spectrum, the prior mean (1 on padded nodes)
-    envelope: jnp.ndarray   # (O, n_pad) reference line-depth envelope (0 on padded nodes)
-    real: jnp.ndarray       # (O, n_pad) real (unpadded) nodes
-    h_kms: jnp.ndarray      # () node spacing (km/s)
+    """The fixed inputs of the template prior (JAX arrays)."""
+
+    #: ``(O, n_pad)`` reference spectrum, the prior mean (1 on padded nodes).
+    beta_ref: jnp.ndarray
+    #: ``(O, n_pad)`` line-depth envelope of the reference (0 on padded nodes).
+    envelope: jnp.ndarray
+    #: ``(O, n_pad)`` real (unpadded) nodes.
+    real: jnp.ndarray
+    #: ``()`` node spacing (km/s).
+    h_kms: jnp.ndarray
+
+
+def _template_prior(nodes: TemplateNodes, fit_config: FitConfig,
+                    vsini_kms: float) -> StellarPrior:
+    """The template prior about the reference spectrum on the nodes.
+
+    The reference, ``priors.stellar_template.reference``, is "flat", "newera" (normalised
+    like the fixed template and rotated by ``vsini_kms``), or a two-column file of
+    rest-frame wavelength (nm) and normalised flux. Its line-depth envelope is
+    ``|1 − β_ref|`` smoothed over the starting length scale,
+    ``priors.stellar_template.length_scale_kms``.
+    """
+    ref = fit_config.priors.stellar_template.reference
+    beta_ref = np.ones(nodes.real.shape)
+    if ref == "newera":
+        # FitConfig checks this only for stellar_model="gp", which fit_nights and
+        # TemplateSolver do not read.
+        if fit_config.stellar_teff is None or fit_config.stellar_logg is None:
+            raise ValueError("The 'newera' reference of priors.stellar_template needs "
+                             "stellar_teff and stellar_logg (or use "
+                             "TemplatePrior(reference='flat')).")
+        s_wave, s_norm = newera_template(fit_config.stellar_teff, fit_config.stellar_logg,
+                                         fit_config.stellar_feh, fit_config.stellar_alpha,
+                                         float(np.nanmin(nodes.wave)),
+                                         float(np.nanmax(nodes.wave)),
+                                         cache_dir=fit_config.cache_dir)
+        half = int(fit_config.stellar_rot_half_width)
+        for o in range(nodes.node_lo.size):
+            # A fine lattice around the order's nodes, rotated like the fixed template.
+            g = np.arange(nodes.stride * nodes.node_lo[o] - half - 2,
+                          nodes.stride * (nodes.node_lo[o] + nodes.n_nodes[o]) + half + 3)
+            fine = np.interp(np.exp(nodes.lnlam0 + g * nodes.dlnlam), s_wave, s_norm,
+                             left=1.0, right=1.0)
+            fine = np.asarray(apply_stellar(jnp.asarray(fine),
+                                            nodes.dlnlam * C_KMS, 0.0,
+                                            max(float(vsini_kms), 1e-3), half_width=half,
+                                            epsilon=fit_config.stellar_epsilon))
+            idx = nodes.stride * (nodes.node_lo[o] + np.arange(nodes.n_nodes[o])) - g[0]
+            beta_ref[o, :nodes.n_nodes[o]] = fine[idx]
+    elif ref != "flat":
+        table = np.loadtxt(ref, comments="#")
+        for o in range(nodes.node_lo.size):
+            n = nodes.n_nodes[o]
+            beta_ref[o, :n] = np.interp(nodes.wave[o, :n], table[:, 0], table[:, 1],
+                                        left=1.0, right=1.0)
+
+    # The envelope: |1 − β_ref| on the real nodes, smoothed by a Gaussian of σ = ℓ.
+    sigma_nodes = fit_config.priors.stellar_template.length_scale_kms / nodes.h_kms
+    width = max(1, int(math.ceil(4 * sigma_nodes)))
+    kernel = np.exp(-0.5 * (np.arange(-width, width + 1) / sigma_nodes) ** 2)
+    kernel /= kernel.sum()
+    envelope = np.stack([np.convolve(row, kernel, mode="same")
+                         for row in np.abs(1.0 - beta_ref) * nodes.real])
+    return StellarPrior(jnp.asarray(np.where(nodes.real, beta_ref, 1.0)),
+                        jnp.asarray(np.where(nodes.real, envelope, 0.0)),
+                        jnp.asarray(nodes.real), jnp.asarray(nodes.h_kms))
 
 
 class Hyper(NamedTuple):
-    """Unconstrained hyperparameters of the template prior (an optax pytree)."""
-    log_sigma: jnp.ndarray  # (O,) log amplitude per order
-    log_alpha: jnp.ndarray  # (O,) log weight of the reference envelope per order
-    log_ell: jnp.ndarray    # (O,) log correlation length per order (km/s)
+    """The hyperparameters of the template prior, unconstrained (an optax pytree)."""
+
+    #: ``(O,)`` log amplitude.
+    log_sigma: jnp.ndarray
+    #: ``(O,)`` log weight of the reference's envelope.
+    log_alpha: jnp.ndarray
+    #: ``(O,)`` log correlation length (km/s).
+    log_ell: jnp.ndarray
 
 
-def hyper_values(hyper: Hyper) -> dict:
-    """Physical (bounded) values, each ``(O,)``: ``sigma``, ``alpha``, ``ell_kms``."""
-    clip_log = lambda v, b: jnp.exp(jnp.clip(v, math.log(b[0]), math.log(b[1])))
-    return dict(sigma=clip_log(hyper.log_sigma, _SIGMA_BOUNDS),
-                alpha=clip_log(hyper.log_alpha, _ALPHA_BOUNDS),
-                ell_kms=clip_log(hyper.log_ell, _ELL_BOUNDS_KMS))
+def hyper_values(hyper: Hyper) -> dict[str, jnp.ndarray]:
+    """The physical (bounded) values, each ``(O,)``: ``sigma``, ``alpha``, ``ell_kms``."""
+    return {name: jnp.exp(jnp.clip(log_value, math.log(lo), math.log(hi)))
+            for log_value, (name, (lo, hi)) in zip(hyper, _HYPER_BOUNDS.items())}
 
 
-def _matern_band(real: jnp.ndarray, h: jnp.ndarray, ell: jnp.ndarray, block: int):
-    """Unit-variance Matérn-3/2 precision of one order row in upper-band storage
+def _matern_band(real: jnp.ndarray, h: jnp.ndarray, ell: jnp.ndarray,
+                 block: int) -> jnp.ndarray:
+    """The unit-variance Matérn-3/2 precision of one order row in upper-band storage
     ``(n_pad, block)``: ``Q_ℓ = τ² h LᵀL`` with ``L = κ² − Δ_h`` truncated at the
-    row's real nodes; padded nodes get an identity row. ``τ²``, which gives the unit
-    marginal variance, integrates the lattice spectrum by quadrature."""
+    row's real nodes, and an identity row on each padded node. ``τ²``, which gives the
+    unit marginal variance, integrates the lattice spectrum by quadrature."""
     kappa = jnp.sqrt(3.0) / ell
     theta = (jnp.arange(_N_QUAD) + 0.5) * (2.0 * jnp.pi / _N_QUAD) - jnp.pi
     sym = kappa ** 2 + (4.0 / h ** 2) * jnp.sin(theta / 2.0) ** 2
@@ -483,27 +516,26 @@ def _matern_band(real: jnp.ndarray, h: jnp.ndarray, ell: jnp.ndarray, block: int
 
 @partial(jax.jit, static_argnames=("config", "spec"))
 def normal_equations(params: ModelParameters, ctx: ModelContext, config: ModelConfig,
-                     obs_flux: jnp.ndarray, obs_w: jnp.ndarray,
-                     beta0: jnp.ndarray, geom: NightGeometry, spec: ProbeSpec):
-    """Accumulate one night's normal equations at the expansion point ``beta0``.
+                     obs_flux: jnp.ndarray, obs_w: jnp.ndarray, beta0: jnp.ndarray,
+                     geom: NightGeometry, spec: ProbeSpec
+                     ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+    """One night's normal equations at the expansion point ``beta0``.
 
-    For every exposure, ``jax.linearize`` the forward model in the template nodes
-    and push one tangent per node group through it: group ``c`` switches on every
-    node whose row index is ``c`` modulo the block size, and each pixel sees at most
-    one of them, so the JVPs hold every row of ``A_n`` exactly. Pixels are then cut
-    into chunks whose rows span a short node window, and each chunk adds its dense
-    ``Aᵀ W A`` into banded storage.
+    Each exposure's forward model is linearised in the nodes, and one tangent per node
+    group (the nodes whose row index is ``c`` modulo the block size) gives every row of
+    ``A_n``, since a pixel sees at most one node of each group. The Doppler shift's phase
+    ramp reaches further, with weights that the LSF averages away: the banded ``A_n`` holds
+    to about 1e-7. Each chunk of pixels then adds its dense ``Aᵀ W A`` to the band.
 
     Args:
-        obs_flux, obs_w: ``(N, O, P)`` data and inverse-variance weights (0 = masked).
-        beta0: ``(O, n_pad)`` expansion point (the current template).
+        obs_flux, obs_w: ``(N, O, P)`` data and inverse-variance weights (0 where masked).
+        beta0: ``(O, n_pad)`` expansion point.
 
     Returns:
-        ``(G_band (O, n_pad, block), b (O, n_pad), chi2, overflow)`` with
-        ``G_band[o, i, d] = G[i, i + d]``, ``b = Σ Aᵀ W r`` and ``chi2 = Σ rᵀ W r``
-        at ``beta0``. ``overflow`` flags an unmasked pixel whose window leaves its
-        order's nodes or its chunk, which would invalidate the geometry (callers
-        raise on it).
+        ``(G_band, b, chi2, overflow)``: ``G_band`` ``(O, n_pad, block)`` holds
+        ``G_band[o, i, d] = G[i, i + d]``; ``b = Σ Aᵀ W r`` and ``chi2 = Σ rᵀ W r`` at
+        ``beta0``; ``overflow`` flags an unmasked pixel whose window leaves its order's
+        nodes or its chunk, which makes them wrong (the caller raises on it).
     """
     O, P = obs_flux.shape[1:]
     B, C, Wn = spec.block, spec.chunk, spec.window
@@ -564,17 +596,18 @@ def normal_equations(params: ModelParameters, ctx: ModelContext, config: ModelCo
 
         D = jnp.zeros((O, n_chunk, C, Wn), R.dtype).at[
             oi4, ci4, pi4, jnp.clip(off[..., None] + u, 0, Wn - 1)].set(R)
-        Gc = jnp.einsum("ocpa,ocp,ocpb->ocab", D, wc, D,
-                        precision=MATMUL_PRECISION)                  # (O, n_chunk, Wn, Wn)
-        bc = jnp.einsum("ocpa,ocp->oca", D, wc * rc,
-                        precision=MATMUL_PRECISION)                  # (O, n_chunk, Wn)
+        Gc = jnp.einsum("ocpa,ocp,ocpb->ocab", D, wc, D)            # (O, n_chunk, Wn, Wn)
+        bc = jnp.einsum("ocpa,ocp->oca", D, wc * rc)                # (O, n_chunk, Wn)
 
         vals = jnp.take_along_axis(Gc, jnp.broadcast_to(take_b, Gc.shape[:2] + take_b.shape),
                                    axis=3)
         vals = jnp.where(in_window, vals, 0.0)                       # Gc[a, a + d]
+
         # A chunk's window may reach past its row; those entries are zero. Send them
         # past the end to be dropped (negative indices would wrap around).
-        in_row = lambda i: jnp.where((i >= 0) & (i < spec.n_pad), i, spec.n_pad)
+        def in_row(i):
+            return jnp.where((i >= 0) & (i < spec.n_pad), i, spec.n_pad)
+
         rows = in_row(s0[..., None, None] + a_idx)                   # (O, n_chunk, Wn, 1)
         band = band.at[oi4, rows, d_idx].add(vals, mode="drop")
         b = b.at[oi4[..., 0], in_row(s0[..., None] + jnp.arange(Wn))].add(bc, mode="drop")
@@ -591,27 +624,34 @@ def normal_equations(params: ModelParameters, ctx: ModelContext, config: ModelCo
 # ---------------------------------------------------------------------------
 
 class Posterior(NamedTuple):
-    """Template posterior at fixed tellurics (JAX arrays)."""
-    mean: jnp.ndarray            # (O, n_pad) posterior mean m
-    sigma: jnp.ndarray           # (O, n_pad) posterior std (NaN when not computed)
-    prior_sigma: jnp.ndarray     # (O, n_pad) prior std, d (1 on padded nodes)
-    neg2_lnz: jnp.ndarray        # () −2 ln Z, without the data-only Σ ln 2πσ²
-    neg2_lnz_order: jnp.ndarray  # (O,) per-order −2 ln Z without the χ² at β⁰
-    chi2: jnp.ndarray            # () χ² at m
-    penalty: jnp.ndarray         # () (m − β_ref)ᵀ Q (m − β_ref)
-    logdet_post: jnp.ndarray     # () ln det(G + Q)
-    logdet_prior: jnp.ndarray    # () ln det Q
+    """The template posterior at fixed tellurics (JAX arrays)."""
+
+    #: ``(O, n_pad)`` posterior mean ``m``.
+    mean: jnp.ndarray
+    #: ``(O, n_pad)`` posterior standard deviation (NaN when not computed).
+    sigma: jnp.ndarray
+    #: ``(O, n_pad)`` prior standard deviation ``d`` (1 on padded nodes).
+    prior_sigma: jnp.ndarray
+    #: ``()`` −2 ln Z, without the data-only Σ ln 2πσ².
+    neg2_lnz: jnp.ndarray
+    #: ``(O,)`` per-order −2 ln Z, without the χ² at ``β⁰``.
+    neg2_lnz_order: jnp.ndarray
+    #: ``()`` χ² at ``m``.
+    chi2: jnp.ndarray
+    #: ``()`` the prior's penalty ``(m − β_ref)ᵀ Q (m − β_ref)``.
+    penalty: jnp.ndarray
+    #: ``()`` ln det(G + Q).
+    logdet_post: jnp.ndarray
+    #: ``()`` ln det Q.
+    logdet_prior: jnp.ndarray
 
 
 @partial(jax.jit, static_argnames=("with_variance",))
 def posterior(G_band: jnp.ndarray, b: jnp.ndarray, chi2_0: jnp.ndarray, beta0: jnp.ndarray,
-              prior: StellarPrior, hyper: Hyper, with_variance: bool = False) -> Posterior:
-    """Template posterior and evidence from the accumulated normal equations.
-
-    ``G_band``, ``b`` and ``chi2_0`` come from :func:`normal_equations` (summed over
-    nights) at the expansion point ``beta0``. No pixel sees two orders, so every
-    order is its own block-tridiagonal system (:mod:`~enuma.inference.banded`).
-    """
+              prior: StellarPrior, hyper: Hyper, *, with_variance: bool = False) -> Posterior:
+    """The template posterior and evidence from the :func:`normal_equations` summed over
+    the nights, at the expansion point ``beta0``. No pixel sees two orders, so every order
+    is its own block-tridiagonal system."""
     def one_order(G_band, b, beta0, beta_ref, envelope, real, sigma, alpha, ell):
         n_pad, B = G_band.shape
         K = n_pad // B
@@ -661,15 +701,13 @@ def posterior(G_band: jnp.ndarray, b: jnp.ndarray, chi2_0: jnp.ndarray, beta0: j
 
 @partial(jax.jit, static_argnames=("n_iter",))
 def fit_hyperparameters(G_band: jnp.ndarray, b: jnp.ndarray, beta0: jnp.ndarray,
-                        prior: StellarPrior, hyper0: Hyper, n_iter: int = 20):
-    """Maximise the evidence over the prior's hyperparameters with L-BFGS.
+                        prior: StellarPrior, hyper0: Hyper, *, n_iter: int = 20) -> Hyper:
+    """The hyperparameters that maximise the evidence: L-BFGS on the :func:`posterior`'s
+    −2 ln Z without the χ² at ``beta0``, which needs no forward model. A backtracking line
+    search keeps each iteration to a few objective values and one gradient."""
+    def loss(h):
+        return posterior(G_band, b, 0.0, beta0, prior, h).neg2_lnz
 
-    The objective is the :func:`posterior`'s −2 ln Z without the χ² at ``beta0``, so
-    it never re-runs the forward model. A backtracking line search keeps each
-    iteration to a few objective values and one gradient. Returns the fitted
-    :class:`Hyper`.
-    """
-    loss = lambda h: posterior(G_band, b, 0.0, beta0, prior, h).neg2_lnz
     # atol absorbs rounding of the ~10⁵–10⁶ objective near the optimum (sized for float32).
     solver = optax.lbfgs(linesearch=optax.scale_by_backtracking_linesearch(
         max_backtracking_steps=15, atol=0.1, store_grad=True))
@@ -691,43 +729,50 @@ def fit_hyperparameters(G_band: jnp.ndarray, b: jnp.ndarray, beta0: jnp.ndarray,
 
 class _Night(NamedTuple):
     """One night as the star step uses it."""
-    context: ModelContext     # template mode, without the template
+
+    #: The night's model context in template mode, without the template.
+    context: ModelContext
+    #: The night's static model configuration.
     config: ModelConfig
-    flux: jnp.ndarray         # (N, O, P) observed flux, 0 where masked
-    w: jnp.ndarray            # (N, O, P) inverse variances, 0 where masked
+    #: ``(N, O, P)`` observed flux, 0 where masked.
+    flux: jnp.ndarray
+    #: ``(N, O, P)`` inverse variances, 0 where masked.
+    w: jnp.ndarray
+    #: How the night's model grid and pixels meet the nodes.
     geom: NightGeometry
+    #: The static sizes of the night's normal equations.
     spec: ProbeSpec
 
 
 def _max_wave_shift_pix(params: ModelParameters, ctx: ModelContext) -> float:
-    """Largest wavelength-solution shift (pixels) of ``params``, in any exposure."""
+    """The largest wavelength-solution shift (pixels) of ``params`` in any exposure."""
     shift = legendre_polyval(np.asarray(params.wave_coeffs), np.asarray(ctx.obs_wave_norm))
     return float(np.max(np.abs(shift)))
 
 
-def _night_on_grid(problem, flux: jnp.ndarray, w: jnp.ndarray, grid: StellarGrid) -> _Night:
-    """One night on the node grid: the two nodes every model-grid sample interpolates,
-    where each order's nodes start, and the static sizes of its normal equations.
-    ``problem`` is the night's :class:`~enuma.inference.fit.FitProblem`, ``flux`` and
-    ``w`` its data and weights."""
+def _night_on_nodes(problem, nodes: TemplateNodes) -> _Night:
+    """One night on the nodes, from its :class:`~enuma.inference.fit.FitProblem`: its data
+    and weights, the two nodes every model-grid sample interpolates, where each order's
+    nodes start, and the static sizes of its normal equations."""
     wave = problem.data.wave
     model_wave = np.asarray(problem.context.model_wave)
-    h_ln = grid.stride * grid.dlnlam
-    lam_node0 = np.exp(grid.lnlam0 + grid.stride * grid.node_lo * grid.dlnlam)
-    g0 = int(round((np.log(model_wave[0]) - grid.lnlam0) / grid.dlnlam))
+    h_ln = nodes.stride * nodes.dlnlam
+    lam_node0 = np.exp(nodes.lnlam0 + nodes.stride * nodes.node_lo * nodes.dlnlam)
+    g0 = int(round((np.log(model_wave[0]) - nodes.lnlam0) / nodes.dlnlam))
     qs, os_, js, ws = [], [], [], []
-    for o in range(grid.node_lo.size):
-        g = np.arange(grid.stride * grid.node_lo[o],
-                      grid.stride * (grid.node_lo[o] + grid.n_nodes[o] - 1) + 1)
-        t = (g - grid.stride * grid.node_lo[o]) / grid.stride
-        j = np.minimum(np.floor(t).astype(np.int64), grid.n_nodes[o] - 2)
+    for o in range(nodes.node_lo.size):
+        g = np.arange(nodes.stride * nodes.node_lo[o],
+                      nodes.stride * (nodes.node_lo[o] + nodes.n_nodes[o] - 1) + 1)
+        t = (g - nodes.stride * nodes.node_lo[o]) / nodes.stride
+        j = np.minimum(np.floor(t).astype(np.int64), nodes.n_nodes[o] - 2)
         qs.append(g - g0)
         os_.append(np.full(g.size, o))
         js.append(j)
         ws.append(t - j)
     # Each order's reference wavelength, as the setup computes it.
     starts = np.asarray(problem.context.order_start_idx, np.int64)
-    order_ref = 0.5 * (model_wave[starts] + model_wave[starts + int(problem.config.order_size) - 1])
+    order_ref = 0.5 * (model_wave[starts]
+                       + model_wave[starts + int(problem.config.order_size) - 1])
     geom = NightGeometry(
         phi_q=jnp.asarray(np.concatenate(qs), jnp.int32),
         phi_o=jnp.asarray(np.concatenate(os_), jnp.int32),
@@ -735,153 +780,114 @@ def _night_on_grid(problem, flux: jnp.ndarray, w: jnp.ndarray, grid: StellarGrid
         phi_w=jnp.asarray(np.concatenate(ws)),
         lam_node0=jnp.asarray(lam_node0),
         ref_minus_node0=jnp.asarray(order_ref - lam_node0),
-        n_nodes=jnp.asarray(grid.n_nodes, jnp.int32))
+        n_nodes=jnp.asarray(nodes.n_nodes, jnp.int32))
     step = float(np.max(np.diff(np.log(wave), axis=1))) / h_ln   # widest pixel, in nodes
-    window = 8 * math.ceil((grid.block + (_CHUNK_PIXELS - 1) * step * 1.25 + 8) / 8)
-    spec = ProbeSpec(block=grid.block, chunk=_CHUNK_PIXELS, window=window,
-                     n_pad=grid.n_pad, n_model=int(model_wave.size), h_ln=float(h_ln))
+    window = 8 * math.ceil((nodes.block + (_CHUNK_PIXELS - 1) * step * 1.25 + 8) / 8)
+    spec = ProbeSpec(block=nodes.block, chunk=_CHUNK_PIXELS, window=window,
+                     n_pad=nodes.n_pad, n_model=int(model_wave.size), h_ln=float(h_ln))
+    # The data and their inverse variances, 0 where masked. Where the mask of the prepared
+    # spectra holds, flux and error are finite and the error positive.
+    flux = jnp.where(problem.obs_mask, problem.obs_flux, 0.0)
+    w = jnp.where(problem.obs_mask, 1.0 / problem.obs_err ** 2, 0.0)
     return _Night(problem.context, problem.config, flux, w, geom, spec)
 
 
-def _reference_on_nodes(fc: FitConfig, grid: StellarGrid, vsini_kms: float) -> np.ndarray:
-    """The prior's mean, the reference spectrum on the nodes
-    (``priors.stellar_template.reference``: "flat", "newera", normalised like the fixed
-    template and rotated by ``vsini_kms``, or a two-column file of rest-frame wavelength
-    (nm) and normalised flux); 1 on the padded nodes."""
-    ref = fc.priors.stellar_template.reference
-    beta_ref = np.ones(grid.real.shape)
-    if ref == "newera":
-        # FitConfig checks this only for stellar_model="gp", which fit_nights and
-        # TemplateSolver do not read.
-        if fc.stellar_teff is None or fc.stellar_logg is None:
-            raise ValueError("The 'newera' reference of priors.stellar_template needs "
-                             "stellar_teff and stellar_logg (or use "
-                             "TemplatePrior(reference='flat')).")
-        s_wave, s_norm = newera_template(fc.stellar_teff, fc.stellar_logg, fc.stellar_feh,
-                                         fc.stellar_alpha, float(np.nanmin(grid.wave)),
-                                         float(np.nanmax(grid.wave)), cache_dir=fc.cache_dir)
-        half = int(fc.stellar_rot_half_width)
-        for o in range(grid.node_lo.size):
-            # A fine lattice around the order's nodes, rotated like the fixed template.
-            g = np.arange(grid.stride * grid.node_lo[o] - half - 2,
-                          grid.stride * (grid.node_lo[o] + grid.n_nodes[o]) + half + 3)
-            fine = np.interp(np.exp(grid.lnlam0 + g * grid.dlnlam), s_wave, s_norm,
-                             left=1.0, right=1.0)
-            fine = np.asarray(apply_stellar(jnp.asarray(fine),
-                                            grid.dlnlam * C_KMS, 0.0,
-                                            max(float(vsini_kms), 1e-3), half_width=half,
-                                            epsilon=fc.stellar_epsilon))
-            idx = grid.stride * (grid.node_lo[o] + np.arange(grid.n_nodes[o])) - g[0]
-            beta_ref[o, :grid.n_nodes[o]] = fine[idx]
-    elif ref != "flat":
-        table = np.loadtxt(ref, comments="#")
-        for o in range(grid.node_lo.size):
-            n = grid.n_nodes[o]
-            beta_ref[o, :n] = np.interp(grid.wave[o, :n], table[:, 0], table[:, 1],
-                                        left=1.0, right=1.0)
-    return beta_ref
+class StellarTemplate(NamedTuple):
+    """The learned stellar spectrum on its rest-frame nodes, one row per order. Padded nodes
+    have NaN wavelengths: mask them with ``np.isfinite(wave)``."""
 
+    #: ``(O, n_pad)`` rest-frame wavelength (nm).
+    wave: np.ndarray
+    #: ``(O, n_pad)`` posterior mean.
+    flux: np.ndarray
+    #: ``(O, n_pad)`` posterior standard deviation.
+    sigma: np.ndarray
+    #: ``(O, n_pad)`` prior standard deviation.
+    prior_sigma: np.ndarray
+    #: ``(O, n_pad)`` reference spectrum, the prior mean.
+    reference: np.ndarray
+    #: The prior's hyperparameters ``sigma``, ``alpha`` and ``ell_kms``, each ``(O,)``.
+    hyper: dict[str, np.ndarray]
+    #: −2 ln Z, without the data-only Σ ln 2πσ².
+    neg2_lnz: float
+    #: ``(O,)`` per-order part of −2 ln Z, without the χ² at the expansion point.
+    neg2_lnz_order: np.ndarray
+    #: The systemic RV that defines the rest frame (km/s).
+    rv_kms: float
 
-def _envelope(beta_ref: np.ndarray, grid: StellarGrid, fc: FitConfig) -> np.ndarray:
-    """The prior's line-depth envelope: ``|1 − β_ref|`` on the real nodes, smoothed over
-    the prior's starting length scale, ``priors.stellar_template.length_scale_kms``."""
-    sigma_nodes = fc.priors.stellar_template.length_scale_kms / grid.h_kms
-    width = max(1, int(math.ceil(4 * sigma_nodes)))
-    kernel = np.exp(-0.5 * (np.arange(-width, width + 1) / sigma_nodes) ** 2)
-    kernel /= kernel.sum()
-    return np.stack([np.convolve(row, kernel, mode="same")
-                     for row in np.abs(1.0 - beta_ref) * grid.real])
+    def save(self, path: str) -> None:
+        """Write every field to an ``.npz`` file."""
+        np.savez(path, wave=self.wave, flux=self.flux, sigma=self.sigma,
+                 prior_sigma=self.prior_sigma, reference=self.reference,
+                 neg2_lnz=self.neg2_lnz, neg2_lnz_order=self.neg2_lnz_order,
+                 rv_kms=self.rv_kms,
+                 **{f"hyper_{k}": np.asarray(v) for k, v in self.hyper.items()})
 
 
 class TemplateSolver:
     """The learned template over the rounds of :func:`~enuma.inference.fit.fit_nights`.
 
-    Setting it up lays the node grid over every night's pixels, links each night's
-    model grid to the nodes, and builds the prior about the reference spectrum. Each
-    round then calls :meth:`solve` for the star step and :meth:`context` for the model
-    context that carries the template into the continuum refit
-    (:meth:`~enuma.inference.fit.FitProblem.solve_continuum`) and the telluric step.
-    :meth:`result` returns the learned template.
+    Setting it up lays the nodes over every night's pixels and builds the prior about the
+    reference spectrum. Each round then calls :meth:`solve` for the star step and
+    :meth:`context` for the model context that carries the template; :meth:`result`
+    returns the learned template.
 
     Args:
         problems: per night, the :class:`~enuma.inference.fit.FitProblem` in template
-            mode, of which the solver uses ``context``, ``config``, ``obs_flux``,
-            ``obs_err``, ``obs_mask`` and the wavelengths of ``data``, as
-            :func:`~enuma.inference.fit.fit_nights` builds them from prepared spectra
-            (:func:`~enuma.observation.prepare_spectra`).
-        params: per night, the starting tellurics; their wavelength-solution shifts
-            set the node margins.
+            mode; the solver reads its ``context``, ``config``, ``obs_flux``,
+            ``obs_err``, ``obs_mask`` and ``data.wave``.
+        params: per night, the starting tellurics; their wavelength-solution shifts set
+            the node margins.
         fit_config: the fit configuration; its ``priors.stellar_template`` and
-            ``stellar_*`` knobs apply.
+            ``stellar_*`` settings apply.
         rv_kms: the systemic RV that defines the template's rest frame.
         vsini_kms: the rotation of a NewEra reference spectrum (km/s).
     """
 
     def __init__(self, problems: Sequence, params: Sequence[ModelParameters],
                  fit_config: FitConfig, *, rv_kms: float, vsini_kms: float):
-        fc = fit_config
         self.rv_kms = float(rv_kms)
         self.n_steps = 0
         velocities = [self.rv_kms + np.asarray(p.context.baryrv) for p in problems]
-
-        if fc.dry_vmr_per_exposure or fc.temperature_per_exposure:
-            logger.warning(
-                "stellar_model='gp' with dry_vmr_per_exposure=%s / temperature_per_exposure=%s: "
-                "anything fitted per exposure can trade exactly with the template within a "
-                "night (see 'Learning the stellar spectrum' in the docs). Sharing them over the "
-                "night is recommended.", fc.dry_vmr_per_exposure, fc.temperature_per_exposure)
         v_min = min(float(np.min(np.abs(v))) for v in velocities)
         if v_min < _LOW_VELOCITY_KMS:
             logger.warning("The star moves only %.1f km/s relative to the observatory; stellar "
                            "and telluric lines of the same molecules overlap, which weakens "
                            "their separation.", v_min)
 
-        # The data and their inverse variances, 0 where masked. Where the mask of the
-        # prepared spectra holds, flux and error are finite and the error positive.
-        obs = [(jnp.where(p.obs_mask, p.obs_flux, 0.0),
-                jnp.where(p.obs_mask, 1.0 / p.obs_err ** 2, 0.0)) for p in problems]
-
-        # The node grid. Its margins absorb the starting wavelength-solution shifts, with
-        # room for the refits.
-        shift = max(_max_wave_shift_pix(q, p.context)
-                    for q, p in zip(params, problems))
+        # The node margins absorb the starting wavelength-solution shifts, with room for
+        # the refits.
+        shift = max(_max_wave_shift_pix(q, p.context) for q, p in zip(params, problems))
         self.margin_pix = max(_WAVE_SHIFT_MARGIN_PIX, 1.5 * shift + 8.0)
-        self.grid = grid = build_stellar_grid(
+        self.nodes = nodes = template_nodes(
             [np.asarray(p.context.model_wave) for p in problems],
-            [p.data.wave for p in problems], velocities, node_kms=fc.stellar_node_kms,
-            lsf_kernel_width=problems[0].config.lsf_kernel_width, wave_shift_pix=self.margin_pix,
-            obs_valid=[np.asarray(p.obs_mask) for p in problems])
-
-        self.nights = [_night_on_grid(p, flux, w, grid) for p, (flux, w) in zip(problems, obs)]
-
-        # The prior about the reference spectrum, with its line-depth envelope.
-        real = grid.real
-        beta_ref = _reference_on_nodes(fc, grid, vsini_kms)
-        envelope = _envelope(beta_ref, grid, fc)
-        self.prior = StellarPrior(jnp.asarray(np.where(real, beta_ref, 1.0)),
-                                  jnp.asarray(np.where(real, envelope, 0.0)),
-                                  jnp.asarray(real), jnp.asarray(grid.h_kms))
+            [p.data.wave for p in problems], velocities, node_kms=fit_config.stellar_node_kms,
+            lsf_kernel_width=problems[0].config.lsf_kernel_width,
+            wave_shift_pix=self.margin_pix, obs_valid=[np.asarray(p.obs_mask) for p in problems])
+        self.nights = [_night_on_nodes(p, nodes) for p in problems]
+        self.prior = _template_prior(nodes, fit_config, vsini_kms)
 
         # The hyperparameters start from priors.stellar_template, with envelope weight 1,
         # and the template at the reference.
-        n_orders = grid.node_lo.size
-        start = fc.priors.stellar_template
+        n_orders = nodes.node_lo.size
+        start = fit_config.priors.stellar_template
         self.hyper = Hyper(log_sigma=math.log(start.sigma) * jnp.ones(n_orders),
                            log_alpha=jnp.zeros(n_orders),
                            log_ell=math.log(start.length_scale_kms) * jnp.ones(n_orders))
         self.beta = self.prior.beta_ref
-        self.post: Optional[Posterior] = None
+        self.post: Posterior | None = None
 
-    def solve(self, params: Sequence[ModelParameters], *, final: bool = False) -> dict:
+    def solve(self, params: Sequence[ModelParameters], *,
+              final: bool = False) -> dict[str, float | np.ndarray]:
         """A star step at the tellurics ``params``, one per night.
 
-        Accumulates every night's normal equations at the current template, refits
-        the hyperparameters by the evidence and moves the template to the posterior
-        mean; ``final`` also computes its error bars. Returns the evidence terms
-        (``neg2_lnz``, ``chi2``, ``penalty``, ``logdet_post``, ``logdet_prior``) and
-        the hyperparameters (``sigma``, ``alpha``, ``ell_kms``, per order).
+        Accumulates the normal equations at the current template, refits the
+        hyperparameters by the evidence and moves the template to the posterior mean;
+        ``final`` also computes its error bars. Returns the evidence terms (``neg2_lnz``,
+        ``chi2``, ``penalty``, ``logdet_post``, ``logdet_prior``) and the hyperparameters
+        (``sigma``, ``alpha``, ``ell_kms``, per order).
         """
-        t0 = time.time()
+        t0 = time.perf_counter()
         G = b = chi2_0 = None
         for night, p in zip(self.nights, params):
             Gn, bn, cn, overflow = normal_equations(p, night.context, night.config,
@@ -895,31 +901,18 @@ class TemplateSolver:
                     f"outgrew the template's node margins ({self.margin_pix:.0f} pixels, less "
                     "where neighbouring orders split the nodes between them).")
             G, b, chi2_0 = (Gn, bn, cn) if G is None else (G + Gn, b + bn, chi2_0 + cn)
-        t1 = time.time()
+        t1 = time.perf_counter()
         # The hyperparameters follow the tellurics: refit them in every star step.
         hyper0 = self.hyper
         self.hyper = fit_hyperparameters(G, b, self.beta, self.prior, hyper0)
         post = posterior(G, b, chi2_0, self.beta, self.prior, self.hyper, with_variance=final)
-
         if not (np.isfinite(float(post.neg2_lnz)) and bool(jnp.all(jnp.isfinite(post.mean)))):
-            # Stop here and name where the NaN starts: left alone, it would surface only
-            # in the next telluric step, as an invalid model flux.
-            def bad(*arrays):              # orders with a non-finite entry in any array
-                ok = [np.isfinite(np.asarray(a)).reshape(len(a), -1).all(axis=1) for a in arrays]
-                return np.flatnonzero(~np.all(ok, axis=0)).tolist()
-
-            if bad(G, b) or not np.isfinite(float(chi2_0)):
-                where = f"the normal equations (orders {bad(G, b)}, χ² {float(chi2_0)})"
-            elif bad(*self.hyper):
-                start = bad(posterior(G, b, chi2_0, self.beta, self.prior, hyper0).neg2_lnz_order)
-                where = (f"the evidence fit, already at its starting point in orders {start}"
-                         if start else
-                         "the evidence fit, which stepped from finite hyperparameters to NaN")
-            else:
-                where = f"the posterior (orders {bad(post.mean, post.neg2_lnz_order)})"
-            raise FloatingPointError(f"Star step {self.n_steps}: the template is not finite; "
-                                     f"the NaN starts in {where}.")
-        t2 = time.time()
+            # Stop here: left alone, the NaN would surface only in the next telluric step,
+            # as an invalid model flux.
+            raise FloatingPointError(
+                f"Star step {self.n_steps}: the template is not finite; the NaN starts in "
+                f"{self._nan_origin(G, b, chi2_0, hyper0, post)}.")
+        t2 = time.perf_counter()
 
         hv = {k: np.asarray(v) for k, v in hyper_values(self.hyper).items()}
         logger.info("Star step %d: -2lnZ = %.1f, chi2 = %.1f; median over orders: "
@@ -934,42 +927,42 @@ class TemplateSolver:
                     penalty=float(post.penalty), logdet_post=float(post.logdet_post),
                     logdet_prior=float(post.logdet_prior), **hv)
 
+    def _nan_origin(self, G: jnp.ndarray, b: jnp.ndarray, chi2_0: jnp.ndarray, hyper0: Hyper,
+                    post: Posterior) -> str:
+        """Where the NaN of a star step's template starts: in its normal equations ``G``,
+        ``b``, ``chi2_0`` at the template ``self.beta``, in the evidence fit from ``hyper0``
+        to ``self.hyper``, or in the posterior ``post``; with the orders it is in."""
+        def bad(*arrays):
+            """The orders with a non-finite entry in any of ``arrays``."""
+            ok = [np.isfinite(np.asarray(a)).reshape(len(a), -1).all(axis=1) for a in arrays]
+            return np.flatnonzero(~np.all(ok, axis=0)).tolist()
+
+        if bad(G, b) or not np.isfinite(float(chi2_0)):
+            return f"the normal equations (orders {bad(G, b)}, χ² {float(chi2_0)})"
+        if bad(*self.hyper):
+            start = bad(posterior(G, b, chi2_0, self.beta, self.prior, hyper0).neg2_lnz_order)
+            return (f"the evidence fit, already at its starting point in orders {start}"
+                    if start else
+                    "the evidence fit, which stepped from finite hyperparameters to NaN")
+        return f"the posterior (orders {bad(post.mean, post.neg2_lnz_order)})"
+
     def context(self, i: int) -> ModelContext:
         """Night ``i``'s model context, carrying the current template on its model grid."""
         night = self.nights[i]
         return night.context._replace(
             stellar_template=nodes_to_grid(self.beta, night.geom, night.spec.n_model))
 
-    def result(self) -> "StellarTemplate":
+    def result(self) -> StellarTemplate:
         """The template of the last star step, with error bars if that step had them."""
-        post, real = self.post, self.grid.real
-        nan = lambda x: np.where(real, np.asarray(x), np.nan)
+        post, real = self.post, self.nodes.real
+
+        def on_real(x):
+            """``x`` on the real nodes, NaN on the padded ones."""
+            return np.where(real, np.asarray(x), np.nan)
+
         return StellarTemplate(
-            wave=self.grid.wave, flux=nan(post.mean), sigma=nan(post.sigma),
-            prior_sigma=nan(post.prior_sigma), reference=nan(self.prior.beta_ref),
+            wave=self.nodes.wave, flux=on_real(post.mean), sigma=on_real(post.sigma),
+            prior_sigma=on_real(post.prior_sigma), reference=on_real(self.prior.beta_ref),
             hyper={k: np.asarray(v) for k, v in hyper_values(self.hyper).items()},
             neg2_lnz=float(post.neg2_lnz), neg2_lnz_order=np.asarray(post.neg2_lnz_order),
             rv_kms=self.rv_kms)
-
-
-class StellarTemplate(NamedTuple):
-    """The learned stellar spectrum on its rest-frame nodes (one row per order).
-
-    Padded nodes carry NaN wavelengths; mask them with ``np.isfinite(wave)``.
-    """
-    wave: np.ndarray           # (O, n_pad) rest-frame wavelength (nm)
-    flux: np.ndarray           # (O, n_pad) posterior mean
-    sigma: np.ndarray          # (O, n_pad) posterior standard deviation
-    prior_sigma: np.ndarray    # (O, n_pad) prior standard deviation
-    reference: np.ndarray      # (O, n_pad) reference spectrum, the prior mean
-    hyper: dict                # sigma, alpha, ell_kms, each (O,)
-    neg2_lnz: float            # −2 ln Z, without the data-only Σ ln 2πσ²
-    neg2_lnz_order: np.ndarray  # (O,) per-order part (without χ² at the expansion point)
-    rv_kms: float              # systemic RV defining the rest frame
-
-    def save(self, path: str) -> None:
-        """Write every field to an ``.npz`` file."""
-        np.savez(path, wave=self.wave, flux=self.flux, sigma=self.sigma,
-                 prior_sigma=self.prior_sigma, reference=self.reference,
-                 neg2_lnz=self.neg2_lnz, neg2_lnz_order=self.neg2_lnz_order,
-                 rv_kms=self.rv_kms, **{f"hyper_{k}": np.asarray(v) for k, v in self.hyper.items()})

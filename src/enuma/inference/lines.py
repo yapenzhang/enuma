@@ -1,121 +1,111 @@
 """Which line corrections a fit makes, and what it measures of them.
 
-The line tables (:mod:`enuma.model.lines`) hold every line strong enough to matter
-somewhere; a given spectrum measures only some of them. As for the T and H2O profile
-modes (:mod:`enuma.inference.profile_modes`), the fit frees a correction only when the
-spectrum measures it at least as well as its prior knows it, in Rodgers's notation when
-its singular value ``λ`` reaches ``line_min_singular_value``::
+As for the profile modes (:mod:`enuma.inference.profile_modes`), the fit frees a correction
+only when the spectrum measures it at least as well as its prior knows it: when its singular
+value ``λ`` reaches ``line_min_singular_value``. In the notation of
+:mod:`enuma.inference.information`::
 
     λ_i = σ_a,i · √(k_iᵀ S_ε⁻¹ k_i)
 
-with ``k_i`` the correction's weighting function (the column of ``K``) and ``σ_a,i`` its
-prior σ: the change of the spectrum when the correction moves by its prior σ, in units of
-the noise, summed in quadrature over the pixels. Its retrieval σ would be
-``σ_a,i / √(1 + λ_i²)``. ``k_i`` is taken at the starting point of the fit, so the
-selection depends on the data only through the noise and the pixel mask.
-
-For a width, ``λ`` is that of the part of its weighting function which the line's own
-strength cannot mimic: a width and a strength both deepen or weaken the wings of a
-saturated line, and only the rest tells them apart.
-
-:func:`select_lines` makes the selection, :func:`line_posterior` gives the retrieval σ
-of every correction about a best fit (:class:`LineInfo`), and :func:`line_table` lists
-the corrections of a fit, line by line.
+with ``k_i`` the correction's column of ``K`` and ``σ_a,i`` its prior σ; its retrieval σ
+would be ``σ_a,i / √(1 + λ_i²)``. For a width, ``λ`` is that of the part of its column that
+the line's own strength cannot mimic: both deepen the wings of a saturated line. ``k_i`` is
+taken at the start of the fit, so the selection depends on the data only through the noise
+and the pixel mask.
 """
 
 import logging
-from typing import Dict, NamedTuple, Tuple
+from typing import NamedTuple
 
 import numpy as np
 from scipy import sparse
 
 from enuma.config import FitConfig
 from enuma.inference.information import (
-    _free_sites,
-    _line_columns_K,
-    _middle_exposure,
-    _site_information,
+    Information,
     best_fit_information,
+    line_columns,
+    middle_exposure,
 )
-from enuma.inference.sites import LINE_SITES, partition_sites
+from enuma.inference.sites import (
+    LINE_SHIFT,
+    LINE_SITES,
+    LINE_STRENGTH,
+    LINE_WIDTH,
+    partition_sites,
+)
 from enuma.model.lines import CorrectedLines, subset_lines
-from enuma.state import ModelConfig, ModelContext, ModelParameters, params_to_sites, sites_to_params
+from enuma.state import ModelConfig, ModelContext, ModelParameters, sites_to_params
 
 __all__ = [
     "LineInfo",
-    "line_singular_values",
     "select_lines",
     "line_posterior",
     "line_table",
 ]
 
-logger = logging.getLogger("enuma.inference.lines")
+logger = logging.getLogger(__name__)
 
-_STRENGTH, _WIDTH, _SHIFT = LINE_SITES
+# Nanometres per centimetre: a wavenumber ν (cm⁻¹) has the wavelength 1e7 / ν (nm).
+_NM_PER_CM = 1e7
 
 
-def line_singular_values(params: ModelParameters, ctx: ModelContext, config: ModelConfig,
-                         err, mask, names: Tuple[str, ...], n_exp: int = 1
-                         ) -> Dict[str, np.ndarray]:
-    """Singular value ``λ`` of every element of the line sites ``names`` at ``params``
+def _line_singular_values(params: ModelParameters, ctx: ModelContext, config: ModelConfig,
+                          err: np.ndarray, mask: np.ndarray, names: tuple[str, ...], *,
+                          n_exp: int) -> dict[str, np.ndarray]:
+    """The singular value ``λ`` of every element of the line sites ``names`` at ``params``
     (see the module docstring), for ``n_exp`` exposures like this one sharing the
     corrections."""
     tables = ctx.line_tables
-    K = _line_columns_K(params_to_sites(params), names, ctx, config)
+    prior = {LINE_STRENGTH: np.asarray(tables.prior_strength),
+             LINE_WIDTH: np.asarray(tables.prior_width),
+             LINE_SHIFT: np.asarray(tables.prior_shift)}
     use = np.asarray(mask, bool).ravel()
     weight = np.zeros(use.size)
     weight[use] = 1.0 / np.asarray(err).ravel()[use]
-    K = (K @ sparse.diags(weight)).tocsr()                        # S_ε^-½ K, transposed
+    K = (line_columns(params, ctx, config, names) @ sparse.diags(weight)).tocsr()  # S_ε^-½ K
     info = n_exp * np.asarray(K.multiply(K).sum(axis=1)).ravel()  # diag Kᵀ S_ε⁻¹ K
-    sizes = {_STRENGTH: tables.prior_strength.shape[0], _WIDTH: tables.prior_width.shape[0],
-             _SHIFT: tables.prior_shift.shape[0]}
-    edges = np.cumsum([0] + [sizes[name] for name in names])
+    edges = np.cumsum([0] + [prior[name].size for name in names])
     span = {name: slice(a, b) for name, a, b in zip(names, edges[:-1], edges[1:])}
     lam = {}
-    if _STRENGTH in names:
-        lam[_STRENGTH] = np.sqrt(info[span[_STRENGTH]]) * np.asarray(tables.prior_strength)
-    if _WIDTH in names:
-        info_g = info[span[_WIDTH]].copy()
-        if _STRENGTH in names:
+    for name in names:
+        info_k = info[span[name]]
+        if name == LINE_WIDTH and LINE_STRENGTH in names:
             # Take out what the line's own strength, retrieved with it, accounts for.
             own = np.asarray(tables.shape_rows)
-            K_a, K_g = K[span[_STRENGTH]], K[span[_WIDTH]]
-            cross = n_exp * np.asarray(K_g.multiply(K_a[own]).sum(axis=1)).ravel()
-            prior = np.asarray(tables.prior_strength)[own] ** -2.0
-            info_g -= cross ** 2 / (info[span[_STRENGTH]][own] + prior)
-        lam[_WIDTH] = np.sqrt(np.clip(info_g, 0.0, None)) * np.asarray(tables.prior_width)
-    if _SHIFT in names:
-        lam[_SHIFT] = np.sqrt(info[span[_SHIFT]]) * np.asarray(tables.prior_shift)
+            K_s, K_w = K[span[LINE_STRENGTH]], K[span[LINE_WIDTH]]
+            cross = n_exp * np.asarray(K_w.multiply(K_s[own]).sum(axis=1)).ravel()
+            info_k = info_k - cross ** 2 / (info[span[LINE_STRENGTH]][own]
+                                            + prior[LINE_STRENGTH][own] ** -2.0)
+        lam[name] = np.sqrt(np.clip(info_k, 0.0, None)) * prior[name]
     return lam
 
 
-def select_lines(ctx: ModelContext, config: ModelConfig, obs_err, obs_mask,
+def select_lines(ctx: ModelContext, config: ModelConfig, err: np.ndarray, mask: np.ndarray,
                  fit_config: FitConfig) -> ModelContext:
     """``ctx`` with only the line corrections the data measure: those with
-    ``λ ≥ fit_config.line_min_singular_value`` (every one when it is None), the best
-    measured ``line_max_parameters`` of them at most.
+    ``λ ≥ fit_config.line_min_singular_value`` (every one when it is None), the best measured
+    ``line_max_parameters`` of them at most.
 
-    A line keeps its width and its shift together, when either is measured, and only
-    when it keeps its strength too. ``K`` is taken at the starting point
-    of the fit, for a night at its middle exposure, like the profile modes
-    (:func:`~enuma.inference.profile_modes.fit_profile_modes`).
+    A line keeps its width and its shift together, when either is measured, and only when
+    it keeps its strength too. ``K`` is taken at the start of the fit (for a night at its
+    middle exposure), with the noise ``err`` and the pixel ``mask``.
     """
     tables = ctx.line_tables
     if tables is None:
         return ctx
-    fixed, init = partition_sites(ctx, config, fit_config)
-    names = tuple(name for name in LINE_SITES if name in init)
+    fixed, free = partition_sites(ctx, config, fit_config)
+    names = tuple(name for name in LINE_SITES if name in free)
     n_s, n_w = tables.prior_strength.shape[0], tables.prior_width.shape[0]
-    keep_s = np.full(n_s, _STRENGTH in names)
-    keep_w = np.full(n_w, _WIDTH in names or _SHIFT in names)
-    shape_sites = sum(name in names for name in (_WIDTH, _SHIFT))
+    keep_s = np.full(n_s, LINE_STRENGTH in names)
+    keep_w = np.full(n_w, LINE_WIDTH in names or LINE_SHIFT in names)
+    shape_sites = sum(name in names for name in (LINE_WIDTH, LINE_SHIFT))
     lam_min, cap = fit_config.line_min_singular_value, fit_config.line_max_parameters
     if names and (lam_min is not None or keep_s.sum() + shape_sites * keep_w.sum() > cap):
-        params = sites_to_params({**fixed, **init})
-        p, c, e, m = _middle_exposure(params, ctx, config, obs_err, obs_mask)
-        lam = line_singular_values(p, c, config, e, m, names, max(config.n_exp, 1))
-        lam_s = lam.get(_STRENGTH, np.zeros(n_s))
-        lam_w = np.maximum(lam.get(_WIDTH, np.zeros(n_w)), lam.get(_SHIFT, np.zeros(n_w)))
+        p, c, e, m = middle_exposure(sites_to_params({**fixed, **free}), ctx, config, err, mask)
+        lam = _line_singular_values(p, c, config, e, m, names, n_exp=max(config.n_exp, 1))
+        lam_s = lam.get(LINE_STRENGTH, np.zeros(n_s))
+        lam_w = np.maximum(lam.get(LINE_WIDTH, np.zeros(n_w)), lam.get(LINE_SHIFT, np.zeros(n_w)))
         # A line's width and shift only with its strength: they count as measured no better
         # than it, so the threshold drops them with it and the cap takes them after it.
         lam_w = np.minimum(lam_w, lam_s[np.asarray(tables.shape_rows)])
@@ -131,10 +121,12 @@ def select_lines(ctx: ModelContext, config: ModelConfig, obs_err, obs_mask,
             chosen = np.zeros(n_s + n_w, bool)
             chosen[kept] = True
             keep_s, keep_w = chosen[:n_s], chosen[n_s:]
-        shown = lambda x, keep: (f"{np.min(x[keep]):.2g}–{np.max(x[keep]):.3g}" if keep.any() else "–")
+        strength_range, shape_range = (
+            f"{np.min(lam_k[keep]):.2g}–{np.max(lam_k[keep]):.3g}" if keep.any() else "–"
+            for lam_k, keep in ((lam_s, keep_s), (lam_w, keep_w)))
         logger.info("Line corrections: %d of %d strengths (singular values %s) and %d of %d "
-                    "widths/shifts (%s) fitted.", keep_s.sum(), n_s, shown(lam_s, keep_s),
-                    keep_w.sum(), n_w, shown(lam_w, keep_w))
+                    "widths/shifts (%s) fitted.", keep_s.sum(), n_s, strength_range,
+                    keep_w.sum(), n_w, shape_range)
     if not (keep_s.any() or keep_w.any()):
         logger.info("No line correction is measured: the lines stay as listed.")
         return ctx._replace(line_tables=None)
@@ -144,37 +136,35 @@ def select_lines(ctx: ModelContext, config: ModelConfig, obs_err, obs_mask,
 
 
 class LineInfo(NamedTuple):
-    """What a fit measures of its line corrections: the linearised retrieval about the
-    best fit, every other free parameter retrieved jointly (for a night, from its middle
-    exposure). A site the fit pins has no entries; the prior σ of every correction is
-    that of ``context.line_tables``."""
-    strength_sigma: np.ndarray          # (n_s,) retrieval σ of ln(S / S_list)
-    width_sigma: np.ndarray             # (n_w,) retrieval σ of ln(γ / γ_list)
-    shift_sigma: np.ndarray             # (n_w,) retrieval σ of the line shift (km/s)
+    """What a best fit measures of its line corrections (:func:`line_posterior`); a site
+    the fit pins has no entries. The prior σ of every correction is that of
+    ``context.line_tables``."""
+
+    #: ``(n_s,)`` retrieval σ of ln(S / S_list).
+    strength_sigma: np.ndarray
+    #: ``(n_w,)`` retrieval σ of ln(γ / γ_list).
+    width_sigma: np.ndarray
+    #: ``(n_w,)`` retrieval σ of the line shift (km/s).
+    shift_sigma: np.ndarray
 
 
-def line_posterior(result, information=None) -> LineInfo:
+def line_posterior(result, *, information: Information | None = None) -> LineInfo:
     """What a :class:`~enuma.inference.result.FitResult` measures of its line corrections:
-    the retrieval σ of each, ``√diag Ŝ`` with ``Ŝ = (Kᵀ S_y⁻¹ K + S_a⁻¹)⁻¹`` and ``K``
-    re-evaluated at the best fit, every other free parameter retrieved jointly
-    (:func:`~enuma.inference.profile_modes.profile_posterior` does the same for the
-    profiles). ``information`` is
-    :func:`~enuma.inference.information.best_fit_information` of ``result``, when
-    already computed."""
-    free = _free_sites(result)
+    the retrieval σ of each, ``√diag Ŝ``, with ``K`` re-evaluated at the best fit (for a
+    night at its middle exposure) and every other free parameter retrieved jointly.
+    ``information`` is :func:`~enuma.inference.information.best_fit_information` of
+    ``result``, when already computed."""
+    free = result.free_sites
     names = [name for name in LINE_SITES if name in free]
-    out = {name: np.zeros(0) for name in LINE_SITES}
+    sigma = {name: np.zeros(0) for name in LINE_SITES}
     if names:
-        state, KtSeK = (information if information is not None
-                        else best_fit_information(result))
+        info = best_fit_information(result) if information is None else information
         for name in names:
-            prior = np.diag(state.Sa_sqrt)[state.spans[name]]
-            info = _site_information(KtSeK, state, name)
-            out[name] = np.sqrt(np.diag(np.linalg.inv(info + np.diag(prior ** -2.0))))
-    return LineInfo(out[_STRENGTH], out[_WIDTH], out[_SHIFT])
+            sigma[name] = info.posterior_sigma(name)
+    return LineInfo(sigma[LINE_STRENGTH], sigma[LINE_WIDTH], sigma[LINE_SHIFT])
 
 
-def line_table(result) -> Dict[str, np.ndarray]:
+def line_table(result) -> dict[str, np.ndarray]:
     """The line corrections of a :class:`~enuma.inference.result.FitResult`, one row per
     corrected line, as columns by name: the line (``species``, ``iso``, ``nu`` in cm⁻¹,
     ``wave_nm``, the listed strength ``sw``, its ``row`` in the line list and its peak
@@ -195,7 +185,8 @@ def line_table(result) -> Dict[str, np.ndarray]:
     out = {name: np.full(n, np.nan) for name in columns}
     out["species"] = np.full(n, "", dtype=object)
 
-    def fill(catalog: CorrectedLines, values: Dict[str, np.ndarray]):
+    def fill(catalog: CorrectedLines, values: dict[str, np.ndarray]):
+        """The columns of the lines of ``catalog``, and their corrections ``values``."""
         at = np.searchsorted(rows, np.asarray(catalog.row))
         out["species"][at] = species[np.asarray(catalog.species)]
         for name in ("iso", "row", "nu", "sw", "tau_peak"):
@@ -208,6 +199,6 @@ def line_table(result) -> Dict[str, np.ndarray]:
                         log_strength_sigma=info.strength_sigma))
     fill(shape, dict(log_width=result.params.line_log_width, log_width_sigma=info.width_sigma,
                      shift_kms=result.params.line_shift_kms, shift_kms_sigma=info.shift_sigma))
-    out["wave_nm"] = 1e7 / out["nu"]
+    out["wave_nm"] = _NM_PER_CM / out["nu"]
     order = np.argsort(out["wave_nm"])
     return {name: value[order] for name, value in out.items()}
