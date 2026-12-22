@@ -96,45 +96,27 @@ class FitResult(NamedTuple):
         """The pixels the likelihood used (:func:`likelihood_mask`)."""
         return likelihood_mask(self.data, self.fit_config)
 
-    def plot(self, output_dir: str = ".", suffix: str = "", *, model=None,
-             telluric=None) -> None:
-        """Write the standard diagnostic plots into ``output_dir``, created if needed.
+    def plot(self, output_dir: str | os.PathLike = ".", *, suffix: str = "",
+             model: np.ndarray | None = None, telluric: np.ndarray | None = None) -> None:
+        """Write the diagnostic figures into ``output_dir``, created if needed: those of a
+        single exposure, or those of a night and of its learned template if any
+        (``enuma.plotting``).
 
-        A ``suffix`` ends every file name, before the extension:
-        ``fit_instrument_<suffix>.png``. The plots of several fits can then share one
+        A ``suffix`` ends every file name, before the extension
+        (``fit_instrument_<suffix>.png``), so that the figures of several fits can share one
         directory. ``model`` and ``telluric`` are the best-fit model and telluric
         transmission (:func:`~enuma.model.forward.model_flux`,
-        :func:`~enuma.model.forward.telluric_flux`), when already computed.
+        :func:`~enuma.model.forward.telluric_flux`) when already computed.
         """
-        path = output_paths(output_dir, suffix)
-        if self.config.n_exp:
-            from enuma.plotting import plot_timeseries_diagnostics
-            plot_timeseries_diagnostics(self, output_dir, suffix, model=model)
-            if self.stellar is not None:
-                from enuma.plotting import plot_stellar_diagnostics
-                plot_stellar_diagnostics(self, output_dir, suffix, model=model)
-            return
+        from enuma import plotting      # imported here: enuma.plotting imports this module
 
-        from enuma.plotting import (
-            plot_fit_results,
-            plot_instrument_diagnostics,
-            plot_loss_history,
-            plot_param_convergence,
-        )
-        obs_flux = self.data.flux
-        plot_fit_results(
-            self.params, self.context, self.config, obs_flux, self.obs_mask,
-            fit_species=self.fit_config.fit_species,
-            output_path=path("best_fit_spectrum.png"),
-            profile_output_path=path("fit_atm_profile.png"),
-            profile_info=self.profile_info, model=model, telluric=telluric,
-        )
-        plot_instrument_diagnostics(
-            self.params, self.context, self.config,
-            output_path=path("fit_instrument.png"),
-        )
-        plot_loss_history(self.losses, output_path=path("fit_loss_history.png"))
-        plot_param_convergence(self.param_history, output_path=path("fit_param_convergence.png"))
+        if not self.config.n_exp:
+            plotting.plot_spectrum_diagnostics(self, output_dir, suffix=suffix, model=model,
+                                               telluric=telluric)
+            return
+        plotting.plot_timeseries_diagnostics(self, output_dir, suffix=suffix, model=model)
+        if self.stellar is not None:
+            plotting.plot_stellar_diagnostics(self, output_dir, suffix=suffix, model=model)
 
     def reduced_chi2(self) -> tuple[float, int, int]:
         """``(reduced chi-square, pixels, free parameters)`` of the best fit: the chi-square
@@ -274,7 +256,7 @@ def save_fit(result: FitResult, output_dir: str | os.PathLike, *, suffix: str = 
     save_best_fit_spectrum(result, path("best_fit.npz"), model=model, telluric=telluric)
     if result.stellar is not None:
         result.stellar.save(path("stellar_template.npz"))
-    result.plot(output_dir, suffix, model=model, telluric=telluric)
+    result.plot(output_dir, suffix=suffix, model=model, telluric=telluric)
 
 
 def telluric_at_airmass(result: FitResult, airmass: float | np.ndarray, *,

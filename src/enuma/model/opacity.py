@@ -16,6 +16,7 @@ from jax import device_put
 from scipy.interpolate import CubicSpline
 
 from enuma._paths import DATA_ENV_VAR, data_root
+from enuma.constants import BA_PER_PA
 from enuma.state import ModelContext
 
 __all__ = [
@@ -33,7 +34,6 @@ __all__ = [
 
 # The grid files hold wavelengths in m, pressures in Pa and log10 of the cross sections in m².
 _NM_PER_M = 1e9
-_BA_PER_PA = 10.0               # 1 Pa = 10 Ba (dyn/cm²)
 _LOG10_CM2_PER_M2 = 4.0         # 1 m² = 1e4 cm²
 # Each end of an observation's span moves out by this fraction of its wavelength.
 _WAVE_PAD = 0.01
@@ -208,7 +208,7 @@ def _load_grid(path: Path, wave_min: float, wave_max: float, pool: ThreadPoolExe
     cm². Only that span is read, its chunks decompressed in ``pool``."""
     with h5py.File(path, "r") as f:
         t_nodes = f["T"][:]
-        p_nodes = f["P"][:] * _BA_PER_PA
+        p_nodes = f["P"][:] * BA_PER_PA
         wave = _read_all(f["wave"], pool) * _NM_PER_M
         lo = int(np.searchsorted(wave, wave_min))
         hi = int(np.searchsorted(wave, wave_max, side="right"))

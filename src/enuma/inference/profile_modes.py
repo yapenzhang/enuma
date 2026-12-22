@@ -17,6 +17,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from enuma.config import FitConfig
+from enuma.constants import CM_PER_KM
 from enuma.inference.information import (
     PROFILES,
     Information,
@@ -33,9 +34,6 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
-
-# Centimetres per kilometre.
-_CM_PER_KM = 1e5
 
 
 def _prewhitened_svd(KtSeK: np.ndarray, Sa_sqrt: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -167,5 +165,5 @@ def profile_posterior(result, *, information: Information | None = None) -> Prof
             f"{prefix}_dofs": float(np.sum(lam2 / (1.0 + lam2))),
             f"{prefix}_modes": np.shape(getattr(ctx, f"{prefix}_basis"))[1] if site in free else 0,
         })
-    return ProfileInfo(z_km=np.asarray(ctx.z_centers) / _CM_PER_KM, **fields,
+    return ProfileInfo(z_km=np.asarray(ctx.z_centers) / CM_PER_KM, **fields,
                        dry_sigma_dex=dry_sigma, dry_sigma_prior_dex=dry_sigma_prior)

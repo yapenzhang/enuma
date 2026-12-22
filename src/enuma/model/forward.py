@@ -8,7 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from enuma.backend import MATMUL_PRECISION
-from enuma.constants import MMW_DRY_AIR, MMW_H2O
+from enuma.constants import MMW_DRY_AIR, MMW_H2O, NM_PER_CM
 from enuma.model.atmosphere import dry_air_column, zenith_iwv_mm
 from enuma.model.instrument import observe
 from enuma.model.lines import line_optical_depth
@@ -26,9 +26,6 @@ __all__ = [
     "model_flux",
     "telluric_flux",
 ]
-
-# Nanometres per centimetre: a wavelength λ (nm) has the wavenumber 1e7 / λ (cm⁻¹).
-_NM_PER_CM = 1e7
 
 
 def profile_deviations(params: ModelParameters, ctx: ModelContext
@@ -126,7 +123,7 @@ def _optical_depth(params: ModelParameters, ctx: ModelContext,
         # is not fixed, since jit hands a dict back with its keys sorted.
         order = sorted(ctx.opacity_grids)
         tau = tau + line_optical_depth(
-            ctx.line_tables, _NM_PER_CM / ctx.model_wave, params.line_log_strength,
+            ctx.line_tables, NM_PER_CM / ctx.model_wave, params.line_log_strength,
             params.line_log_width, params.line_shift_kms,
             jnp.stack([weighted_cols[s] for s in order]),
             jnp.stack([columns[s] for s in order]), p_centers, t_centers, position)

@@ -6,7 +6,7 @@ import jax
 import numpy as np
 
 from enuma.config import FitConfig
-from enuma.constants import C_KMS
+from enuma.constants import C_KMS, CM_PER_KM
 from enuma.model.atmosphere import reference_atmosphere
 from enuma.model.gdas import fetch_gdas_profile, read_gdas_profile
 from enuma.model.lines import load_line_tables
@@ -22,7 +22,6 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 _CM_PER_M = 100.0
-_CM_PER_KM = 1e5
 # Each order's model chunk is this many times as long as the longest order, and starts
 # this far (nm) bluer than the order.
 _ORDER_MARGIN = 1.2
@@ -182,7 +181,7 @@ def setup_model(data: Spectra, fit_config: FitConfig, *, opacities: Opacities | 
     # The layer boundaries from the site up to z_top_km, packed by the power law near the
     # surface, where most of the absorbing mass sits.
     z_surface = location.height.to_value("m") * _CM_PER_M
-    z_top = fit_config.z_top_km * _CM_PER_KM
+    z_top = fit_config.z_top_km * CM_PER_KM
     s = np.linspace(0.0, 1.0, fit_config.n_layers) ** fit_config.z_sampling_exponent
     z_boundaries = z_surface + s * (z_top - z_surface)
 
@@ -205,7 +204,7 @@ def setup_model(data: Spectra, fit_config: FitConfig, *, opacities: Opacities | 
     # The Cholesky factors S_a^½ of the GP priors of the T and H2O deviations. The model
     # perturbs T relatively, T = T_ref (1 + δ), but the prior's sigma is in kelvin (about
     # a GDAS analysis's error, nearly the same at every height), so δ has σ sigma / T_ref.
-    z_km = atmosphere.z_centers / _CM_PER_KM
+    z_km = atmosphere.z_centers / CM_PER_KM
     t_prior = fit_config.priors.temperature
     temp_prior_chol = t_prior.cholesky(z_km, sigma=t_prior.sigma / atmosphere.t_ref_centers)
     h2o_prior_chol = fit_config.priors.h2o.cholesky(z_km)

@@ -21,6 +21,7 @@ import numpy as np
 from scipy import sparse
 
 from enuma.config import FitConfig
+from enuma.constants import NM_PER_CM
 from enuma.inference.information import (
     Information,
     best_fit_information,
@@ -45,9 +46,6 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
-
-# Nanometres per centimetre: a wavenumber ν (cm⁻¹) has the wavelength 1e7 / ν (nm).
-_NM_PER_CM = 1e7
 
 
 def _line_singular_values(params: ModelParameters, ctx: ModelContext, config: ModelConfig,
@@ -199,6 +197,6 @@ def line_table(result) -> dict[str, np.ndarray]:
                         log_strength_sigma=info.strength_sigma))
     fill(shape, dict(log_width=result.params.line_log_width, log_width_sigma=info.width_sigma,
                      shift_kms=result.params.line_shift_kms, shift_kms_sigma=info.shift_sigma))
-    out["wave_nm"] = _NM_PER_CM / out["nu"]
+    out["wave_nm"] = NM_PER_CM / out["nu"]
     order = np.argsort(out["wave_nm"])
     return {name: value[order] for name, value in out.items()}

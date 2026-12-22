@@ -11,7 +11,7 @@ import numpy as np
 from astropy.time import Time
 
 from enuma._paths import cache_root
-from enuma.constants import M_DRY_AIR, M_H2O, M_O3, METRES_PER_KM
+from enuma.constants import M_DRY_AIR, M_H2O, M_O3, METRES_PER_KM, PA_PER_HPA
 from enuma.model.atmosphere import saturation_vapour_pressure
 
 __all__ = [
@@ -37,7 +37,6 @@ _GDAS_KEY_TEMPLATES = (
 _GDAS_BUCKET = "noaa-gfs-bdp-pds"
 # Cells of the analysis grid per degree of latitude and longitude.
 _CELLS_PER_DEGREE = 4
-_PA_PER_HPA = 100.0
 
 
 class GdasColumn(NamedTuple):
@@ -118,7 +117,7 @@ def _q_from_rh(rh_pct, t_k, p_hpa):
     w = np.clip((t_k - 253.16) / 20.0, 0.0, 1.0)
     e = rh_pct / 100.0 * (w * es_water + (1.0 - w) * es_ice)
     eps = M_H2O / M_DRY_AIR
-    q = eps * e / (p_hpa * _PA_PER_HPA - (1.0 - eps) * e)
+    q = eps * e / (p_hpa * PA_PER_HPA - (1.0 - eps) * e)
     upper = p_hpa < 10.0
     if upper.any() and not upper.all():
         q = np.where(upper, q[~upper][np.argmin(p_hpa[~upper])], q)

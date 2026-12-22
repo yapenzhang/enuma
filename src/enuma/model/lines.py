@@ -20,7 +20,7 @@ from jax import device_put
 
 from enuma._paths import data_root
 from enuma.backend import MATMUL_PRECISION
-from enuma.constants import AMU, ATM, C_CGS, C_KMS, K_B
+from enuma.constants import AMU, ATM, BA_PER_PA, C_CGS, C_KMS, K_B, NM_PER_CM
 from enuma.model.opacity import MeshPosition, OpacityMesh, opacity_wave_grid
 from enuma.model.voigt import hjert
 from enuma.priors import Priors
@@ -39,8 +39,6 @@ __all__ = [
 T_REF = 296.0                   # K, reference temperature of the listed strengths
 WING_CUTOFF = 25.0              # cm^-1 from the line centre
 
-_NM_PER_CM = 1e7                # λ (nm) = 1e7 / ν (cm^-1)
-_BA_PER_PA = 10.0               # 1 Pa = 10 Ba (dyn/cm²)
 _WING_CHUNK = 128               # far wings are evaluated in chunks of this many wave channels
 # A line's far wing reaches to where a strength correction of _WING_CORRECTION, seen at
 # airmass _WING_AIRMASS, changes its optical depth by less than _WING_FLOOR.
@@ -335,11 +333,11 @@ def load_line_tables(species: Sequence[str], model_wave: np.ndarray, p_layers: n
             ``lines/`` and ``opacities/`` of the data directory.
     """
     model_wave = np.asarray(model_wave)
-    nu_grid = _NM_PER_CM / model_wave
+    nu_grid = NM_PER_CM / model_wave
     columns, reference, p_nodes, t_nodes = _read_line_tables(
         species, model_wave, strength_tau_min, line_dir, opacity_dir)
     if not (p_nodes.shape == mesh.log_p.shape and t_nodes.shape == mesh.t.shape
-            and np.allclose(np.log10(p_nodes * _BA_PER_PA), mesh.log_p)
+            and np.allclose(np.log10(p_nodes * BA_PER_PA), mesh.log_p)
             and np.allclose(t_nodes, mesh.t)):
         raise ValueError("The line tables have other (P, T) nodes than the opacity grids; "
                          "rebuild them (enuma.model.linelist.build_line_table).")
@@ -365,7 +363,7 @@ def load_line_tables(species: Sequence[str], model_wave: np.ndarray, p_layers: n
     # The species' mixing ratios at every node (iP n_T + iT), then in every layer; 0 for a
     # species without a line table.
     p, t = np.repeat(p_nodes, t_nodes.size), np.tile(t_nodes, p_nodes.size)
-    pressure = np.concatenate([p, np.asarray(p_layers) / _BA_PER_PA])     # Pa
+    pressure = np.concatenate([p, np.asarray(p_layers) / BA_PER_PA])      # Pa
     mixing = np.zeros((len(species), pressure.size))
     for s_index, ref in reference.items():
         mixing[s_index] = mixing_ratio(ref, pressure)
@@ -517,7 +515,7 @@ def line_optical_depth(tables: LineTables, nu_grid: jnp.ndarray, log_strength: j
     scale = jnp.exp(log_strength)
     width = jnp.exp(on_lines.at[tables.shape_rows].set(log_width))
     shifts = lines.nu * on_lines.at[tables.shape_rows].set(shift_kms) / C_KMS   # cm^-1, red
-    p = p_centers / _BA_PER_PA                                              # Pa
+    p = p_centers / BA_PER_PA                                               # Pa
     x = tables.self_mixing[lines.species]
     centre, gamma_0, gamma_g = _voigt_parameters(lines, p / ATM, t_centers, x)   # (n, L)
     _, gamma_l, _ = _voigt_parameters(lines, p / ATM, t_centers, x, scale=width[:, None])

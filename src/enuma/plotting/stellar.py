@@ -1,21 +1,17 @@
-"""Diagnostic plots for the learned stellar template (``stellar_model="gp"``).
-
-The template itself with its error bars, the night-mean (static) residual per order
-— the part of the residual the time-series residual image removes — and the
-round-by-round history of the template fit, plus
-:func:`plot_stellar_diagnostics`, which writes them all and saves the template.
-"""
+"""Figures of the learned stellar template (``stellar_model="gp"``): the template, the
+night-mean residual and the history of the template fit."""
 
 import logging
+import os
 import warnings
 
-import jax
 import matplotlib.pyplot as plt
 import numpy as np
 
 from enuma._paths import output_paths
+from enuma.inference.result import FitResult
 from enuma.model.forward import model_flux
-from enuma.plotting.timeseries import night_wave
+from enuma.model.instrument import corrected_wave
 
 __all__ = [
     "plot_stellar_template",
@@ -24,70 +20,67 @@ __all__ = [
     "plot_stellar_diagnostics",
 ]
 
-logger = logging.getLogger("enuma.plotting.stellar")
+logger = logging.getLogger(__name__)
 
 
-def plot_stellar_template(result, output_path: str = "stellar_template.pdf"):
-    """The learned stellar template per order, in the stellar rest frame.
+def plot_stellar_template(result: FitResult, path: str | os.PathLike) -> None:
+    """Plot the learned stellar template of every order, in the stellar rest frame.
 
-    Shows the posterior mean with its ±1σ band and the reference spectrum, which is
-    the prior mean. Grey bands mark nodes the data barely constrain (posterior σ
-    above half the prior σ), e.g. under saturated telluric lines, where the template
-    falls back to the reference.
-
-    ``result`` is a :class:`~enuma.inference.result.FitResult` with ``stellar`` set.
+    Each panel shows the posterior mean with its ±1σ band and the reference spectrum, the
+    prior mean. Grey bands mark the nodes the data barely constrain (posterior σ above half
+    the prior σ), e.g. under saturated telluric lines, where the template falls back to the
+    reference.
     """
-    t = result.stellar
-    n_orders = t.wave.shape[0]
+    template = result.stellar
+    n_orders = template.wave.shape[0]
     fig, axes = plt.subplots(n_orders, 1, figsize=(13, max(3.0, 2.4 * n_orders)),
                              constrained_layout=True)
     axes = np.atleast_1d(axes)
     for o, ax in enumerate(axes):
-        ok = np.isfinite(t.wave[o])
-        w, f, s = t.wave[o][ok], t.flux[o][ok], t.sigma[o][ok]
-        ax.plot(w, t.reference[o][ok], "--", color="C1", lw=0.8, label="reference (prior mean)")
+        ok = np.isfinite(template.wave[o])
+        w, f, s = template.wave[o][ok], template.flux[o][ok], template.sigma[o][ok]
+        ax.plot(w, template.reference[o][ok], "--", color="C1", lw=0.8,
+                label="reference (prior mean)")
         ax.fill_between(w, f - s, f + s, color="C0", alpha=0.35, lw=0)
         ax.plot(w, f, color="C0", lw=0.9, label="learned template")
-        weak = np.isfinite(s) & (s > 0.5 * t.prior_sigma[o][ok])
+        weak = np.isfinite(s) & (s > 0.5 * template.prior_sigma[o][ok])
         ax.fill_between(w, 0, 1, where=weak, transform=ax.get_xaxis_transform(),
                         color="0.85", alpha=0.6, lw=0)
         ax.set_xlim(w[0], w[-1])
         ax.set_ylabel("Normalised flux")
-        ax.set_title(f"Order {o}: prior σ = {t.hyper['sigma'][o]:.3f}, "
-                     f"α = {t.hyper['alpha'][o]:.2f}, "
-                     f"ℓ = {t.hyper['ell_kms'][o]:.2f} km/s", fontsize="medium")
+        ax.set_title(f"Order {o}: prior σ = {template.hyper['sigma'][o]:.3f}, "
+                     f"α = {template.hyper['alpha'][o]:.2f}, "
+                     f"ℓ = {template.hyper['ell_kms'][o]:.2f} km/s", fontsize="medium")
     axes[0].legend(fontsize="small", ncol=2, loc="lower left")
     axes[-1].set_xlabel("Rest-frame wavelength (nm)")
-    fig.suptitle(f"Learned stellar template (RV = {t.rv_kms:.2f} km/s)", fontsize=12)
-    fig.savefig(output_path)
+    fig.suptitle(f"Learned stellar template (RV = {template.rv_kms:.2f} km/s)", fontsize=12)
+    fig.savefig(path)
     plt.close(fig)
-    logger.info("Saved stellar template → %s", output_path)
+    logger.info("Saved stellar template → %s", path)
 
 
-def plot_static_residuals(result, output_path: str = "static_residuals.pdf", model=None):
-    """Night-mean residual ``obs / model − 1`` per order, with its noise level.
+def plot_static_residuals(result: FitResult, path: str | os.PathLike, *,
+                          model: np.ndarray | None = None) -> None:
+    """Plot the night-mean residual ``obs / model − 1`` of every order of a time-series fit,
+    with the noise of the mean (``median σ / √N``).
 
-    A model that fits to the noise leaves a night-mean residual at the noise of the
-    mean (``median σ / √N``); a mismatched stellar template leaves line-shaped
-    structure here. The time-series residual image subtracts exactly this mean, so
-    this plot is its complement.
-
-    ``result`` is a :class:`~enuma.inference.result.FitResult` from a time-series fit;
-    ``model`` its best-fit model (:func:`~enuma.model.forward.model_flux`)
+    A model that fits to the noise leaves a mean residual at that noise; a mismatched
+    stellar template leaves line-shaped structure. The time-series residual image subtracts
+    this mean. ``model`` is the best-fit model (:func:`~enuma.model.forward.model_flux`)
     when already computed.
     """
-    wave = night_wave(result)                                      # (O, P)
-    obs = result.data.flux                          # (N, O, P)
-    err = result.data.err
-    msk = np.asarray(jax.device_get(result.obs_mask)).astype(bool)
-    full = np.asarray(model if model is not None else model_flux(
-        result.params, result.context, result.config))
+    wave = corrected_wave(result.params, result.context)
+    if wave.ndim == 3:                            # a wavelength solution per exposure
+        wave = wave.mean(axis=0)
+    obs, err, mask = result.data.flux, result.data.err, result.obs_mask    # (N, O, P)
+    full = np.asarray(model if model is not None
+                      else model_flux(result.params, result.context, result.config))
     with np.errstate(divide="ignore", invalid="ignore"), warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
-        resid = np.where(msk & (full != 0), obs / full - 1.0, np.nan)
-        mean = np.nanmean(resid, axis=0)                           # (O, P)
+        resid = np.where(mask & (full != 0), obs / full - 1.0, np.nan)
+        mean = np.nanmean(resid, axis=0)                                    # (O, P)
         n_ok = np.sum(np.isfinite(resid), axis=0)
-        noise = np.nanmedian(np.where(msk, err / np.abs(full), np.nan), axis=0) / np.sqrt(
+        noise = np.nanmedian(np.where(mask, err / np.abs(full), np.nan), axis=0) / np.sqrt(
             np.maximum(n_ok, 1))
 
     n_orders = wave.shape[0]
@@ -103,14 +96,15 @@ def plot_static_residuals(result, output_path: str = "static_residuals.pdf", mod
         ax.set_title(f"Order {o}: static rms {100 * rms:.2f} %, noise of the mean "
                      f"{100 * float(np.nanmedian(noise[o])):.2f} %", fontsize="medium")
     axes[-1].set_xlabel("Wavelength (nm)")
-    fig.savefig(output_path)
+    fig.savefig(path)
     plt.close(fig)
-    logger.info("Saved static residuals → %s", output_path)
+    logger.info("Saved static residuals → %s", path)
 
 
-def plot_stellar_history(history, output_path: str = "stellar_history.pdf"):
-    """Round-by-round history of the template fit: the evidence, the prior's
-    hyperparameters and the dry-species columns of every night."""
+def plot_stellar_history(result: FitResult, path: str | os.PathLike) -> None:
+    """Plot the rounds of the template fit: the evidence, the prior's hyperparameters and
+    the dry-species columns of every night."""
+    history = result.stellar_history
     rounds = np.array([h["round"] for h in history])
     neg2 = np.array([h["neg2_lnz"] for h in history])
     fig, axes = plt.subplots(1, 3, figsize=(15, 4), constrained_layout=True)
@@ -120,38 +114,37 @@ def plot_stellar_history(history, output_path: str = "stellar_history.pdf"):
 
     axes[1].plot(rounds, [np.median(h["ell_kms"]) for h in history], "o-", color="C1")
     axes[1].set(xlabel="Star step", ylabel="median ℓ (km/s)", title="Prior hyperparameters")
-    ax2 = axes[1].twinx()
-    ax2.plot(rounds, [np.median(h["sigma"]) for h in history], "s--", color="C2")
-    ax2.set_ylabel("median prior σ", color="C2")
+    twin = axes[1].twinx()
+    twin.plot(rounds, [np.median(h["sigma"]) for h in history], "s--", color="C2")
+    twin.set_ylabel("median prior σ", color="C2")
 
-    for i, _ in enumerate(history[0]["dry"]):
-        for j, species in enumerate(history[0]["dry"][i]):
-            vals = [10.0 ** np.mean(h["dry"][i][species]) for h in history]
-            axes[2].plot(rounds, vals, "o-", color=f"C{j % 10}",
-                         ls="-" if i == 0 else ":", label=f"{species} (night {i})")
+    for night, columns in enumerate(history[0]["dry"]):
+        for j, species in enumerate(columns):
+            values = [10.0 ** np.mean(h["dry"][night][species]) for h in history]
+            axes[2].plot(rounds, values, "o", color=f"C{j % 10}",
+                         ls="-" if night == 0 else ":", label=f"{species} (night {night})")
     axes[2].set(xlabel="Star step", ylabel=r"Dry column $10^{\rm dex}$",
                 title="Dry-species columns")
     axes[2].legend(fontsize="x-small", ncol=2)
     for ax in axes:
         ax.grid(True, alpha=0.3)
-    fig.savefig(output_path)
+    fig.savefig(path)
     plt.close(fig)
-    logger.info("Saved stellar-template history → %s", output_path)
+    logger.info("Saved stellar-template history → %s", path)
 
 
-def plot_stellar_diagnostics(result, output_dir: str, suffix: str = "", *,
-                             model=None) -> None:
-    """Write the learned-template diagnostics to ``output_dir`` and save the
-    template itself as ``stellar_template.npz``, every file name ending in
-    ``_<suffix>`` when ``suffix`` is given (``stellar_template_<suffix>.npz``).
+def plot_stellar_diagnostics(result: FitResult, output_dir: str | os.PathLike, *,
+                             suffix: str = "", model: np.ndarray | None = None) -> None:
+    """Write the figures of a fit with a learned template into ``output_dir``, created if
+    needed: the template, the night-mean residual and, when there is one, the history.
 
-    ``result`` is a :class:`~enuma.inference.result.FitResult` with ``stellar`` set;
-    ``model`` its best-fit model when already computed.
+    Every file name ends in ``_<suffix>`` when ``suffix`` is given
+    (``stellar_template_<suffix>.pdf``). ``model`` is the best-fit model when already
+    computed.
     """
     path = output_paths(output_dir, suffix)
-    plot_stellar_template(result, output_path=path("stellar_template.pdf"))
-    plot_static_residuals(result, output_path=path("static_residuals.pdf"), model=model)
+    plot_stellar_template(result, path("stellar_template.pdf"))
+    plot_static_residuals(result, path("static_residuals.pdf"), model=model)
     if result.stellar_history:
-        plot_stellar_history(result.stellar_history, output_path=path("stellar_history.pdf"))
-    result.stellar.save(path("stellar_template.npz"))
+        plot_stellar_history(result, path("stellar_history.pdf"))
     logger.info("Saved learned-template diagnostics → %s", output_dir)

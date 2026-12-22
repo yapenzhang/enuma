@@ -15,7 +15,7 @@ import numpy as np
 from scipy.special import erfcx, wofz
 
 from enuma._paths import data_root
-from enuma.constants import ATM, C2, C_CGS
+from enuma.constants import ATM, BA_PER_PA, C2, C_CGS, LOG10_PPMV_PER_VMR, NM_PER_CM, PA_PER_HPA
 from enuma.model.atmosphere import dry_air_column, molecule_name, read_atm
 from enuma.model.lines import (
     T_REF,
@@ -65,14 +65,10 @@ DEFAULT_PRIORS = {
 
 # Units. The grid files hold wavelengths in m and cross sections in m²; day.atm holds
 # pressures in hPa and mixing ratios in ppmv.
-_NM_PER_CM = 1e7                # λ (nm) = 1e7 / ν (cm^-1)
 _M_PER_CM = 1e-2                # λ (m) = 1e-2 / ν (cm^-1)
 _M_PER_NM = 1e-9
 _M2_PER_CM2 = 1e-4
-_PA_PER_HPA = 1e2
-_BA_PER_PA = 10.0               # 1 Pa = 10 Ba (dyn/cm²)
 _VMR_PER_PPMV = 1e-6
-_LOG10_PPMV_PER_VMR = 6.0       # log10 of the 1e6 ppmv in a unit VMR
 
 
 # ---------------------------------------------------------------------------
@@ -93,12 +89,12 @@ def _reference_atmosphere(species: str, *, z_ref_km: float = 2.0):
     name = molecule_name(species)
     if name not in atm:
         raise ValueError(f"Species '{species}' is not in day.atm.")
-    mixing = (np.log10(atm["pre"][::-1] * _PA_PER_HPA),
-              np.log10(atm[name][::-1]) - _LOG10_PPMV_PER_VMR)
+    mixing = (np.log10(atm["pre"][::-1] * PA_PER_HPA),
+              np.log10(atm[name][::-1]) - LOG10_PPMV_PER_VMR)
     keep = atm["hgt"] >= z_ref_km - 1e-9                            # the level at z_ref_km too
-    p, t = atm["pre"][keep] * _PA_PER_HPA, atm["tem"][keep]
+    p, t = atm["pre"][keep] * PA_PER_HPA, atm["tem"][keep]
     vmr = atm[name][keep] * _VMR_PER_PPMV
-    air = dry_air_column(p * _BA_PER_PA)                           # molecules of air per cm²
+    air = dry_air_column(p * BA_PER_PA)                            # molecules of air per cm²
     return mixing, (np.sqrt(p[:-1] * p[1:]), 0.5 * (t[:-1] + t[1:]),
                     np.sqrt(vmr[:-1] * vmr[1:]) * air)
 
@@ -470,7 +466,7 @@ def build_line_table(species: str, input_dir: str | Path, *, opacity_dir: str | 
     nu_range = None
     if wave_range_nm is not None:
         # The margin keeps every line that can merge with, or reach, a line in range.
-        nu_range = (_NM_PER_CM / wave_range_nm[1] - 1.0, _NM_PER_CM / wave_range_nm[0] + 1.0)
+        nu_range = (NM_PER_CM / wave_range_nm[1] - 1.0, NM_PER_CM / wave_range_nm[0] + 1.0)
     lines = read_lines(par, isos[0][0].molecule, nu_range=nu_range)
     x_core = mixing_ratio(mixing, _CORE_NODE[0])
 
@@ -497,7 +493,7 @@ def build_line_table(species: str, input_dir: str | Path, *, opacity_dir: str | 
         center = np.searchsorted(wave, _M_PER_CM / iso_lines.nu)
         keep = (tau >= tau_min) & ~merged & (center - half >= 0) & (center + half < wave.size)
         if wave_range_nm is not None:
-            line_wave = _NM_PER_CM / iso_lines.nu
+            line_wave = NM_PER_CM / iso_lines.nu
             keep &= (line_wave >= wave_range_nm[0]) & (line_wave <= wave_range_nm[1])
         index = np.flatnonzero(keep)
         if not index.size:
@@ -535,7 +531,7 @@ def build_line_table(species: str, input_dir: str | Path, *, opacity_dir: str | 
         f["P"], f["T"] = p_nodes, t_nodes
         f["reference/log10_pressure"], f["reference/log10_vmr"] = mixing
         g = f.create_group("lines")
-        g["wave_nm"] = _NM_PER_CM / table["nu"]
+        g["wave_nm"] = NM_PER_CM / table["nu"]
         for name in ("nu", "sw", "a", "gamma_air", "gamma_self", "elower", "n_air", "delta_air",
                      "row", "mass", "gamma_ref", "strength"):
             g[name] = table[name]

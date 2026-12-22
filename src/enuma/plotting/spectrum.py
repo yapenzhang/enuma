@@ -1,141 +1,97 @@
-"""Single-exposure diagnostic plots + shared fit diagnostics.
-
-`plot_fit_results` writes the spectrum/residual panels plus a VMR + temperature
-profile figure. `plot_instrument_diagnostics`,
-`plot_loss_history`, and `plot_param_convergence` are reused by the time-series
-diagnostics (see :mod:`enuma.plotting.timeseries`).
-"""
+"""Figures of a single-exposure fit, and the instrument, loss and convergence figures that
+the time-series diagnostics share."""
 
 import logging
 import math
+import os
 
-import jax
-import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
 
+from enuma._paths import output_paths
+from enuma.constants import CM_PER_KM
+from enuma.inference.result import FitResult
 from enuma.model.forward import continuum_flux, forward_model, profile_deviations, telluric_only
 from enuma.model.instrument import corrected_wave, legendre_polyval, resolving_power
-from enuma.state import ModelConfig, ModelContext, ModelParameters
 
 __all__ = [
-    "plot_fit_results",
+    "STYLE",
+    "plot_spectrum",
+    "plot_profiles",
     "plot_instrument_diagnostics",
-    "plot_param_convergence",
     "plot_loss_history",
+    "plot_param_convergence",
+    "plot_spectrum_diagnostics",
 ]
 
-logger = logging.getLogger("enuma.plotting.spectrum")
+logger = logging.getLogger(__name__)
 
-def _set_plot_style(size=13):
-    plt.rcParams.update(plt.rcParamsDefault)
-    plt.rcParams.update({
-        'font.size': size,
-        "xtick.labelsize": size,   
-        "ytick.labelsize": size,   
-        "xtick.direction": 'in', 
-        "ytick.direction": 'in', 
-        'ytick.right': True,
-        'xtick.top': True,
-        "xtick.minor.visible": True,
-        "ytick.minor.visible": True,
-        "lines.linewidth": 1.,   
-        'image.origin': 'lower',
-        'image.cmap': 'magma',
-        "savefig.dpi": 300,   
-        })
-        
+#: The rcParams of the single-exposure figures, for ``plt.style.context(STYLE, after_reset=True)``.
+STYLE = {
+    "font.size": 13,
+    "xtick.labelsize": 13,
+    "ytick.labelsize": 13,
+    "xtick.direction": "in",
+    "ytick.direction": "in",
+    "ytick.right": True,
+    "xtick.top": True,
+    "xtick.minor.visible": True,
+    "ytick.minor.visible": True,
+    "lines.linewidth": 1.0,
+    "image.origin": "lower",
+    "image.cmap": "magma",
+    "savefig.dpi": 300,
+}
 
-def plot_fit_results(
-    optimized_params: ModelParameters,
-    context: ModelContext,
-    config: ModelConfig,
-    obs_flux: jnp.ndarray,
-    obs_mask: jnp.ndarray = None,
-    fit_species = None,
-    output_path: str = "best_fit_spectrum.png",
-    profile_output_path: str = "fit_atm_profile.png",
-    profile_info = None,
-    model=None,
-    telluric=None,
-):
-    """Visualise the telluric fit: a spectrum/residual figure (``output_path``)
-    and a VMR + temperature profile figure (``profile_output_path``).
 
-    Args:
-        profile_info: the fit's :class:`~enuma.inference.profile_modes.ProfileInfo`;
-            when given, the profile figure shades the ±1σ prior about the reference
-            and the ±1σ posterior about the fit for T and H2O.
-        model, telluric: the best-fit model and telluric transmission
-            (:func:`~enuma.model.forward.forward_model`,
-            :func:`~enuma.model.forward.telluric_only`) when already computed.
+@plt.style.context(STYLE, after_reset=True)
+def plot_spectrum(result: FitResult, path: str | os.PathLike, *,
+                  model: np.ndarray | None = None,
+                  telluric: np.ndarray | None = None) -> None:
+    """Plot the spectrum of a single-exposure fit and its residuals, three orders per row.
+
+    The flux panels show the observed flux, the best-fit model, the telluric transmission
+    and the continuum; the residual panels show observed − model on the pixels the
+    likelihood used, with the RMS of each order. ``model`` and ``telluric`` are the
+    best-fit model and telluric transmission (:func:`~enuma.model.forward.forward_model`,
+    :func:`~enuma.model.forward.telluric_only`) when already computed.
     """
-    flux_opt = np.asarray(model if model is not None
-                          else forward_model(optimized_params, context, config))
-    # Telluric transmission (stellar disabled); obs / telluric ≈ telluric-corrected spectrum.
-    flux_tell = np.asarray(telluric if telluric is not None
-                           else telluric_only(optimized_params, context, config))
-    wave_nm = corrected_wave(optimized_params, context)
-    obs_flux_np = jax.device_get(obs_flux)
-    obs_mask_np = jax.device_get(obs_mask).astype(bool) if obs_mask is not None else None
-    continuum = np.asarray(continuum_flux(optimized_params, context))
+    params, ctx, config = result.params, result.context, result.config
+    model = np.asarray(model if model is not None else forward_model(params, ctx, config))
+    telluric = np.asarray(telluric if telluric is not None
+                          else telluric_only(params, ctx, config))
+    wave = corrected_wave(params, ctx)
+    continuum = np.asarray(continuum_flux(params, ctx))
+    obs, mask = result.data.flux, result.obs_mask
 
-    _set_plot_style()
-
-    _plot_spectrum_figure(continuum, wave_nm, obs_flux_np, flux_opt,
-                          flux_tell, obs_mask_np, output_path)
-
-    _plot_profile_figure(optimized_params, context, fit_species, profile_output_path,
-                         profile_info)
-
-
-def _plot_spectrum_figure(continuum, wave_nm, obs_flux_np, flux_opt,
-                          flux_telluric, obs_mask_np, output_path):
-    """Multi-row spectrum + residual panels (3 orders per row).
-
-    Each flux panel overlays the observation, the full model, the fitted
-    continuum, and the telluric transmission (``flux_telluric``).
-    """
-    n_orders = obs_flux_np.shape[0]
+    n_orders = obs.shape[0]
     n_cols = 3
     n_rows = math.ceil(n_orders / n_cols)
     fig, axes = plt.subplots(
         nrows=n_rows * 2, ncols=1, figsize=(14, max(3.0, 3.0 * n_rows)),
-        gridspec_kw={'height_ratios': [1, 1] * n_rows},
-        sharex=False, constrained_layout=True,
-    )
-
+        gridspec_kw={"height_ratios": [1, 1] * n_rows}, sharex=False, constrained_layout=True)
     for row in range(n_rows):
         fx, rx = axes[row * 2], axes[row * 2 + 1]
         rx.sharex(fx)
-        x_min = x_max = None
-        for i in range(row * n_cols, min(n_orders, row * n_cols + n_cols)):
-            # Labels only on the very first order, so the legend isn't repeated.
-            lab_data, lab_opt, lab_cont, lab_tell, lab_star = (
-                ('Observed Data', 'Optimized Model', 'Fitted Continuum',
-                 'Telluric Transmission', 'Obs / Telluric')
-                if i == 0 else (None, None, None, None, None)
-            )
-            fx.plot(wave_nm[i], obs_flux_np[i], 'k-', label=lab_data, alpha=0.9, linewidth=1)
-            fx.plot(wave_nm[i], flux_opt[i], 'C1-', label=lab_opt, alpha=0.9, linewidth=1)
+        orders = range(row * n_cols, min(n_orders, row * n_cols + n_cols))
+        for i in orders:
+            # Labels on the first order only, so that the legend lists every curve once.
+            lab_obs, lab_model, lab_tell, lab_cont = (
+                ("Observed Data", "Optimized Model", "Telluric Transmission", "Fitted Continuum")
+                if i == 0 else (None,) * 4)
+            fx.plot(wave[i], obs[i], "k-", label=lab_obs, alpha=0.9, linewidth=1)
+            fx.plot(wave[i], model[i], "C1-", label=lab_model, alpha=0.9, linewidth=1)
+            fx.plot(wave[i], telluric[i], "C0-", label=lab_tell, alpha=0.7, linewidth=1)
+            residuals = np.where(mask[i], obs[i] - model[i], np.nan)
+            rx.plot(wave[i], residuals, "C1-", alpha=0.8, linewidth=1)
+            fx.plot(wave[i], continuum[i], "C2:", label=lab_cont, alpha=0.8, linewidth=1)
+            rx.text(0.02 + (i - row * n_cols) * 0.34, 0.85,
+                    f"RMS: {np.sqrt(np.nanmean(residuals ** 2)) * 100:.2f}%",
+                    transform=rx.transAxes, fontsize="small", color="k")
 
-            fx.plot(wave_nm[i], flux_telluric[i], 'C0-', label=lab_tell, alpha=0.7, linewidth=1)
-
-            residuals = obs_flux_np[i] - flux_opt[i]
-            if obs_mask_np is not None:
-                residuals = np.where(obs_mask_np[i], residuals, np.nan)
-            rx.plot(wave_nm[i], residuals, 'C1-', alpha=0.8, linewidth=1)
-
-            fx.plot(wave_nm[i], continuum[i], 'C2:', label=lab_cont, alpha=0.8, linewidth=1)
-
-            x_min = wave_nm[i][0] if x_min is None else min(x_min, wave_nm[i][0])
-            x_max = wave_nm[i][-1] if x_max is None else max(x_max, wave_nm[i][-1])
-
-            rx.text(0.02+(i-row * n_cols)*0.34, 0.85, f"RMS: {np.sqrt(np.nanmean(residuals**2))*100:.2f}%", transform=rx.transAxes, fontsize='small', color='k')
-
-        if x_min is not None:
-            rx.set_xlim(float(x_min), float(x_max))
-        ymax = np.quantile(np.abs(residuals[np.isfinite(residuals)]), 0.99) * 2.
+        rx.set_xlim(float(min(wave[o][0] for o in orders)),
+                    float(max(wave[o][-1] for o in orders)))
+        ymax = np.quantile(np.abs(residuals[np.isfinite(residuals)]), 0.99) * 2.0
         fx.set_ylabel("Flux")
         fx.tick_params(labelbottom=False)
         rx.set_ylabel("Obs. - Mod.")
@@ -144,138 +100,120 @@ def _plot_spectrum_figure(continuum, wave_nm, obs_flux_np, flux_opt,
             ax.grid(True, alpha=0.25)
             ax.minorticks_on()
         if row == 0:
-            fx.legend(fontsize='small')
+            fx.legend(fontsize="small")
 
     axes[-1].set_xlabel("Wavelength (nm)")
-    fig.savefig(output_path)
+    fig.savefig(path)
     plt.close(fig)
 
 
-def _plot_profile_figure(optimized_params, context, fit_species, output_path,
-                         profile_info=None):
-    """VMR profiles (left) + temperature profile (right): initial vs converged.
+@plt.style.context(STYLE, after_reset=True)
+def plot_profiles(result: FitResult, path: str | os.PathLike) -> None:
+    """Plot the VMR profiles (left) and the temperature profile (right) of a single-exposure
+    fit: the reference (dashed) and the fitted profile (solid) of every free species.
 
-    The initial profile is the reference atmosphere (the profile latents / dex offsets
-    all start at zero); the converged profile expands the fitted latents with the
-    same formula the forward model uses (``enuma.model.forward.profile_deviations``),
-    so the plotted T and H2O can never drift from the fitted model. Initial profiles
-    are dashed, converged solid. With ``profile_info``, light bands show the ±1σ
-    prior about the reference and darker bands the ±1σ posterior about the fit, and
-    each fitted dry species' legend entry gives its column change from the reference
-    with the posterior σ, in percent.
+    The fitted profiles are those of the forward model
+    (:func:`~enuma.model.forward.profile_deviations`). With ``result.profile_info``, bands
+    show the ±1σ prior about the reference (light) and the ±1σ posterior about the fit
+    (dark), and the legend gives the change of each fitted dry-species column from the
+    reference, with its posterior σ, in percent.
     """
-    z_km = jax.device_get(context.z_centers) / 1e5
-    colors = [f"C{i}" for i in range(10)]
-    _, t_opt, h2o_dex = profile_deviations(optimized_params, context)
+    params, ctx, profile_info = result.params, result.context, result.profile_info
+    z_km = np.asarray(ctx.z_centers) / CM_PER_KM
+    _, t_fit, h2o_dex = profile_deviations(params, ctx)
 
     fig = plt.figure(figsize=(10, 5))
     gs = fig.add_gridspec(1, 2, width_ratios=[1, 1])
 
-    # --- VMR profiles: reference (initial, dashed) vs fitted (converged, solid).
-    # H2O uses the per-layer dex from the GP expansion; dry species use their
-    # scalar dex offset. Restrict to `fit_species` if given.
+    # VMR: H2O with its offset (dex) per layer, the dry species with their scalar offset.
     ax_vmr = fig.add_subplot(gs[0, 0])
-    plot_species = []
-    if 'h2o' in context.vmr_ref_centers:
-        plot_species.append(('h2o', h2o_dex))
-    plot_species += list((optimized_params.dry_vmr_scalars or {}).items())
-    if fit_species is not None:
-        keep = set(fit_species)
-        plot_species = [(s, v) for s, v in plot_species if s in keep]
-
+    curves = [("h2o", h2o_dex)] if "h2o" in ctx.vmr_ref_centers else []
+    curves += list(params.dry_vmr_scalars.items())
+    free = result.fit_config.free_species
+    curves = [(species, dex) for species, dex in curves if species in free]
     dry_sigma = {} if profile_info is None else profile_info.dry_sigma_dex
-    for i, (species, opt_dex) in enumerate(plot_species):
-        c = colors[i % len(colors)]
-        vmr_ref = context.vmr_ref_centers[species]
+    for i, (species, dex) in enumerate(curves):
+        color = f"C{i % 10}"
+        vmr_ref = ctx.vmr_ref_centers[species]
         label = species
         if species in dry_sigma:
-            # Column relative to the reference, 10^δ, as a change in percent ± σ.
-            ratio = 10.0 ** float(np.ravel(jax.device_get(opt_dex))[0])
+            # The column relative to the reference, 10^δ, as a change in percent ± σ.
+            ratio = 10.0 ** float(np.ravel(dex)[0])
             label = (f"{species} {100.0 * (ratio - 1.0):+.2f} ± "
                      f"{100.0 * np.log(10.0) * ratio * dry_sigma[species]:.2f}%")
-            fit = np.asarray(jax.device_get(vmr_ref)) * ratio
+            fit = np.asarray(vmr_ref) * ratio
             ax_vmr.fill_betweenx(z_km, fit * 10 ** -dry_sigma[species],
-                                 fit * 10 ** dry_sigma[species], color=c, alpha=0.35, linewidth=0)
-        ax_vmr.plot(jax.device_get(vmr_ref * (10 ** opt_dex)), z_km,
-                    color=c, linestyle='-', linewidth=1, label=label)
-        ax_vmr.plot(jax.device_get(vmr_ref), z_km, color=c, linestyle='--', alpha=0.6)
-        if species == 'h2o' and profile_info is not None:
-            ref = np.asarray(jax.device_get(vmr_ref))
-            fit = ref * 10 ** np.asarray(jax.device_get(opt_dex))
+                                 fit * 10 ** dry_sigma[species], color=color, alpha=0.35,
+                                 linewidth=0)
+        ax_vmr.plot(np.asarray(vmr_ref * (10 ** dex)), z_km, color=color, linestyle="-",
+                    linewidth=1, label=label)
+        ax_vmr.plot(np.asarray(vmr_ref), z_km, color=color, linestyle="--", alpha=0.6)
+        if species == "h2o" and profile_info is not None:
+            ref = np.asarray(vmr_ref)
+            fit = ref * 10 ** np.asarray(dex)
             prior, post = profile_info.h2o_sigma_prior_dex, profile_info.h2o_sigma_dex
-            ax_vmr.fill_betweenx(z_km, ref * 10 ** -prior, ref * 10 ** prior,
-                                 color=c, alpha=0.12, linewidth=0)
-            ax_vmr.fill_betweenx(z_km, fit * 10 ** -post, fit * 10 ** post,
-                                 color=c, alpha=0.35, linewidth=0)
-    ax_vmr.plot([], [], color='0.4', linestyle='--', label='initial')
-
-    ax_vmr.set(xscale='log', yscale='log', xlim=(8e-9, 1e0), ylim=(2, 70),
-               xlabel="Volume Mixing Ratio", ylabel="Altitude (km)", title="Vertical VMR Profiles")
-    ax_vmr.legend(loc='upper right', fontsize='small')
-    ax_vmr.grid(True, alpha=0.3, which='both')
+            ax_vmr.fill_betweenx(z_km, ref * 10 ** -prior, ref * 10 ** prior, color=color,
+                                 alpha=0.12, linewidth=0)
+            ax_vmr.fill_betweenx(z_km, fit * 10 ** -post, fit * 10 ** post, color=color,
+                                 alpha=0.35, linewidth=0)
+    ax_vmr.plot([], [], color="0.4", linestyle="--", label="initial")
+    ax_vmr.set(xscale="log", yscale="log", xlim=(8e-9, 1e0), ylim=(2, 70),
+               xlabel="Volume Mixing Ratio", ylabel="Altitude (km)",
+               title="Vertical VMR Profiles")
+    ax_vmr.legend(loc="upper right", fontsize="small")
+    ax_vmr.grid(True, alpha=0.3, which="both")
     ax_vmr.minorticks_on()
 
-    # --- Temperature: reference (initial, dashed) vs fitted (converged, solid),
-    # T_ref * (1 + temp_basis @ t_latent), matching the forward model.
+    # Temperature.
+    t_ref, t_fit = np.asarray(ctx.t_ref_centers), np.asarray(t_fit)
     ax_t = fig.add_subplot(gs[0, 1], sharey=ax_vmr)
-    ax_t.plot(jax.device_get(t_opt), z_km, color='k', linestyle='-', linewidth=1, label='Fitted')
-    ax_t.plot(jax.device_get(context.t_ref_centers), z_km, color='k', linestyle='--',
-              linewidth=1, alpha=0.6, label='Initial')
+    ax_t.plot(t_fit, z_km, color="k", linestyle="-", linewidth=1, label="Fitted")
+    ax_t.plot(t_ref, z_km, color="k", linestyle="--", linewidth=1, alpha=0.6, label="Initial")
     if profile_info is not None:
-        t_ref = np.asarray(jax.device_get(context.t_ref_centers))
-        t_fit = np.asarray(jax.device_get(t_opt))
         prior, post = profile_info.temp_sigma_prior_k, profile_info.temp_sigma_k
-        ax_t.fill_betweenx(z_km, t_ref - prior, t_ref + prior, color='k', alpha=0.08,
-                           linewidth=0, label='Prior ±1σ')
-        ax_t.fill_betweenx(z_km, t_fit - post, t_fit + post, color='k', alpha=0.3,
-                           linewidth=0, label='Posterior ±1σ')
-    ax_t.set(xlim=(190, 300), yscale='log', xlabel="Temperature (K)", title="Temperature Profile")
-    ax_t.legend(loc='upper right', fontsize='small')
-    ax_t.grid(True, alpha=0.3, which='both')
+        ax_t.fill_betweenx(z_km, t_ref - prior, t_ref + prior, color="k", alpha=0.08,
+                           linewidth=0, label="Prior ±1σ")
+        ax_t.fill_betweenx(z_km, t_fit - post, t_fit + post, color="k", alpha=0.3,
+                           linewidth=0, label="Posterior ±1σ")
+    ax_t.set(xlim=(190, 300), yscale="log", xlabel="Temperature (K)",
+             title="Temperature Profile")
+    ax_t.legend(loc="upper right", fontsize="small")
+    ax_t.grid(True, alpha=0.3, which="both")
     ax_t.minorticks_on()
 
     fig.tight_layout()
-    fig.savefig(output_path)
+    fig.savefig(path)
     plt.close(fig)
 
 
-def plot_instrument_diagnostics(
-    optimized_params: ModelParameters,
-    context: ModelContext,
-    config: ModelConfig,
-    output_path: str = "instrument_diagnostics.png",
-):
-    """Plot the fitted spectral resolution R(λ) and wavelength shift per order."""
-    n_orders = context.obs_wave.shape[0]
-    n_pixels_obs = context.obs_wave.shape[1]
+def plot_instrument_diagnostics(result: FitResult, path: str | os.PathLike) -> None:
+    """Plot the fitted resolving power R and the wavelength shift of every order against
+    pixel; for a night, those of the night-mean coefficients."""
+    params, ctx, config = result.params, result.context, result.config
+    # The night mean of the coefficients fitted per exposure.
+    params = params._replace(**{
+        name: np.asarray(getattr(params, name)).mean(axis=0)
+        for name in ("resolution_level", "resolution_coeffs", "wave_coeffs")
+        if name in config.per_exposure})
+    n_orders, n_pixels = ctx.obs_wave.shape
 
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 8), sharex=True)
-
-    pixels = np.arange(n_pixels_obs)
-    model_wave_np = jax.device_get(context.model_wave)
-    obs_wave_np = corrected_wave(optimized_params, context)
-    order_start_idx = jax.device_get(context.order_start_idx)
-    wave_coeffs = np.asarray(optimized_params.wave_coeffs)
-    # R on every order's model chunk; the mean over exposures when fitted per exposure.
-    R_chunks = np.asarray(resolving_power(optimized_params, context))
-    R_chunks = R_chunks.reshape((-1,) + R_chunks.shape[-2:]).mean(axis=0)
-
+    pixels = np.arange(n_pixels)
+    model_wave = np.asarray(ctx.model_wave)
+    wave = corrected_wave(params, ctx)
+    order_start = np.asarray(ctx.order_start_idx)
+    # The shift of the wavelength solution (pixels), on every order's pixels.
+    shift = legendre_polyval(np.asarray(params.wave_coeffs), np.asarray(ctx.obs_wave_norm))
+    # R on every order's model chunk.
+    resolution = np.asarray(resolving_power(params, ctx))
     for i in range(n_orders):
-        # Wavelength shift: w_coeffs are already in pixel units (see
-        # enuma.model.instrument.observe), so the polynomial on obs_wave_norm is the shift.
-        obs_wn = jax.device_get(context.obs_wave_norm[i])
-        w_coeffs = wave_coeffs[i]
-        pixel_shift = legendre_polyval(w_coeffs, obs_wn)
-
-        # Spectral resolution R, mapped from the model grid onto observed pixels.
-        R_model = R_chunks[i]
-        start_idx = int(order_start_idx[i])
-        m_wave = model_wave_np[start_idx: start_idx + config.order_size]
-        R_obs = np.interp(obs_wave_np[i], m_wave, R_model)
-
+        # R mapped from the order's model chunk onto its pixels.
+        start = int(order_start[i])
+        chunk = model_wave[start: start + config.order_size]
         color = plt.cm.viridis(i / max(1, n_orders - 1))
-        ax1.plot(pixels, R_obs, color=color, alpha=0.8, label=f"Order {i}")
-        ax2.plot(pixels, pixel_shift, color=color, alpha=0.8)
+        ax1.plot(pixels, np.interp(wave[i], chunk, resolution[i]), color=color, alpha=0.8,
+                 label=f"Order {i}")
+        ax2.plot(pixels, shift[i], color=color, alpha=0.8)
 
     ax1.set_ylabel("Spectral Resolution ($R$)")
     ax1.set_title("Fitted Spectral Resolution per Order")
@@ -284,7 +222,8 @@ def plot_instrument_diagnostics(
     if n_orders <= 10:
         ax1.legend(fontsize="small", ncol=2, loc="best")
     else:
-        sm = plt.cm.ScalarMappable(cmap=plt.cm.viridis, norm=plt.Normalize(vmin=0, vmax=n_orders - 1))
+        sm = plt.cm.ScalarMappable(cmap=plt.cm.viridis,
+                                   norm=plt.Normalize(vmin=0, vmax=n_orders - 1))
         sm.set_array([])
         fig.colorbar(sm, ax=[ax1, ax2], pad=0.02).set_label("Order index")
 
@@ -294,34 +233,26 @@ def plot_instrument_diagnostics(
     ax2.grid(True, alpha=0.3)
     ax2.minorticks_on()
 
-    fig.savefig(output_path)
+    fig.savefig(path)
     plt.close(fig)
 
 
-def plot_param_convergence(param_history, output_path: str = "fit_param_convergence.png") -> None:
-    """Write the per-parameter convergence-trace PDF.
-
-    One panel per fitted site; each thin line is one scalar component's value vs
-    iteration. A converged fit shows flat tails; a component that keeps drifting
-    (e.g. a wave zero-point in a line-poor order) shows a trace that never
-    settles. ``param_history`` is the ``{name: trace}`` dict returned by
-    :func:`enuma.inference.optimizer.optimize`, each trace the site at the start and
-    after every iteration (``None`` or empty => skipped).
-    """
-    if not param_history:
-        logger.info("No parameter history to plot — skipping %s.", output_path)
+def plot_param_convergence(result: FitResult, path: str | os.PathLike) -> None:
+    """Plot the value of every free site against iteration, a panel per site and a line per
+    scalar component; a converged fit has flat tails. A loaded fit has no traces to plot."""
+    history = result.param_history
+    if not history:
+        logger.info("No parameter history to plot — skipping %s.", path)
         return
 
-    names = list(param_history)
+    names = list(history)
     ncols = min(3, len(names))
     nrows = math.ceil(len(names) / ncols)
     fig, axes = plt.subplots(nrows, ncols, figsize=(4.5 * ncols, 2.6 * nrows), squeeze=False)
-    for ax in axes.flat:
+    for ax in axes.flat[len(names):]:
         ax.set_visible(False)
-    for k, name in enumerate(names):
-        ax = axes.flat[k]
-        ax.set_visible(True)
-        trace = np.asarray(param_history[name])
+    for ax, name in zip(axes.flat, names):
+        trace = np.asarray(history[name])
         flat = trace.reshape(trace.shape[0], -1)
         for j in range(flat.shape[1]):
             ax.plot(np.arange(flat.shape[0]), flat[:, j], lw=0.7, alpha=0.7, marker=".", ms=3)
@@ -330,31 +261,50 @@ def plot_param_convergence(param_history, output_path: str = "fit_param_converge
         ax.grid(True, alpha=0.3)
     fig.suptitle("Parameter convergence traces", fontsize=11)
     fig.tight_layout()
-    fig.savefig(output_path)
+    fig.savefig(path)
     plt.close(fig)
 
 
-def plot_loss_history(losses, output_path: str = "fit_loss_history.png") -> None:
-    """Write the loss-history PDF: the loss above its final value at every
-    iteration, on a log scale, so the early drop does not squash the convergence.
-    """
-    arr = np.asarray(losses, dtype=float)
-    if arr.size == 0:
-        logger.info("No loss history to plot — skipping %s.", output_path)
+def plot_loss_history(result: FitResult, path: str | os.PathLike) -> None:
+    """Plot the loss above its final value against iteration, on a log scale, so that the
+    early drop does not hide the convergence."""
+    losses = np.asarray(result.losses, dtype=float)
+    if losses.size == 0:
+        logger.info("No loss history to plot — skipping %s.", path)
         return
 
     fig, ax = plt.subplots(figsize=(7.0, 3.0))
-    above = arr - arr[-1]
+    above = losses - losses[-1]
     shown = above > 0
-    ax.plot(np.arange(arr.size)[shown], above[shown], color="tab:blue", lw=1.2,
+    ax.plot(np.arange(losses.size)[shown], above[shown], color="tab:blue", lw=1.2,
             marker="o", ms=3)
     ax.set_yscale("log")
     ax.set_xlabel("iteration")
     ax.set_ylabel("loss − final loss")
-    ax.set_title(f"final loss = {arr[-1]:.7g}  ({arr.size - 1} iterations)")
+    ax.set_title(f"final loss = {losses[-1]:.7g}  ({losses.size - 1} iterations)")
     ax.grid(True, alpha=0.3, which="both")
     ax.minorticks_on()
 
     fig.tight_layout()
-    fig.savefig(output_path)
+    fig.savefig(path)
     plt.close(fig)
+
+
+def plot_spectrum_diagnostics(result: FitResult, output_dir: str | os.PathLike, *,
+                              suffix: str = "", model: np.ndarray | None = None,
+                              telluric: np.ndarray | None = None) -> None:
+    """Write the figures of a single-exposure fit into ``output_dir``, created if needed, in
+    the style ``STYLE``: the spectrum, the profiles, the instrument, the loss history and the
+    parameter traces.
+
+    Every file name ends in ``_<suffix>`` when ``suffix`` is given
+    (``fit_instrument_<suffix>.png``). ``model`` and ``telluric`` go to
+    :func:`plot_spectrum`.
+    """
+    path = output_paths(output_dir, suffix)
+    plot_spectrum(result, path("best_fit_spectrum.png"), model=model, telluric=telluric)
+    plot_profiles(result, path("fit_atm_profile.png"))
+    with plt.style.context(STYLE, after_reset=True):
+        plot_instrument_diagnostics(result, path("fit_instrument.png"))
+        plot_loss_history(result, path("fit_loss_history.png"))
+        plot_param_convergence(result, path("fit_param_convergence.png"))

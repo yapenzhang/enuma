@@ -14,7 +14,7 @@ from typing import NamedTuple
 import numpy as np
 
 from enuma._paths import DATA_ENV_VAR, data_root
-from enuma.constants import G_EARTH, MMW_DRY_AIR, MMW_H2O
+from enuma.constants import CM_PER_KM, G_EARTH, LOG10_PPMV_PER_VMR, MMW_DRY_AIR, MMW_H2O
 from enuma.observation import ObsMetaData
 
 __all__ = [
@@ -30,10 +30,8 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-_CM_PER_KM = 1e5
 _BA_PER_HPA = 1e3               # 1 hPa = 100 Pa = 1000 Ba (dyn/cm²)
 _PA_PER_BA = 0.1
-_LOG10_PPMV_PER_VMR = 6.0       # log10 of the 1e6 ppmv in a unit VMR
 # A column of 1 g/cm² of water is a layer of 10 mm.
 _MM_PER_G_CM2 = 10.0
 # MJD of 2000-01-01 0h UTC, and the days of a year.
@@ -125,8 +123,8 @@ def _read_mipas(model_name: str, species: Sequence[str]
         molecule = molecule_name(name)
         if molecule not in atm:
             raise ValueError(f"Species '{molecule}' not found in {model_name}.atm")
-        log_vmr[name] = np.log10(atm[molecule]) - _LOG10_PPMV_PER_VMR
-    return atm["hgt"] * _CM_PER_KM, atm["pre"] * _BA_PER_HPA, atm["tem"], log_vmr
+        log_vmr[name] = np.log10(atm[molecule]) - LOG10_PPMV_PER_VMR
+    return atm["hgt"] * CM_PER_KM, atm["pre"] * _BA_PER_HPA, atm["tem"], log_vmr
 
 
 def standard_atmosphere(species: Sequence[str], *, gdas: tuple | None = None,
@@ -167,7 +165,7 @@ def standard_atmosphere(species: Sequence[str], *, gdas: tuple | None = None,
 
     mipas_log_p = np.log10(mipas_press)
     if gdas is not None:
-        gdas_z = gdas.z_km * _CM_PER_KM
+        gdas_z = gdas.z_km * CM_PER_KM
         gdas_log_p = np.log10(gdas.p_hpa * _BA_PER_HPA)
         log_p_offset = gdas_log_p[-1] - np.interp(gdas_z[-1], mipas_height, mipas_log_p)
 

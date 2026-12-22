@@ -17,6 +17,11 @@ __all__ = [
     "R_UNIT",
     "ZERO_CELSIUS_K",
     "METRES_PER_KM",
+    "CM_PER_KM",
+    "NM_PER_CM",
+    "PA_PER_HPA",
+    "BA_PER_PA",
+    "LOG10_PPMV_PER_VMR",
 ]
 
 #: Boltzmann constant (erg/K).
@@ -48,9 +53,19 @@ MMW_H2O = M_H2O * AMU
 C_KMS = 299792.458
 #: FWHM of a Gaussian in units of its σ, 2√(2 ln 2) (dimensionless).
 FWHM_PER_SIGMA = 2.35482
-#: Unit of the resolving power (dimensionless): ``resolution_level`` is ln(R / R_UNIT).
+#: Unit of the resolving power (dimensionless); ``resolution_level`` is ln(R / R_UNIT).
 R_UNIT = 1e5
 #: 0 °C in kelvin (K).
 ZERO_CELSIUS_K = 273.15
 #: Metres in a kilometre (m/km).
 METRES_PER_KM = 1000.0
+#: Centimetres in a kilometre (cm/km).
+CM_PER_KM = 1e5
+#: Nanometres in a centimetre (nm/cm), so λ (nm) = NM_PER_CM / ν (cm⁻¹).
+NM_PER_CM = 1e7
+#: Pascals in a hectopascal (Pa/hPa).
+PA_PER_HPA = 100.0
+#: Baryes (dyn/cm²) in a pascal (Ba/Pa).
+BA_PER_PA = 10.0
+#: log10 of the parts per million by volume in a unit volume mixing ratio (dex).
+LOG10_PPMV_PER_VMR = 6.0
