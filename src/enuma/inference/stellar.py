@@ -16,11 +16,12 @@ up to a data-only constant, sets the prior's hyperparameters. :class:`TemplateSo
 runs the star step of :func:`~enuma.inference.fit.fit_nights`.
 """
 
-import dataclasses
 import logging
 import math
+import os
 import time
 from collections.abc import Sequence
+from dataclasses import replace
 from functools import partial
 from typing import NamedTuple
 
@@ -92,7 +93,7 @@ class TemplateNodes(NamedTuple):
     node_lo: np.ndarray
     #: ``(O,)`` real nodes per order.
     n_nodes: np.ndarray
-    #: Block size: the number of node groups, one JVP each.
+    #: Block size, the number of node groups (one JVP each).
     block: int
     #: Nodes per order row, a multiple of ``block``.
     n_pad: int
@@ -161,10 +162,10 @@ def template_nodes(model_waves: Sequence[np.ndarray], obs_waves: Sequence[np.nda
     # lnlam0: of all its pixels (t), and of its valid ones (v), which an order without
     # valid pixels takes from t.
     t_lo, t_hi, v_lo, v_hi = [], [], [], []
-    for i, (w, v) in enumerate(zip(obs_waves, velocities)):
+    for w, v, valid in zip(obs_waves, velocities, obs_valid):
         lnw = np.log(w)                        # (O, P)
         u = np.log1p(np.asarray(v) / C_KMS)    # (N,)
-        ok = np.asarray(obs_valid[i], bool).reshape((-1,) + lnw.shape).any(axis=0)
+        ok = np.asarray(valid, bool).reshape((-1,) + lnw.shape).any(axis=0)
         t_lo.append((lnw.min(axis=1) - u.max() - lnlam0) / h_ln)
         t_hi.append((lnw.max(axis=1) - u.min() - lnlam0) / h_ln)
         v_lo.append((np.where(ok, lnw, np.inf).min(axis=1) - u.max() - lnlam0) / h_ln)
@@ -207,14 +208,14 @@ def template_nodes(model_waves: Sequence[np.ndarray], obs_waves: Sequence[np.nda
         a, b = by_start[clash[0]], by_start[clash[0] + 1]
         raise NotImplementedError(f"The template nodes of orders {a} and {b} overlap: an "
                                   "order overlapping more than its neighbours is not supported.")
-    n_nodes = (node_hi - node_lo + 1).astype(np.int64)
+    n_nodes = node_hi - node_lo + 1
     for g0, mw in zip(starts, model_waves):
         if (np.any(stride * node_lo < round(g0))
                 or np.any(stride * node_hi > round(g0) + np.asarray(mw).size - 1)):
             raise ValueError("Template nodes fall outside the model grid; the orders are "
                              "too close to the edge of the loaded opacity range.")
 
-    n_pad = block * int(math.ceil(n_nodes.max() / block))
+    n_pad = block * math.ceil(n_nodes.max() / block)
     j = np.arange(n_pad)[None, :]
     real = j < n_nodes[:, None]
     wave = np.where(real, np.exp(lnlam0 + stride * (node_lo[:, None] + j) * dlnlam), np.nan)
@@ -294,48 +295,47 @@ def mask_order_overlaps(datasets: Spectra | Sequence[Spectra], fit_config: FitCo
     total = float(snr2.sum()) or 1.0
     cut = np.zeros(lnw.shape, bool)
 
+    def unmasked_edges(a, b):
+        """ln λ of the last unmasked pixel of order ``a`` and of the first of order ``b``."""
+        keep = valid & ~cut
+        return (np.max(lnw[:, a], where=keep[:, a], initial=-np.inf),
+                np.min(lnw[:, b], where=keep[:, b], initial=np.inf))
+
+    def mask_weaker(sel):
+        """Mask ``sel``, ``{order: pixels}`` of two orders, in the order with less S/N there
+        (the first on a tie): ``(order, pixels per exposure, % of the S/N²)``."""
+        snr = {o: float(snr2[:, o][s & ~cut[:, o]].sum()) for o, s in sel.items()}
+        o = min(snr, key=snr.get)
+        n = int((sel[o] & valid[:, o] & ~cut[:, o]).sum(axis=-1).max())
+        cut[:, o] |= sel[o]
+        return o, n, 100 * snr[o] / total
+
     n_pairs = 0
     order = np.argsort(lnw.min(axis=(0, 2)))                   # by their bluest pixel
     for a, b in zip(order[:-1], order[1:]):
         if lnw[:, b].min() - lnw[:, a].max() >= close:
             continue                       # far enough apart for their own nodes
-        head, notes = None, []
-        # Stage 1 masks the overlap of the unmasked pixels, if any; stage 2 widens the
-        # gap between them, if it is still too narrow.
-        for stage in (1, 2):
-            keep = valid & ~cut
-            hi = np.max(lnw[:, a], where=keep[:, a], initial=-np.inf)    # a's last unmasked
-            lo = np.min(lnw[:, b], where=keep[:, b], initial=np.inf)     # b's first unmasked
-            if np.isinf(hi) or np.isinf(lo):
-                if stage == 2:
-                    logger.warning("%s: one of them has no unmasked pixels left.", head)
-                break
-            if stage == 1:
-                head = (f"Orders {a}/{b} overlap by {(hi - lo) * C_KMS:.0f} km/s" if hi >= lo
-                        else f"Orders {a}/{b} are {(lo - hi) * C_KMS:.0f} km/s apart")
-                if hi < lo:
-                    continue
-                sel = {a: lnw[:, a] >= lo, b: lnw[:, b] <= hi}
-            else:
-                short = need - (lo - hi)
-                if short <= 0:
-                    break
-                sel = {a: lnw[:, a] >= hi - short, b: lnw[:, b] <= lo + short}
-            # The side with less S/N goes; a tie takes order b in stage 1, a in stage 2.
-            snr = {o: float(snr2[:, o][s & ~cut[:, o]].sum()) for o, s in sel.items()}
-            o = (b if snr[b] <= snr[a] else a) if stage == 1 else (a if snr[a] <= snr[b] else b)
-            n = int((sel[o] & keep[:, o]).sum(axis=-1).max())    # pixels per exposure
-            cut[:, o] |= sel[o]
-            share = 100 * snr[o] / total
-            notes.append(f"masked order {o} there ({n} px, {share:.2f}% of the S/N²)"
-                         if stage == 1 else
-                         f"masked order {o}'s {'last' if o == a else 'first'} {n} px "
+        hi, lo = unmasked_edges(a, b)
+        if np.isinf(hi) or np.isinf(lo):
+            continue
+        head, notes = f"Orders {a}/{b} are {(lo - hi) * C_KMS:.0f} km/s apart", []
+        if hi >= lo:                       # mask the overlap
+            head = f"Orders {a}/{b} overlap by {(hi - lo) * C_KMS:.0f} km/s"
+            o, n, share = mask_weaker({b: lnw[:, b] <= hi, a: lnw[:, a] >= lo})
+            notes.append(f"masked order {o} there ({n} px, {share:.2f}% of the S/N²)")
+            hi, lo = unmasked_edges(a, b)
+        short = need - (lo - hi)
+        if np.isinf(hi) or np.isinf(lo):
+            logger.warning("%s: one of them has no unmasked pixels left.", head)
+        elif short > 0:                    # widen the gap
+            o, n, share = mask_weaker({a: lnw[:, a] >= hi - short, b: lnw[:, b] <= lo + short})
+            notes.append(f"masked order {o}'s {'last' if o == a else 'first'} {n} px "
                          f"({share:.2f}% of the S/N²) to leave the {need * C_KMS:.0f} km/s "
                          "the template needs")
         if notes:
             n_pairs += 1
             logger.info("%s: %s.", head, "; ".join(notes))
-        elif head is not None:
+        else:
             logger.debug("%s: their unmasked pixels already leave the %.0f km/s the "
                          "template needs.", head, need * C_KMS)
 
@@ -344,7 +344,7 @@ def mask_order_overlaps(datasets: Spectra | Sequence[Spectra], fit_config: FitCo
                     "S/N²) to give each order its own template nodes.",
                     int((cut & valid).sum(axis=(1, 2)).max()), n_pairs,
                     100 * float(snr2[cut].sum()) / total)
-    out = [dataclasses.replace(d, mask=d.mask & ~c.reshape((1,) * (d.mask.ndim - 2) + c.shape))
+    out = [replace(d, mask=d.mask & ~c.reshape((1,) * (d.mask.ndim - 2) + c.shape))
            for d, c in zip(nights, cut)]
     return out[0] if single else out
 
@@ -376,7 +376,7 @@ class ProbeSpec(NamedTuple):
     """The static sizes of a night's :func:`normal_equations` (hashable: a jit static
     argument)."""
 
-    #: Block size: the number of node groups, one JVP per exposure each.
+    #: Block size, the number of node groups (one JVP per exposure each).
     block: int
     #: Pixels per chunk.
     chunk: int
@@ -402,8 +402,8 @@ def nodes_to_grid(beta: jnp.ndarray, geom: NightGeometry, n_model: int) -> jnp.n
 # The prior
 # ---------------------------------------------------------------------------
 
-class StellarPrior(NamedTuple):
-    """The fixed inputs of the template prior (JAX arrays)."""
+class NodePrior(NamedTuple):
+    """The fixed inputs of the template prior, on the nodes (JAX arrays)."""
 
     #: ``(O, n_pad)`` reference spectrum, the prior mean (1 on padded nodes).
     beta_ref: jnp.ndarray
@@ -416,7 +416,7 @@ class StellarPrior(NamedTuple):
 
 
 def _template_prior(nodes: TemplateNodes, fit_config: FitConfig,
-                    vsini_kms: float) -> StellarPrior:
+                    vsini_kms: float) -> NodePrior:
     """The template prior about the reference spectrum on the nodes.
 
     The reference, ``priors.stellar_template.reference``, is "flat", "newera" (normalised
@@ -466,9 +466,9 @@ def _template_prior(nodes: TemplateNodes, fit_config: FitConfig,
     kernel /= kernel.sum()
     envelope = np.stack([np.convolve(row, kernel, mode="same")
                          for row in np.abs(1.0 - beta_ref) * nodes.real])
-    return StellarPrior(jnp.asarray(np.where(nodes.real, beta_ref, 1.0)),
-                        jnp.asarray(np.where(nodes.real, envelope, 0.0)),
-                        jnp.asarray(nodes.real), jnp.asarray(nodes.h_kms))
+    return NodePrior(jnp.asarray(np.where(nodes.real, beta_ref, 1.0)),
+                     jnp.asarray(np.where(nodes.real, envelope, 0.0)),
+                     jnp.asarray(nodes.real), jnp.asarray(nodes.h_kms))
 
 
 class Hyper(NamedTuple):
@@ -497,7 +497,8 @@ def _matern_band(real: jnp.ndarray, h: jnp.ndarray, ell: jnp.ndarray,
     kappa = jnp.sqrt(3.0) / ell
     theta = (jnp.arange(_N_QUAD) + 0.5) * (2.0 * jnp.pi / _N_QUAD) - jnp.pi
     sym = kappa ** 2 + (4.0 / h ** 2) * jnp.sin(theta / 2.0) ** 2
-    c = jnp.sum(1.0 / sym ** 2) / (h * _N_QUAD) * h
+    tau2 = jnp.sum(1.0 / sym ** 2) / (h * _N_QUAD)
+    c = tau2 * h
     a = kappa ** 2 + 2.0 / h ** 2
     r = real.astype(float)
     r1 = jnp.concatenate([r[1:], jnp.zeros(1)])           # node j + 1 real
@@ -648,7 +649,7 @@ class Posterior(NamedTuple):
 
 @partial(jax.jit, static_argnames=("with_variance",))
 def posterior(G_band: jnp.ndarray, b: jnp.ndarray, chi2_0: jnp.ndarray, beta0: jnp.ndarray,
-              prior: StellarPrior, hyper: Hyper, *, with_variance: bool = False) -> Posterior:
+              prior: NodePrior, hyper: Hyper, *, with_variance: bool = False) -> Posterior:
     """The template posterior and evidence from the :func:`normal_equations` summed over
     the nights, at the expansion point ``beta0``. No pixel sees two orders, so every order
     is its own block-tridiagonal system."""
@@ -701,7 +702,7 @@ def posterior(G_band: jnp.ndarray, b: jnp.ndarray, chi2_0: jnp.ndarray, beta0: j
 
 @partial(jax.jit, static_argnames=("n_iter",))
 def fit_hyperparameters(G_band: jnp.ndarray, b: jnp.ndarray, beta0: jnp.ndarray,
-                        prior: StellarPrior, hyper0: Hyper, *, n_iter: int = 20) -> Hyper:
+                        prior: NodePrior, hyper0: Hyper, *, n_iter: int = 20) -> Hyper:
     """The hyperparameters that maximise the evidence: L-BFGS on the :func:`posterior`'s
     −2 ln Z without the χ² at ``beta0``, which needs no forward model. A backtracking line
     search keeps each iteration to a few objective values and one gradient."""
@@ -760,15 +761,13 @@ def _night_on_nodes(problem, nodes: TemplateNodes) -> _Night:
     lam_node0 = np.exp(nodes.lnlam0 + nodes.stride * nodes.node_lo * nodes.dlnlam)
     g0 = int(round((np.log(model_wave[0]) - nodes.lnlam0) / nodes.dlnlam))
     qs, os_, js, ws = [], [], [], []
-    for o in range(nodes.node_lo.size):
-        g = np.arange(nodes.stride * nodes.node_lo[o],
-                      nodes.stride * (nodes.node_lo[o] + nodes.n_nodes[o] - 1) + 1)
-        t = (g - nodes.stride * nodes.node_lo[o]) / nodes.stride
-        j = np.minimum(np.floor(t).astype(np.int64), nodes.n_nodes[o] - 2)
-        qs.append(g - g0)
-        os_.append(np.full(g.size, o))
+    for o, (lo, n) in enumerate(zip(nodes.node_lo, nodes.n_nodes)):
+        k = np.arange(nodes.stride * (n - 1) + 1)          # lattice samples from node 0
+        j = np.minimum(k // nodes.stride, n - 2)
+        qs.append(nodes.stride * lo + k - g0)
+        os_.append(np.full(k.size, o))
         js.append(j)
-        ws.append(t - j)
+        ws.append(k / nodes.stride - j)
     # Each order's reference wavelength, as the setup computes it.
     starts = np.asarray(problem.context.order_start_idx, np.int64)
     order_ref = 0.5 * (model_wave[starts]
@@ -815,13 +814,11 @@ class StellarTemplate(NamedTuple):
     #: The systemic RV that defines the rest frame (km/s).
     rv_kms: float
 
-    def save(self, path: str) -> None:
-        """Write every field to an ``.npz`` file."""
-        np.savez(path, wave=self.wave, flux=self.flux, sigma=self.sigma,
-                 prior_sigma=self.prior_sigma, reference=self.reference,
-                 neg2_lnz=self.neg2_lnz, neg2_lnz_order=self.neg2_lnz_order,
-                 rv_kms=self.rv_kms,
-                 **{f"hyper_{k}": np.asarray(v) for k, v in self.hyper.items()})
+    def save(self, path: str | os.PathLike) -> None:
+        """Write every field to an ``.npz`` file, the hyperparameters as ``hyper_<name>``."""
+        fields = self._asdict()
+        hyper = fields.pop("hyper")
+        np.savez(path, **fields, **{f"hyper_{name}": value for name, value in hyper.items()})
 
 
 class TemplateSolver:

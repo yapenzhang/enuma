@@ -1,4 +1,5 @@
 """Where enuma reads its data, caches its downloads and writes its outputs."""
+
 import os
 from collections.abc import Callable
 from pathlib import Path

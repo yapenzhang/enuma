@@ -90,46 +90,23 @@ def plot_timeseries_residuals(result: FitResult, path: str | os.PathLike, *,
     ax.set_ylabel("Residual stddev")
     fig.savefig(std_path)
     plt.close(fig)
-    logger.info("Saved time-series residual diagnostic → %s, %s", path, std_path)
 
 
-def _timeseries_profiles(result: FitResult) -> dict[str, np.ndarray]:
-    """The T and H2O profiles of every exposure of a time-series fit, as the forward model
-    expands them (:func:`~enuma.model.forward.profile_deviations`).
-
-    Returns NumPy arrays by name: ``z_km``, ``t_ref`` and ``vmr_ref_h2o``, ``(n_layers,)``;
-    ``t_dev`` (ΔT / T_ref), ``t_profile``, ``h2o_dex`` and ``h2o_vmr``, ``(n_layers, N)``;
-    and ``active``, the layers the fitted profile modes move.
-    """
-    ctx = result.context
-    z_km = np.asarray(ctx.z_centers) / CM_PER_KM
-    t_ref = np.asarray(ctx.t_ref_centers)
-    vmr_ref_h2o = np.asarray(ctx.vmr_ref_centers["h2o"])
-
-    expanded = [profile_deviations(p, c) for p, c in exposures(result.params, ctx, result.config)]
-    # (n_layers, N) each: the T deviation, the T profile and the H2O deviation (dex).
-    t_dev, t_profile, h2o_dex = (np.stack([np.asarray(e[k]) for e in expanded], axis=1)
-                                 for k in range(3))
-    h2o_vmr = vmr_ref_h2o[:, None] * (10.0 ** h2o_dex)
-
-    # The layers the fitted profile modes move, those at 5 % or more of a basis's largest
-    # layer amplitude; the others stay near the reference and would dilute the means.
-    amp_t = np.linalg.norm(np.asarray(ctx.temp_basis), axis=1)
-    amp_h = np.linalg.norm(np.asarray(ctx.h2o_basis), axis=1)
-    active = (amp_t >= 0.05 * amp_t.max()) | (amp_h >= 0.05 * amp_h.max())
-    return dict(z_km=z_km, t_ref=t_ref, vmr_ref_h2o=vmr_ref_h2o, t_dev=t_dev,
-                t_profile=t_profile, h2o_dex=h2o_dex, h2o_vmr=h2o_vmr, active=active)
+def _exposure_profiles(result: FitResult) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """ΔT / T_ref, T (K) and the H2O offset (dex) of every exposure of a time-series fit,
+    ``(n_layers, N)`` each (:func:`~enuma.model.forward.profile_deviations`)."""
+    profiles = [profile_deviations(p, c)
+                for p, c in exposures(result.params, result.context, result.config)]
+    return tuple(np.stack(values, axis=1) for values in zip(*profiles))
 
 
 def _time_axis(result: FitResult) -> tuple[np.ndarray, str]:
     """The exposures' coordinate ``(N,)`` and its label: the hours since the first exposure
     when the MJDs are known, else the exposure index."""
-    n_exp = result.config.n_exp
     mjd = result.data.meta.mjd
-    if mjd is not None and np.asarray(mjd).size == n_exp:
-        mjd = np.asarray(mjd, dtype=float)
-        return (mjd - mjd[0]) * _HOURS_PER_DAY, "Time since first exp. [hr]"
-    return np.arange(n_exp, dtype=float), "Exposure index"
+    if mjd is None:
+        return np.arange(result.config.n_exp, dtype=float), "Exposure index"
+    return (mjd - mjd[0]) * _HOURS_PER_DAY, "Time since first exp. [hr]"
 
 
 def _cell_edges(centers: np.ndarray) -> np.ndarray:
@@ -151,64 +128,53 @@ def plot_timeseries_profiles(result: FitResult, path: str | os.PathLike, *,
     maps of altitude against time over ``altitude_band_km`` (km), outside which the spectrum
     barely constrains the profiles.
     """
-    prof = _timeseries_profiles(result)
+    ctx = result.context
+    t_dev, t_profile, h2o_dex = _exposure_profiles(result)
+    z_km = np.asarray(ctx.z_centers) / CM_PER_KM
+    t_ref, vmr_ref = np.asarray(ctx.t_ref_centers), np.asarray(ctx.vmr_ref_centers["h2o"])
     x, xlabel = _time_axis(result)
-    z_km = prof["z_km"]
-    n_exp = prof["t_profile"].shape[1]
+    n_exp = x.size
 
     norm = plt.Normalize(vmin=float(np.min(x)), vmax=float(np.max(x)))
     cmap = plt.get_cmap("viridis")
     colors = cmap(norm(x))
 
-    fig, axes = plt.subplots(2, 2, figsize=(13, 9.5), constrained_layout=True)
+    fig, ((ax_t, ax_h), (ax_dt, ax_dh)) = plt.subplots(2, 2, figsize=(13, 9.5),
+                                                       constrained_layout=True)
 
     # Top: a curve per exposure, coloured by time.
-    ax_t = axes[0, 0]
-    for i in range(n_exp):
-        ax_t.plot(prof["t_profile"][:, i], z_km, color=colors[i], alpha=0.7, lw=1)
-    ax_t.plot(prof["t_ref"], z_km, "k--", lw=1.6, alpha=0.8, label="Reference", zorder=6)
-    ax_t.set(xlim=(190, 300), yscale="log", ylim=(2, 70), xlabel="Temperature (K)",
-             ylabel="Altitude (km)", title="Temperature profiles")
-    ax_t.legend(fontsize="small", loc="upper right")
-    ax_t.grid(True, alpha=0.3, which="both")
-    ax_t.minorticks_on()
-
-    ax_h = axes[0, 1]
-    for i in range(n_exp):
-        ax_h.plot(prof["h2o_vmr"][:, i], z_km, color=colors[i], alpha=0.7, lw=1)
-    ax_h.plot(prof["vmr_ref_h2o"], z_km, "k--", lw=1.6, alpha=0.8, label="Reference", zorder=6)
-    ax_h.set(xscale="log", yscale="log", xlim=(8e-9, 1e0), ylim=(2, 70),
-             xlabel="H2O Volume Mixing Ratio", title="H2O VMR profiles")
-    ax_h.legend(fontsize="small", loc="upper right")
-    ax_h.grid(True, alpha=0.3, which="both")
-    ax_h.minorticks_on()
-
-    sm = plt.cm.ScalarMappable(cmap=cmap, norm=norm)
-    sm.set_array([])
-    fig.colorbar(sm, ax=[axes[0, 0], axes[0, 1]], pad=0.01, location="right").set_label(xlabel)
+    ax_t.set(xlim=(190, 300), xlabel="Temperature (K)", ylabel="Altitude (km)",
+             title="Temperature profiles")
+    ax_h.set(xscale="log", xlim=(8e-9, 1e0), xlabel="H2O Volume Mixing Ratio",
+             title="H2O VMR profiles")
+    for ax, profile, ref in ((ax_t, t_profile, t_ref),
+                             (ax_h, vmr_ref[:, None] * 10.0 ** h2o_dex, vmr_ref)):
+        for i in range(n_exp):
+            ax.plot(profile[:, i], z_km, color=colors[i], alpha=0.7, lw=1)
+        ax.plot(ref, z_km, "k--", lw=1.6, alpha=0.8, label="Reference", zorder=6)
+        ax.set(yscale="log", ylim=(2, 70))
+        ax.legend(fontsize="small", loc="upper right")
+        ax.grid(True, alpha=0.3, which="both")
+        ax.minorticks_on()
+    fig.colorbar(plt.cm.ScalarMappable(cmap=cmap, norm=norm), ax=[ax_t, ax_h], pad=0.01,
+                 location="right").set_label(xlabel)
 
     # Bottom: the departures from the reference, altitude against time.
     band = (z_km >= altitude_band_km[0]) & (z_km <= altitude_band_km[1])
     x_edges, z_edges = _cell_edges(x), _cell_edges(z_km[band])
-    tdev_pct = 100.0 * prof["t_dev"][band, :]
-    vmax_t = float(np.nanpercentile(np.abs(tdev_pct), 95)) or 1e-3
-    im_t = axes[1, 0].pcolormesh(x_edges, z_edges, tdev_pct, cmap="RdBu_r",
-                                 vmin=-vmax_t, vmax=vmax_t, shading="flat")
-    axes[1, 0].set(yscale="log", xlabel=xlabel, ylabel="Altitude (km)",
-                   title="Temperature deviation [%]")
-    fig.colorbar(im_t, ax=axes[1, 0], pad=0.01).set_label("ΔT / T_ref [%]")
-
-    hdex = prof["h2o_dex"][band, :]
-    vmax_h = float(np.nanpercentile(np.abs(hdex), 95)) or 1e-3
-    im_h = axes[1, 1].pcolormesh(x_edges, z_edges, hdex, cmap="RdBu_r",
-                                 vmin=-vmax_h, vmax=vmax_h, shading="flat")
-    axes[1, 1].set(yscale="log", xlabel=xlabel, title="H2O log10 VMR offset")
-    fig.colorbar(im_h, ax=axes[1, 1], pad=0.01).set_label("H2O dex")
+    for ax, values, title, label in (
+            (ax_dt, 100.0 * t_dev[band], "Temperature deviation [%]", "ΔT / T_ref [%]"),
+            (ax_dh, h2o_dex[band], "H2O log10 VMR offset", "H2O dex")):
+        vmax = float(np.nanpercentile(np.abs(values), 95)) or 1e-3
+        image = ax.pcolormesh(x_edges, z_edges, values, cmap="RdBu_r", vmin=-vmax, vmax=vmax,
+                              shading="flat")
+        ax.set(yscale="log", xlabel=xlabel, title=title)
+        fig.colorbar(image, ax=ax, pad=0.01).set_label(label)
+    ax_dt.set_ylabel("Altitude (km)")
 
     fig.suptitle(f"Time-series atmospheric profiles ({n_exp} exposures)", fontsize=12)
     fig.savefig(path)
     plt.close(fig)
-    logger.info("Saved time-series profiles → %s", path)
 
 
 def plot_timeseries_parameters(result: FitResult, path: str | os.PathLike) -> None:
@@ -221,12 +187,14 @@ def plot_timeseries_parameters(result: FitResult, path: str | os.PathLike) -> No
     """
     params, ctx, config = result.params, result.context, result.config
     x, xlabel = _time_axis(result)
-    prof = _timeseries_profiles(result)
-    active = prof["active"]
-
-    airmass = np.asarray(ctx.airmass).reshape(-1)
-    h2o_col = np.nanmean(10.0 ** prof["h2o_dex"][active, :], axis=0)  # (N,) ratio
-    t_col = 100.0 * np.nanmean(prof["t_dev"][active, :], axis=0)      # (N,) percent
+    t_dev, _, h2o_dex = _exposure_profiles(result)
+    # The layers the fitted profile modes move, those at 5 % or more of a basis's largest
+    # layer amplitude; the others stay near the reference and would dilute the means.
+    amp_t = np.linalg.norm(np.asarray(ctx.temp_basis), axis=1)
+    amp_h = np.linalg.norm(np.asarray(ctx.h2o_basis), axis=1)
+    active = (amp_t >= 0.05 * amp_t.max()) | (amp_h >= 0.05 * amp_h.max())
+    h2o_col = np.nanmean(10.0 ** h2o_dex[active], axis=0)      # (N,) ratio
+    t_col = 100.0 * np.nanmean(t_dev[active], axis=0)          # (N,) percent
 
     fig, axes = plt.subplots(1, 3, figsize=(15, 4), sharex=True, constrained_layout=True)
 
@@ -234,7 +202,7 @@ def plot_timeseries_parameters(result: FitResult, path: str | os.PathLike) -> No
     free = result.fit_config.free_species
     dry_sigma = {} if result.profile_info is None else result.profile_info.dry_sigma_dex
     for i, species in enumerate(s for s in result.fit_config.dry_species if s in free):
-        color = f"C{i % 10}"
+        color = f"C{i}"
         value = np.ravel(params.dry_vmr_scalars[species])
         per_exp = f"{DRY_PREFIX}{species}" in config.per_exposure
         rel = 10.0 ** value
@@ -258,7 +226,7 @@ def plot_timeseries_parameters(result: FitResult, path: str | os.PathLike) -> No
     # The airmass on a twin axis of the dry-species and H2O panels.
     for ax in axes[:2]:
         twin = ax.twinx()
-        twin.plot(x, airmass, color="0.5", ls=":", lw=1.2, alpha=0.8)
+        twin.plot(x, ctx.airmass, color="0.5", ls=":", lw=1.2, alpha=0.8)
         twin.set_ylabel("airmass", color="0.5", fontsize="small")
         twin.tick_params(axis="y", labelcolor="0.5", labelsize="small")
 
@@ -270,16 +238,13 @@ def plot_timeseries_parameters(result: FitResult, path: str | os.PathLike) -> No
         ax.minorticks_on()
         ax.set_xlabel(xlabel)
 
-    vsini = float(np.exp(np.asarray(params.ln_vsini)))
-    rv_sys = float(np.ravel(params.rv_systemic)[0])
     # R over the observed span of every order (and exposure), averaged.
     inside = np.abs(np.asarray(ctx.res_x)) <= 1.0
     mean_r = float(np.mean(np.asarray(resolving_power(params, ctx))[..., inside]))
-    fig.suptitle(f"Time-series parameters — shared: vsini={vsini:.2f} km/s, "
-                 f"systemic RV={rv_sys:.2f} km/s, mean R≈{mean_r:,.0f}", fontsize=12)
+    fig.suptitle(f"Time-series parameters — shared: vsini={np.exp(params.ln_vsini):.2f} km/s, "
+                 f"systemic RV={params.rv_systemic:.2f} km/s, mean R≈{mean_r:,.0f}", fontsize=12)
     fig.savefig(path)
     plt.close(fig)
-    logger.info("Saved time-series parameter timelines → %s", path)
 
 
 def plot_timeseries_diagnostics(result: FitResult, output_dir: str | os.PathLike, *,

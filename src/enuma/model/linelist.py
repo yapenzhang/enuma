@@ -5,6 +5,7 @@ A fit never imports this module: it reads the tables with :mod:`enuma.model.line
 import csv
 import hashlib
 import logging
+import os
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -53,8 +54,8 @@ _CORE_WIDTHS = 4.0
 _CORE_NODE = (1.0e5, 260.0)     # (Pa, K): the widest lines of a real atmosphere
 # The node at which a line merged into a stronger neighbour is left out of the table.
 _MERGE_NODE = (74989.42093324558, 275.0)
-#: Default prior σ of the corrections of a line: (ln strength, ln collisional width,
-#: line shift in km/s), per species as the ATM list carries no uncertainties; other species
+#: Default prior σ of the corrections of a line (ln strength, ln collisional width, line
+#: shift in km/s), per species as the ATM list carries no uncertainties; other species
 #: take (0.10, 0.10, 0.1). :func:`build_line_table` writes them into the line tables; the
 #: ``line_*`` fields of :class:`~enuma.priors.Priors` replace them in a fit.
 DEFAULT_PRIORS = {
@@ -65,7 +66,7 @@ DEFAULT_PRIORS = {
 
 # Units. The grid files hold wavelengths in m and cross sections in m²; day.atm holds
 # pressures in hPa and mixing ratios in ppmv.
-_M_PER_CM = 1e-2                # λ (m) = 1e-2 / ν (cm^-1)
+_M_PER_CM = 1e-2                # λ (m) = 1e-2 / ν (cm⁻¹)
 _M_PER_NM = 1e-9
 _M2_PER_CM2 = 1e-4
 _VMR_PER_PPMV = 1e-6
@@ -75,7 +76,7 @@ _VMR_PER_PPMV = 1e-6
 # The reference atmosphere
 # ---------------------------------------------------------------------------
 
-def _reference_atmosphere(species: str, *, z_ref_km: float = 2.0):
+def _reference_column(species: str, *, z_ref_km: float = 2.0):
     """``(mixing, column)`` of ``species`` in the mid-latitude reference atmosphere
     (``day.atm``).
 
@@ -85,7 +86,7 @@ def _reference_atmosphere(species: str, *, z_ref_km: float = 2.0):
     layers above ``z_ref_km``, looking at the zenith: what a line's peak optical depth is
     taken through.
     """
-    atm = read_atm(str(data_root() / "day.atm"))
+    atm = read_atm(data_root() / "day.atm")
     name = molecule_name(species)
     if name not in atm:
         raise ValueError(f"Species '{species}' is not in day.atm.")
@@ -105,6 +106,7 @@ def _reference_atmosphere(species: str, *, z_ref_km: float = 2.0):
 
 class _Isotopologue(NamedTuple):
     """An isotopologue of ``molparam.csv``."""
+
     species: str        # lower-case molecule name, as the opacity grid's file
     molecule: int       # HITRAN molecule number
     local_id: int       # isotopologue number within the molecule, as the line list writes it
@@ -144,7 +146,7 @@ class Lines(NamedTuple):
         return self.a / (4.0 * np.pi * C_CGS)
 
 
-def read_lines(par_path: str | Path, molecule: int, *,
+def read_lines(par_path: str | os.PathLike, molecule: int, *,
                nu_range: tuple[float, float] | None = None) -> dict[int, Lines]:
     """The transitions of HITRAN molecule number ``molecule`` in a 160-column ``.par`` file,
     within ``nu_range`` (cm⁻¹) if given.
@@ -224,11 +226,12 @@ def _line_list(species: str, input_dir: Path, par_file: str | None):
 
 class _NodeLines(NamedTuple):
     """The lines of one isotopologue at one (P, T) node of the opacity grid."""
-    nu: np.ndarray          # pressure-shifted centre (cm^-1)
+
+    nu: np.ndarray          # pressure-shifted centre (cm⁻¹)
     strength: np.ndarray    # after the cutoffs (0: dropped, or merged into a neighbour),
                             # before the wing normalisation
-    gamma_l: np.ndarray     # Lorentz half-width (cm^-1)
-    gamma_g: np.ndarray     # Doppler 1/e half-width (cm^-1)
+    gamma_l: np.ndarray     # Lorentz half-width (cm⁻¹)
+    gamma_g: np.ndarray     # Doppler 1/e half-width (cm⁻¹)
 
 
 def _line_strength(lines: Lines, nu: np.ndarray, temperature: float,
@@ -258,13 +261,13 @@ def _local_cutoff(strength: np.ndarray, nu: np.ndarray, nu_grid: np.ndarray) -> 
     first = np.append(first, bins.size)
     for k in np.flatnonzero(np.diff(first) >= 2):
         s = strength[first[k]:first[k + 1]]
-        order = np.argsort(s)
-        s_sorted = s[order]
+        by_strength = np.argsort(s)
+        s_sorted = s[by_strength]
         cumulative = np.cumsum(s_sorted)
         i = np.searchsorted(cumulative, cumulative[-1] * _LOCAL_CUTOFF)
         if i == 0:
             continue
-        s[order[-1]] += cumulative[i - 1]
+        s[by_strength[-1]] += cumulative[i - 1]
         s[s < s_sorted[i]] = 0.0
     return strength
 
@@ -309,7 +312,7 @@ def _cross_section(nu_grid: np.ndarray, lo: int, hi: int, node: _NodeLines) -> n
 # The grid recomputed from the line list
 # ---------------------------------------------------------------------------
 
-def check_opacity_grid(species: str, input_dir: str | Path,
+def check_opacity_grid(species: str, input_dir: str | os.PathLike,
                        windows_nm: Sequence[tuple[float, float]], *,
                        opacity_dir: str | None = None, par_file: str | None = None,
                        nodes: Sequence[tuple[int, int]] | None = None) -> list[dict]:
@@ -341,7 +344,7 @@ def check_opacity_grid(species: str, input_dir: str | Path,
         wave, p_nodes, t_nodes = f["wave"][:], f["P"][:], f["T"][:]       # m, Pa, K
     nu_grid = (_M_PER_CM / wave)[::-1]
     par, isos = _line_list(species, input_dir, par_file)
-    mixing, _ = _reference_atmosphere(species)
+    mixing, _ = _reference_column(species)
     if nodes is None:
         nodes = [(i, k) for i in range(p_nodes.size) for k in range(t_nodes.size)]
     results = []
@@ -421,7 +424,7 @@ def _sha256(path, *, limit: int = 1 << 26) -> str:
     return digest.hexdigest()
 
 
-def build_line_table(species: str, input_dir: str | Path, *, opacity_dir: str | None = None,
+def build_line_table(species: str, input_dir: str | os.PathLike, *, opacity_dir: str | None = None,
                      line_dir: str | None = None, par_file: str | None = None,
                      tau_min: float = 0.05, wave_range_nm: tuple[float, float] | None = None,
                      z_ref_km: float = 2.0, resolution: float = 1e5) -> Path:
@@ -462,7 +465,7 @@ def build_line_table(species: str, input_dir: str | Path, *, opacity_dir: str | 
     nu_grid = (_M_PER_CM / wave)[::-1]
     step = float(np.median(np.diff(np.log(wave))))        # the grid is uniform in ln λ
     par, isos = _line_list(species, input_dir, par_file)
-    mixing, column = _reference_atmosphere(species, z_ref_km=z_ref_km)
+    mixing, column = _reference_column(species, z_ref_km=z_ref_km)
     nu_range = None
     if wave_range_nm is not None:
         # The margin keeps every line that can merge with, or reach, a line in range.
@@ -512,9 +515,9 @@ def build_line_table(species: str, input_dir: str | Path, *, opacity_dir: str | 
     if not pieces:
         raise LookupError(f"no line of {species} reaches a peak optical depth of {tau_min}")
     # One table, by increasing wavelength.
-    order = np.argsort(-np.concatenate([p["nu"] for p in pieces]), kind="stable")
-    table = {key: np.concatenate([p[key] for p in pieces])[order] for key in pieces[0]}
-    n = order.size
+    by_wave = np.argsort(-np.concatenate([p["nu"] for p in pieces]), kind="stable")
+    table = {key: np.concatenate([p[key] for p in pieces])[by_wave] for key in pieces[0]}
+    n = by_wave.size
 
     priors = DEFAULT_PRIORS.get(species, (0.10, 0.10, 0.1))
     out = line_table_path(species, line_dir=line_dir)

@@ -1,5 +1,6 @@
 """The setup of the forward model: :func:`setup_model` turns the spectra and a
 :class:`~enuma.config.FitConfig` into the model's context and configuration."""
+
 import logging
 
 import jax
@@ -29,11 +30,8 @@ _ORDER_LEAD_NM = 1.0
 
 
 def _order_geometry(model_wave: np.ndarray, obs_wave: np.ndarray) -> tuple[int, dict]:
-    """``(order_size, fields)``: the extent of every order on the model grid, and the
-    per-order geometry of the context by field name (start index, pixel spacing and
-    wavelength offsets). Precomputed once so the jitted forward model carries no
-    searchsorted work.
-    """
+    """``(order_size, fields)``: the extent of every order on the model grid (samples), and
+    the per-order fields of :class:`~enuma.state.ModelContext` by name."""
     obs_len = obs_wave[:, -1] - obs_wave[:, 0]
     obs_center = (obs_wave[:, -1] + obs_wave[:, 0]) / 2.0
     model_dwave = np.interp(obs_center, model_wave[:-1], np.diff(model_wave))
@@ -70,15 +68,10 @@ def _order_geometry(model_wave: np.ndarray, obs_wave: np.ndarray) -> tuple[int, 
     obs_d_wave = np.concatenate([d, d[:, -1:]], axis=1)
 
     return order_size, dict(
-        order_start_idx=order_start_idx,    # (n_orders,) model-grid start of each chunk, int32
-        obs_wave_norm=obs_wave_norm,        # (n_orders, n_pix) [-1, 1] wave-shift coordinate
-        obs_d_wave=obs_d_wave,              # (n_orders, n_pix) exact per-pixel Δλ
-        model_wave_off=model_wave_off,      # (n_orders, order_size) model λ − ref
-        obs_wave_off=obs_wave_off,          # (n_orders, n_pix) obs λ − ref
-        res_x=(model_chunks - obs_mean) / obs_half,   # (n_orders, order_size)
-        res_disp=res_disp,                  # (n_orders, order_size) D on the chunk
-        res_ref=np.array([np.log(obs_wave).mean(), disp.mean()]),   # ln λ_ref, D_ref
-    )
+        order_start_idx=order_start_idx, obs_wave_norm=obs_wave_norm, obs_d_wave=obs_d_wave,
+        model_wave_off=model_wave_off, obs_wave_off=obs_wave_off,
+        res_x=(model_chunks - obs_mean) / obs_half, res_disp=res_disp,
+        res_ref=np.array([np.log(obs_wave).mean(), disp.mean()]))
 
 
 def _bspline_basis(x, knots, degree: int) -> np.ndarray:
@@ -112,9 +105,7 @@ def _load_lsf_kernel(path: str, model_dv_kms: float) -> np.ndarray:
     if raw.ndim != 2 or raw.shape[1] < 2:
         raise ValueError(f"LSF kernel file {path!r} must have two columns and multiple "
                          "rows (velocity[km/s], amplitude).")
-    v_kms, amp = raw[:, 0], raw[:, 1]
-    order = np.argsort(v_kms)
-    v_kms, amp = v_kms[order], amp[order]
+    v_kms, amp = raw[np.argsort(raw[:, 0]), :2].T
 
     half = max(int(np.ceil(np.max(np.abs(v_kms)) / float(model_dv_kms))), 1)
     offsets = np.arange(-half, half + 1) * float(model_dv_kms)   # odd, centred at 0
@@ -130,7 +121,7 @@ def _load_lsf_kernel(path: str, model_dv_kms: float) -> np.ndarray:
 def _per_exposure_sites(fit_config: FitConfig) -> frozenset[str]:
     """The sites with one value per exposure in a night: the continuum always; the T and
     H2O profiles, the dry-species columns, the resolution and the wavelength solution as
-    the ``*_per_exposure`` knobs of ``fit_config`` say."""
+    the ``*_per_exposure`` fields of ``fit_config`` say."""
     names = {"continuum_coeffs"}
     if fit_config.temperature_per_exposure:
         names.add("t_latent")
@@ -150,9 +141,9 @@ def setup_model(data: Spectra, fit_config: FitConfig, *, opacities: Opacities | 
     """The context and configuration of the forward model for ``data``, the spectra of one
     exposure or of a night (``data.n_exp``), as ``fit_config`` sets it up.
 
-    The reference atmosphere is that of the site, time and conditions of ``data.meta``, a
-    night's median ones. A night's per-exposure terms (airmass, barycentric RV,
-    line-of-sight winds) and the sites ``config.per_exposure`` names carry a leading
+    The reference atmosphere is that of the observatory, time and conditions of
+    ``data.meta``, a night's median ones. A night's per-exposure terms (airmass, barycentric
+    RV, line-of-sight winds) and the sites ``config.per_exposure`` names carry a leading
     ``(N,)`` axis. ``opacities`` are grids that several setups share
     (:func:`~enuma.model.opacity.load_opacities`); without them, the grids for
     ``data.wave`` are loaded. Everything is computed with NumPy and put on the device at
@@ -178,15 +169,15 @@ def setup_model(data: Spectra, fit_config: FitConfig, *, opacities: Opacities | 
 
     order_size, order_fields = _order_geometry(model_wave, obs_wave)
 
-    # The layer boundaries from the site up to z_top_km, packed by the power law near the
-    # surface, where most of the absorbing mass sits.
+    # The layer boundaries from the observatory up to z_top_km, packed by the power law near
+    # the surface, where most of the absorbing mass sits.
     z_surface = location.height.to_value("m") * _CM_PER_M
     z_top = fit_config.z_top_km * CM_PER_KM
     s = np.linspace(0.0, 1.0, fit_config.n_layers) ** fit_config.z_sampling_exponent
     z_boundaries = z_surface + s * (z_top - z_surface)
 
     # A night's reference atmosphere is that of its median time and conditions, with the
-    # GDAS column of that time and the site unless one is given.
+    # GDAS column of that time and the observatory unless one is given.
     median_meta = meta.median()
     gdas = None
     if fit_config.reference_profile_source == "gdas":

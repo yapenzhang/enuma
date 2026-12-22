@@ -1,5 +1,6 @@
 """NOAA GDAS analysis columns: the download from NOAA's public AWS bucket, the extraction
 of the site's column from the GRIB file, and the reading of the cached column."""
+
 import datetime as dt
 import logging
 import os
@@ -150,8 +151,8 @@ def _extract_gdas_column(grib_path: str, lat: float, lon: float):
         if not p:
             return None
         p, vals = np.concatenate(p), np.concatenate(vals)
-        order = np.argsort(p)[::-1]
-        return p[order], vals[order].astype(float)
+        descending = np.argsort(p)[::-1]
+        return p[descending], vals[descending].astype(float)
 
     fields = {name: read(name) for name in _GDAS_VARIABLES + ("r",)}
     humidity = "q" if fields["q"] is not None else "r"
@@ -210,6 +211,7 @@ def read_gdas_profile(path: str | os.PathLike) -> GdasColumn:
     vmr_h2o = (q / f_dry) * (M_DRY_AIR / M_H2O)
     vmr_o3 = (o3mr / f_dry) * (M_DRY_AIR / M_O3)
     u, v = columns.get("u"), columns.get("v")
-    order = np.argsort(z_km)
-    return GdasColumn(z_km[order], p[order], t[order], vmr_h2o[order], vmr_o3[order],
-                      None if u is None else u[order], None if v is None else v[order])
+    by_height = np.argsort(z_km)
+    return GdasColumn(z_km[by_height], p[by_height], t[by_height], vmr_h2o[by_height],
+                      vmr_o3[by_height], None if u is None else u[by_height],
+                      None if v is None else v[by_height])

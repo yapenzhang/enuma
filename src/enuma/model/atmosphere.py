@@ -7,7 +7,9 @@ site (:mod:`enuma.model.gdas`) can give T, P, H2O and O3 instead. H2O is then sc
 observation's integrated water vapour (IWV), or failing that to its relative humidity at
 the site.
 """
+
 import logging
+import os
 from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
@@ -79,26 +81,19 @@ _NOAA_GLOBAL_ANNUAL_MEANS = np.array([
 _NOAA_GASES = {"co2": (1, 368.5), "ch4": (2, 1773.0), "n2o": (3, 317.0)}
 
 
-def read_atm(filename: str) -> dict:
+def read_atm(filename: str | os.PathLike) -> dict:
     """The profiles of an RFM ``.atm`` file
     (http://eodg.atm.ox.ac.uk/RFM/sum/atmfil.html): ``"nlev"``, the number of levels, and
     each profile by its lower-case label, an ``(nlev,)`` array."""
     with open(filename) as f:
-        rec = "!"
-        while rec[0] == "!":
-            rec = f.readline()  # skip initial comments
-        nlev = int(rec.split()[0])
+        # The lines but the comments, by readline: "for line in f" reads ahead of np.fromfile.
+        lines = (line for line in iter(f.readline, "") if line[0] != "!")
+        nlev = int(next(lines, "").split()[0])
         atm = {"nlev": nlev}
-        rec = f.readline()
-        while rec[0:4].lower() != "*end":
-            if rec[0] == "!":
-                rec = f.readline()
-                continue
-            key = rec.split()[0][1:].lower()  # strip '*', lower-case
-            atm[key] = np.fromfile(f, sep=" ", count=nlev)
-            rec = f.readline()
-            if rec == "":
+        for line in lines:                          # "*TEM [K]", then its nlev values
+            if line[:4].lower() == "*end":
                 break
+            atm[line.split()[0][1:].lower()] = np.fromfile(f, sep=" ", count=nlev)
     return atm
 
 
@@ -117,7 +112,7 @@ def _read_mipas(model_name: str, species: Sequence[str]
         raise FileNotFoundError(
             f"Reference atmosphere '{model_name}.atm' not found at {path}. "
             f"Set ${DATA_ENV_VAR} to the data directory.")
-    atm = read_atm(str(path))
+    atm = read_atm(path)
     log_vmr = {}
     for name in species:
         molecule = molecule_name(name)

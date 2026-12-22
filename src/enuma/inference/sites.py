@@ -39,7 +39,7 @@ class Param:
     from the prior mean (:meth:`init`).
     """
 
-    #: The name: a field of :class:`~enuma.state.ModelParameters`, or ``dry_vmr_<species>``.
+    #: The name, a field of :class:`~enuma.state.ModelParameters` or ``dry_vmr_<species>``.
     name: str
     #: ``shape(ctx, config)``, the site's shape.
     shape: Callable[[ModelContext, ModelConfig], tuple[int, ...]]
@@ -114,9 +114,9 @@ _H2O_LATENT = Param(
     is_free=lambda fit_config: "h2o" in fit_config.free_species,
 )
 # The resolving power of every order (instrument.resolving_power): the instrument's model,
-# ln R = level + κ (D − D_ref) + b P₂(x), with the level ln(R₀ / R_UNIT), plus each order's
-# departure, a Legendre series across it. A custom LSF kernel is applied as measured: R does
-# not enter the model.
+# ln(R / R_UNIT) = level + κ (D − D_ref) + b P₂(x), with the level ln(R₀ / R_UNIT), plus each
+# order's departure, a Legendre series across it. A custom LSF kernel is applied as measured:
+# R does not enter the model.
 _RESOLUTION_LEVEL = Param(
     "resolution_level",
     shape=lambda ctx, config: config.lead("resolution_level"),
@@ -185,12 +185,11 @@ STELLAR_SITES = (_RV_SYSTEMIC.name, _LN_VSINI.name)
 LINE_STRENGTH, LINE_WIDTH, LINE_SHIFT = "line_log_strength", "line_log_width", "line_shift_kms"
 #: The sites of the line corrections, whose weighting functions are local to a line.
 LINE_SITES = (LINE_STRENGTH, LINE_WIDTH, LINE_SHIFT)
-_LINE_STRENGTH = _line_site(LINE_STRENGTH, "prior_strength",
-                            lambda fit_config: fit_config.fit_line_strengths)
-_LINE_WIDTH = _line_site(LINE_WIDTH, "prior_width",
-                         lambda fit_config: fit_config.fit_line_widths)
-_LINE_SHIFT = _line_site(LINE_SHIFT, "prior_shift",
-                         lambda fit_config: fit_config.fit_line_shifts)
+_LINE_PARAMS = (
+    _line_site(LINE_STRENGTH, "prior_strength", lambda fit_config: fit_config.fit_line_strengths),
+    _line_site(LINE_WIDTH, "prior_width", lambda fit_config: fit_config.fit_line_widths),
+    _line_site(LINE_SHIFT, "prior_shift", lambda fit_config: fit_config.fit_line_shifts),
+)
 
 
 def registry(dry_species: tuple[str, ...]) -> dict[str, Param]:
@@ -199,12 +198,12 @@ def registry(dry_species: tuple[str, ...]) -> dict[str, Param]:
     sites = (_T_LATENT, _H2O_LATENT, *(_dry_site(s) for s in dry_species),
              _RESOLUTION_LEVEL, _RESOLUTION_DISPERSION, _RESOLUTION_CURVATURE,
              _RESOLUTION, _LSF_GAMMA, _LSF_TOPHAT, _WAVE, _CONTINUUM,
-             _RV_SYSTEMIC, _LN_VSINI, _LINE_STRENGTH, _LINE_WIDTH, _LINE_SHIFT)
+             _RV_SYSTEMIC, _LN_VSINI, *_LINE_PARAMS)
     return {site.name: site for site in sites}
 
 
 #: The sites of shape (orders, coefficients) whose element (o, k) acts on order o alone.
-PER_ORDER_SITES = frozenset(name for name, site in registry(()).items() if site.per_order)
+PER_ORDER_SITES = tuple(name for name, site in registry(()).items() if site.per_order)
 
 
 def partition_sites(ctx: ModelContext, config: ModelConfig, fit_config: FitConfig

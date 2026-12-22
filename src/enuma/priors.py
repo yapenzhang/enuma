@@ -1,6 +1,7 @@
 """The priors of a fit's free parameters: the prior classes and :class:`Priors`, the
 ``priors`` of :class:`~enuma.config.FitConfig`. An argument left out of a prior keeps the
 default of its :class:`Priors` field: ``Normal(20.9)`` sets a mean and keeps the width."""
+
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, replace
@@ -26,9 +27,6 @@ GP_KERNEL_CHOICES = ("matern52", "matern32", "rbf", "rq")
 #: further out.
 POLYNOMIAL_N_SIGMA = 3.0
 
-#: A width: one value, or one per Legendre degree of a polynomial parameter.
-Sigma = float | tuple[float, ...]
-
 
 def _float(value, where: str, *, positive: bool = False) -> float | None:
     """``value`` as a finite float, positive if ``positive``; None stays None."""
@@ -42,18 +40,6 @@ def _float(value, where: str, *, positive: bool = False) -> float | None:
     return value
 
 
-def _sigma(sigma) -> Sigma | None:
-    """The σ of a :class:`Normal`: a float, or a tuple of floats when it gives one per
-    degree, each positive and finite; None stays None."""
-    if sigma is None:
-        return None
-    widths = tuple(float(s) for s in np.ravel(sigma))
-    if not widths or not all(math.isfinite(w) and w > 0 for w in widths):
-        raise ValueError("Normal.sigma must be positive and finite, or a non-empty sequence "
-                         f"of such widths; got {sigma!r}.")
-    return widths if np.ndim(sigma) > 0 else widths[0]
-
-
 @dataclass(frozen=True)
 class Normal:
     """A Normal prior ``N(mean, sigma²)``.
@@ -63,18 +49,24 @@ class Normal:
     repeating for the higher degrees; ``mean`` is then the constant term's, the others'
     being 0. An argument left out (None) keeps the default of its :class:`Priors` field.
     """
+
     #: Prior mean, the parameter's start, and its value when the fit holds it fixed.
     mean: float | None = None
-    #: Prior σ: one value, or one per Legendre degree for a polynomial parameter.
-    sigma: Sigma | None = None
+    #: Prior σ, one value or one per Legendre degree for a polynomial parameter.
+    sigma: float | tuple[float, ...] | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "mean", _float(self.mean, "Normal.mean"))
-        object.__setattr__(self, "sigma", _sigma(self.sigma))
+        if self.sigma is not None:
+            widths = tuple(float(s) for s in np.ravel(self.sigma))
+            if not widths or not all(math.isfinite(w) and w > 0 for w in widths):
+                raise ValueError("Normal.sigma must be positive and finite, or a non-empty "
+                                 f"sequence of such widths; got {self.sigma!r}.")
+            object.__setattr__(self, "sigma", widths if np.ndim(self.sigma) > 0 else widths[0])
 
     @property
     def loc(self) -> float:
-        """The mean of the Normal on the fitted coordinate: ``mean``."""
+        """The mean of the Normal on the fitted coordinate, ``mean``."""
         return self.mean
 
     def coefficients(self, n: int) -> tuple[np.ndarray, np.ndarray]:
@@ -99,6 +91,7 @@ class LogNormal:
     ``ln x ~ N(ln median, sigma²)``: ``x`` lies within a factor ``e^sigma`` of ``median``
     at 1σ. The fit steps in ``ln x``. An argument left out (None) keeps the default of its
     :class:`Priors` field."""
+
     #: Prior median, the parameter's start, and its value when the fit holds it fixed.
     median: float | None = None
     #: Prior σ of ``ln x``.
@@ -131,11 +124,12 @@ class GaussianProcess:
     atmospheric profile from its reference: the deviations of layers ``i`` and ``j``
     have covariance ``sigma² k(|z_i − z_j| / length_scale_km)``. An argument left out
     (None) keeps the default of its :class:`Priors` field."""
+
     #: Prior σ of the deviation in every layer, in the unit of its :class:`Priors` field.
     sigma: float | None = None
     #: Length scale (km) over which the deviations of the layers are correlated.
     length_scale_km: float | None = None
-    #: The kernel ``k``: ``"matern52"``, ``"matern32"``, ``"rbf"`` or ``"rq"`` (rational
+    #: The kernel ``k``, ``"matern52"``, ``"matern32"``, ``"rbf"`` or ``"rq"`` (rational
     #: quadratic).
     kernel: str | None = None
 
@@ -181,7 +175,8 @@ class TemplatePrior:
     correlation length ``length_scale_kms``, its amplitude following the reference's line
     depths. The evidence refines the amplitude and the length of every order from these
     starting values."""
-    #: The prior mean: ``"newera"`` (the template ``stellar_teff`` / ``stellar_logg`` /
+
+    #: The prior mean, ``"newera"`` (the template ``stellar_teff`` / ``stellar_logg`` /
     #: … select, rotated by the fitted vsini), ``"flat"``, or a path to a two-column text
     #: file of rest-frame wavelength (nm) and continuum-normalised flux.
     reference: str = "newera"
@@ -223,10 +218,10 @@ class _SpeciesMap(Mapping):
         return repr(self._items)
 
 
-#: The column-offset prior of a dry species that :attr:`Priors.dry_vmr` leaves out.
-DEFAULT_DRY_VMR = Normal(0.0, 0.05)
+# The column-offset prior of a dry species that Priors.dry_vmr leaves out.
+_DEFAULT_DRY_VMR = Normal(0.0, 0.05)
 
-#: A line-correction σ: one value for every line, ``{species: σ}``, or None for the
+#: A line-correction σ, one value for every line, ``{species: σ}``, or None for the
 #: line tables' own.
 LineSigma = float | Mapping | None
 
@@ -240,19 +235,19 @@ class Priors:
     (``Normal(20.9)``, ``GaussianProcess(sigma=3.0)``) keeps the default of its field."""
 
     # ---- Atmosphere ----
-    #: Deviation of the temperature profile from the reference, ``sigma`` in K: 1.5 K is
+    #: Deviation of the temperature profile from the reference, ``sigma`` in K; 1.5 K is
     #: about the temperature error of a GDAS analysis in the troposphere. The model
     #: perturbs T relatively, so ΔT/T has σ ``sigma / T_ref`` in each layer.
     temperature: GaussianProcess = GaussianProcess(sigma=1.5, length_scale_km=2.0,
                                                    kernel="matern52")
-    #: Deviation of the H2O profile from the reference, ``sigma`` in dex: 0.2 dex, a
+    #: Deviation of the H2O profile from the reference, ``sigma`` in dex; 0.2 dex, a
     #: factor 1.6, is about the humidity error of a GDAS analysis.
     h2o: GaussianProcess = GaussianProcess(sigma=0.2, length_scale_km=1.0,
                                            kernel="matern52")
     #: Column offset (dex) of each dry species, which scales its whole reference profile:
     #: a :class:`Normal` for every species, or a ``{species: Normal}`` mapping, whose
     #: unlisted species keep ``Normal(0.0, 0.05)``.
-    dry_vmr: Normal | Mapping = DEFAULT_DRY_VMR
+    dry_vmr: Normal | Mapping = _DEFAULT_DRY_VMR
 
     # ---- Instrument ----
     #: Resolving power R₀ of the instrument's model
@@ -266,7 +261,7 @@ class Priors:
     #: ``sigma`` gives each degree's width, the last repeating. The default lets an order's
     #: mean R, and its change across the order, differ from the model's by about 5 % at 1σ.
     resolution_scatter: Normal = Normal(0.0, (0.05, 0.05))
-    #: κ, the share of ln R that follows the pixel dispersion, R ∝ (λ / (dλ/dpix))^κ: 1 for
+    #: κ, the share of ln R that follows the pixel dispersion, R ∝ (λ / (dλ/dpix))^κ; 1 for
     #: an LSF of fixed width in pixels (the camera's and detector's blur), 0 for one of
     #: fixed resolving power (the slit image of an echelle); 0.5 ± 0.5 covers both. On a
     #: grid of equal steps of ln λ, κ does nothing.
@@ -285,7 +280,7 @@ class Priors:
     #: the profile only as its fourth power, so the default starts it at 2, a top hat about
     #: as wide as the Gaussian's FWHM, within a factor e.
     lsf_tophat_ratio: LogNormal = LogNormal(2.0, 1.0)
-    #: Wavelength-solution correction of each order, a shift in pixels: ``sigma`` gives
+    #: Wavelength-solution correction of each order, a shift in pixels; ``sigma`` gives
     #: the width of each Legendre degree (constant, linear, quadratic, …; the last repeats).
     wave_shift: Normal = Normal(0.0, (2.0, 0.5, 0.5))
     #: Weights of the B-spline continuum of each order, in normalised flux.
@@ -301,7 +296,7 @@ class Priors:
     stellar_template: TemplatePrior = TemplatePrior()
 
     # ---- Line corrections ----
-    #: σ of the line-strength corrections ln(S / S_list): one value for every line, a
+    #: σ of the line-strength corrections ln(S / S_list), one value for every line, a
     #: ``{species: sigma}`` mapping, or None. A species left out keeps the σ of its line
     #: table: 0.10 for H2O, CO2 and CH4, 0.05 for N2O, O3, CO and O2.
     line_strength: LineSigma = None
@@ -339,7 +334,7 @@ class Priors:
     def dry_vmr_for(self, species: str) -> Normal:
         """The prior of the column offset (dex) of the dry species ``species``."""
         if isinstance(self.dry_vmr, Mapping):
-            return self.dry_vmr.get(species, DEFAULT_DRY_VMR)
+            return self.dry_vmr.get(species, _DEFAULT_DRY_VMR)
         return self.dry_vmr
 
     def line_sigma_for(self, correction: str, species: str) -> float | None:

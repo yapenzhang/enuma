@@ -49,12 +49,12 @@ logger = logging.getLogger(__name__)
 
 
 def _line_singular_values(params: ModelParameters, ctx: ModelContext, config: ModelConfig,
-                          err: np.ndarray, mask: np.ndarray, names: tuple[str, ...], *,
-                          n_exp: int) -> dict[str, np.ndarray]:
-    """The singular value ``λ`` of every element of the line sites ``names`` at ``params``
-    (see the module docstring), for ``n_exp`` exposures like this one sharing the
-    corrections."""
-    tables = ctx.line_tables
+                          err: np.ndarray, mask: np.ndarray, names: tuple[str, ...]
+                          ) -> dict[str, np.ndarray]:
+    """The singular value ``λ`` of every element of the line sites ``names`` at one exposure's
+    ``params`` (see the module docstring); the exposures of a night, which share the
+    corrections, all count as this one."""
+    tables, n_exp = ctx.line_tables, max(config.n_exp, 1)
     prior = {LINE_STRENGTH: np.asarray(tables.prior_strength),
              LINE_WIDTH: np.asarray(tables.prior_width),
              LINE_SHIFT: np.asarray(tables.prior_shift)}
@@ -68,7 +68,7 @@ def _line_singular_values(params: ModelParameters, ctx: ModelContext, config: Mo
     lam = {}
     for name in names:
         info_k = info[span[name]]
-        if name == LINE_WIDTH and LINE_STRENGTH in names:
+        if name == LINE_WIDTH:
             # Take out what the line's own strength, retrieved with it, accounts for.
             own = np.asarray(tables.shape_rows)
             K_s, K_w = K[span[LINE_STRENGTH]], K[span[LINE_WIDTH]]
@@ -93,16 +93,16 @@ def select_lines(ctx: ModelContext, config: ModelConfig, err: np.ndarray, mask: 
     if tables is None:
         return ctx
     fixed, free = partition_sites(ctx, config, fit_config)
+    # FitConfig frees the widths and the shifts only with the strengths.
     names = tuple(name for name in LINE_SITES if name in free)
+    shape_sites = sum(name in free for name in (LINE_WIDTH, LINE_SHIFT))
     n_s, n_w = tables.prior_strength.shape[0], tables.prior_width.shape[0]
-    keep_s = np.full(n_s, LINE_STRENGTH in names)
-    keep_w = np.full(n_w, LINE_WIDTH in names or LINE_SHIFT in names)
-    shape_sites = sum(name in names for name in (LINE_WIDTH, LINE_SHIFT))
+    keep_s, keep_w = np.ones(n_s, bool), np.ones(n_w, bool)
     lam_min, cap = fit_config.line_min_singular_value, fit_config.line_max_parameters
-    if names and (lam_min is not None or keep_s.sum() + shape_sites * keep_w.sum() > cap):
+    if lam_min is not None or n_s + shape_sites * n_w > cap:
         p, c, e, m = middle_exposure(sites_to_params({**fixed, **free}), ctx, config, err, mask)
-        lam = _line_singular_values(p, c, config, e, m, names, n_exp=max(config.n_exp, 1))
-        lam_s = lam.get(LINE_STRENGTH, np.zeros(n_s))
+        lam = _line_singular_values(p, c, config, e, m, names)
+        lam_s = lam[LINE_STRENGTH]
         lam_w = np.maximum(lam.get(LINE_WIDTH, np.zeros(n_w)), lam.get(LINE_SHIFT, np.zeros(n_w)))
         # A line's width and shift only with its strength: they count as measured no better
         # than it, so the threshold drops them with it and the cap takes them after it.
@@ -114,8 +114,8 @@ def select_lines(ctx: ModelContext, config: ModelConfig, err: np.ndarray, mask: 
             # The best measured first, a line's width and shift counted together.
             score = np.concatenate([np.where(keep_s, lam_s, -1.0), np.where(keep_w, lam_w, -1.0)])
             cost = np.concatenate([np.ones(n_s, int), np.full(n_w, shape_sites)])
-            order = np.argsort(-score, kind="stable")
-            kept = order[(np.cumsum(cost[order]) <= cap) & (score[order] >= 0.0)]
+            best = np.argsort(-score, kind="stable")
+            kept = best[(np.cumsum(cost[best]) <= cap) & (score[best] >= 0.0)]
             chosen = np.zeros(n_s + n_w, bool)
             chosen[kept] = True
             keep_s, keep_w = chosen[:n_s], chosen[n_s:]
@@ -125,7 +125,7 @@ def select_lines(ctx: ModelContext, config: ModelConfig, err: np.ndarray, mask: 
         logger.info("Line corrections: %d of %d strengths (singular values %s) and %d of %d "
                     "widths/shifts (%s) fitted.", keep_s.sum(), n_s, strength_range,
                     keep_w.sum(), n_w, shape_range)
-    if not (keep_s.any() or keep_w.any()):
+    if not keep_s.any():
         logger.info("No line correction is measured: the lines stay as listed.")
         return ctx._replace(line_tables=None)
     if keep_s.all() and keep_w.all():
@@ -175,7 +175,7 @@ def line_table(result) -> dict[str, np.ndarray]:
                "shift_kms_sigma")
     if tables is None:
         return {name: np.zeros(0) for name in columns}
-    info = result.line_info if result.line_info is not None else line_posterior(result)
+    line_info = result.line_info if result.line_info is not None else line_posterior(result)
     species = np.asarray(sorted(result.context.opacity_grids))
     strength, shape = tables.lines, tables.shape_lines
     rows = np.unique(np.asarray(strength.row))
@@ -194,9 +194,9 @@ def line_table(result) -> dict[str, np.ndarray]:
                 out[name][at] = np.asarray(value)
 
     fill(strength, dict(log_strength=result.params.line_log_strength,
-                        log_strength_sigma=info.strength_sigma))
-    fill(shape, dict(log_width=result.params.line_log_width, log_width_sigma=info.width_sigma,
-                     shift_kms=result.params.line_shift_kms, shift_kms_sigma=info.shift_sigma))
+                        log_strength_sigma=line_info.strength_sigma))
+    fill(shape, dict(log_width=result.params.line_log_width, log_width_sigma=line_info.width_sigma,
+                     shift_kms=result.params.line_shift_kms, shift_kms_sigma=line_info.shift_sigma))
     out["wave_nm"] = NM_PER_CM / out["nu"]
-    order = np.argsort(out["wave_nm"])
-    return {name: value[order] for name, value in out.items()}
+    by_wave = np.argsort(out["wave_nm"])
+    return {name: value[by_wave] for name, value in out.items()}

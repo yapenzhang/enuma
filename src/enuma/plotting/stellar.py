@@ -56,7 +56,6 @@ def plot_stellar_template(result: FitResult, path: str | os.PathLike) -> None:
     fig.suptitle(f"Learned stellar template (RV = {template.rv_kms:.2f} km/s)", fontsize=12)
     fig.savefig(path)
     plt.close(fig)
-    logger.info("Saved stellar template → %s", path)
 
 
 def plot_static_residuals(result: FitResult, path: str | os.PathLike, *,
@@ -98,7 +97,6 @@ def plot_static_residuals(result: FitResult, path: str | os.PathLike, *,
     axes[-1].set_xlabel("Wavelength (nm)")
     fig.savefig(path)
     plt.close(fig)
-    logger.info("Saved static residuals → %s", path)
 
 
 def plot_stellar_history(result: FitResult, path: str | os.PathLike) -> None:
@@ -121,7 +119,7 @@ def plot_stellar_history(result: FitResult, path: str | os.PathLike) -> None:
     for night, columns in enumerate(history[0]["dry"]):
         for j, species in enumerate(columns):
             values = [10.0 ** np.mean(h["dry"][night][species]) for h in history]
-            axes[2].plot(rounds, values, "o", color=f"C{j % 10}",
+            axes[2].plot(rounds, values, "o", color=f"C{j}",
                          ls="-" if night == 0 else ":", label=f"{species} (night {night})")
     axes[2].set(xlabel="Star step", ylabel=r"Dry column $10^{\rm dex}$",
                 title="Dry-species columns")
@@ -130,7 +128,6 @@ def plot_stellar_history(result: FitResult, path: str | os.PathLike) -> None:
         ax.grid(True, alpha=0.3)
     fig.savefig(path)
     plt.close(fig)
-    logger.info("Saved stellar-template history → %s", path)
 
 
 def plot_stellar_diagnostics(result: FitResult, output_dir: str | os.PathLike, *,

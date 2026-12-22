@@ -1,5 +1,6 @@
 """The instrument's response: the line-spread function (LSF), the resolving power, the
 wavelength solution and the flux-conserving rebinning onto the detector pixels."""
+
 from functools import partial
 
 import jax
@@ -135,7 +136,7 @@ def legendre_polyval(coeffs, x):
 
 
 def resolving_power(params: ModelParameters, ctx: ModelContext) -> jnp.ndarray:
-    """The resolving power R on every order's model chunk, ``([N,] n_orders, order_size)``.
+    """The resolving power R on every order's model chunk, ``([N,] O, order_size)``.
 
     ``ln(R / R_UNIT) = level + κ (D − D_ref) + b P₂(x)`` plus the order's departure, the
     Legendre series ``params.resolution_coeffs`` in x: D is ``ln(λ / (dλ/dpix))`` of the
@@ -152,8 +153,8 @@ def resolving_power(params: ModelParameters, ctx: ModelContext) -> jnp.ndarray:
 
 def corrected_wave(params: ModelParameters, ctx: ModelContext) -> np.ndarray:
     """The wavelengths (nm) of the observed pixels under the fitted wavelength solution,
-    ``([N,] n_orders, n_pixels)``: each pixel moved by the shift polynomial
-    ``params.wave_coeffs`` (pixels) times its width. NumPy, on the host."""
+    ``([N,] O, P)``: each pixel moved by the shift polynomial ``params.wave_coeffs``
+    (pixels) times its width. NumPy, on the host."""
     shift_pix = legendre_polyval(np.asarray(params.wave_coeffs), np.asarray(ctx.obs_wave_norm))
     return np.asarray(ctx.obs_wave) + shift_pix * np.asarray(ctx.obs_d_wave)
 
@@ -161,29 +162,28 @@ def corrected_wave(params: ModelParameters, ctx: ModelContext) -> np.ndarray:
 def observe(params: ModelParameters, ctx: ModelContext, config: ModelConfig,
             transmission: jnp.ndarray) -> jnp.ndarray:
     """``transmission`` ``(n_model,)`` on the model grid as the instrument records it on the
-    detector pixels, ``(n_orders, n_pixels)``: every order convolved with the LSF, shifted
-    by the wavelength solution and rebinned onto the pixels, conserving flux."""
+    detector pixels, ``(O, P)``: every order convolved with the LSF, shifted by the
+    wavelength solution and rebinned onto the pixels, conserving flux."""
     # The shape of the LSF: the Voigt's γ over σ, or the top hat's width over σ.
     ln_ratio = (params.ln_lsf_tophat_ratio if config.lsf_profile == "tophat"
                 else params.ln_lsf_gamma_ratio)
     one_order = partial(_observe_order, transmission=transmission, config=config,
                         lsf_kernel=ctx.lsf_kernel, shape_ratio=jnp.exp(ln_ratio),
-                        dv_kms=ctx.model_dv_kms)
+                        model_dv_kms=ctx.model_dv_kms)
     return jax.vmap(one_order)(
         params.wave_coeffs, resolving_power(params, ctx), ctx.obs_d_wave, ctx.order_start_idx,
         ctx.obs_wave_norm, ctx.model_wave_off, ctx.obs_wave_off,
     )
 
 
-def _observe_order(wave_coeffs, resolution, pixel_dwave, start_idx, obs_wave_norm, m_off,
-                   obs_off, *, transmission, config, lsf_kernel, shape_ratio, dv_kms):
-    """One order of :func:`observe`, ``(n_pixels,)``: the order's chunk of
-    ``transmission`` convolved with the LSF of resolving power ``resolution``
+def _observe_order(wave_coeffs, resolution, obs_d_wave, order_start_idx, obs_wave_norm,
+                   model_wave_off, obs_wave_off, *, transmission, config, lsf_kernel,
+                   shape_ratio, model_dv_kms):
+    """One order of :func:`observe`, ``(P,)``, from its row of the context's fields: its
+    chunk of ``transmission`` convolved with the LSF of resolving power ``resolution``
     ``(order_size,)``, then averaged over each pixel, the pixels moved by the shift
-    polynomial ``wave_coeffs`` (pixels) times their widths ``pixel_dwave``. ``m_off`` and
-    ``obs_off`` are the wavelengths of the chunk and of the pixels minus the order's
-    reference."""
-    m_flux = jax.lax.dynamic_slice(transmission, (start_idx,), (config.order_size,))
+    polynomial ``wave_coeffs`` (pixels) times their widths ``obs_d_wave``."""
+    m_flux = jax.lax.dynamic_slice(transmission, (order_start_idx,), (config.order_size,))
 
     if config.lsf_profile == "custom":
         # The measured kernel, which the setup normalised and centred on the model grid,
@@ -191,23 +191,23 @@ def _observe_order(wave_coeffs, resolution, pixel_dwave, start_idx, obs_wave_nor
         pad = lsf_kernel.shape[0] // 2
         conv_flux = _convolve_valid(jnp.pad(m_flux, (pad, pad), mode="edge"), lsf_kernel)
     else:
-        # The model grid is uniform in ln λ, a step of dv_kms: the LSF's σ in samples.
-        sigma_pix = C_KMS / (FWHM_PER_SIGMA * dv_kms) / resolution
+        # The model grid is uniform in ln λ, a step of model_dv_kms: the LSF's σ in samples.
+        sigma_pix = C_KMS / (FWHM_PER_SIGMA * model_dv_kms) / resolution
         conv_flux = apply_variable_lsf(m_flux, sigma_pix, n_chunks=config.lsf_n_chunks,
                                        kernel_width=config.lsf_kernel_width,
                                        profile=config.lsf_profile, shape_ratio=shape_ratio)
 
     # Wave solution: shift the observed grid (in offset space) by the pixel polynomial.
-    obs_off_shifted = obs_off + legendre_polyval(wave_coeffs, obs_wave_norm) * pixel_dwave
+    shifted = obs_wave_off + legendre_polyval(wave_coeffs, obs_wave_norm) * obs_d_wave
 
     # Resample onto the observed grid conserving cumulative flux.
     edges = jnp.concatenate([
-        obs_off_shifted[:1] - 0.5 * (obs_off_shifted[1] - obs_off_shifted[0]),
-        0.5 * (obs_off_shifted[1:] + obs_off_shifted[:-1]),
-        obs_off_shifted[-1:] + 0.5 * (obs_off_shifted[-1] - obs_off_shifted[-2]),
+        shifted[:1] - 0.5 * (shifted[1] - shifted[0]),
+        0.5 * (shifted[1:] + shifted[:-1]),
+        shifted[-1:] + 0.5 * (shifted[-1] - shifted[-2]),
     ])
 
-    dm = jnp.diff(m_off)
+    dm = jnp.diff(model_wave_off)
     # The running integral is taken about the order's mean level, so it stays small
     # and differencing it at the edges keeps its precision. The level adds back
     # exactly, so no gradient flows through it.
@@ -219,8 +219,8 @@ def _observe_order(wave_coeffs, resolution, pixel_dwave, start_idx, obs_wave_nor
 
     # The integral at each edge: from the model sample below it, along the linear
     # interpolation of resid (one searchsorted over the shared edges).
-    k = jnp.clip(jnp.searchsorted(m_off, edges) - 1, 0, m_off.shape[0] - 2)
-    t = edges - m_off[k]
+    k = jnp.clip(jnp.searchsorted(model_wave_off, edges) - 1, 0, model_wave_off.shape[0] - 2)
+    t = edges - model_wave_off[k]
     slope = (resid[k + 1] - resid[k]) / dm[k]
     cum_edges = cum[k] + resid[k] * t + 0.5 * slope * t * t
     return level + jnp.diff(cum_edges) / jnp.diff(edges)

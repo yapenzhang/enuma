@@ -1,10 +1,11 @@
 """The PHOENIX-NewEra stellar template, fetched, cached and normalised at setup, and its
 rotational broadening and Doppler shift, differentiable, at run time."""
+
 import logging
-import pathlib
 import shutil
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 import h5py
 import jax
@@ -45,7 +46,7 @@ _ANGSTROM_PER_NM = 10.0
 _WAVE_PAD = 0.01
 
 
-def _download(url: str, dest: pathlib.Path) -> bool:
+def _download(url: str, dest: Path) -> bool:
     """Download ``url`` to ``dest``; False when the server has no such file (HTTP 404)."""
     req = urllib.request.Request(url, headers={"User-Agent": "enuma"})
     try:
@@ -75,10 +76,9 @@ def fetch_phoenix_spectrum(teff: float, logg: float, *, feh: float = 0.0, alpha:
         logger.info("Snapped stellar params to NewEra grid node: "
                     "Teff %.0f→%.0f, logg %.2f→%.2f, [M/H] %.2f→%.2f.",
                     teff, t, logg, g, feh, z)
-    filename = f"lte{t:0=5.0f}{-g:3.2f}"
-    filename += f"{z:0=+4.1f}" if z != 0.0 else "-" + f"{z:0=3.1f}"
+    filename = f"lte{t:05.0f}{-g:.2f}" + (f"{z:+.1f}" if z != 0.0 else "-0.0")
     if alpha != 0.0:
-        filename += ".alpha=" + f"{alpha:0=+3.1f}"
+        filename += f".alpha={alpha:+.1f}"
     filename += _NEWERA_SUFFIX
     dest = cache_root("phoenix-newera", cache_dir=cache_dir) / filename
 
@@ -119,7 +119,7 @@ def normalize_template(wave_nm: np.ndarray, flux: np.ndarray, *, bin_size: float
     """The flux over its continuum: the ``percentile`` of the flux in each of the segments
     about ``bin_size`` wide (in the unit of ``wave_nm``), interpolated linearly between the
     segments' centres; one percentile of all the flux when the segments would hold fewer
-    than four pixels."""
+    than four samples."""
     n = flux.shape[0]
     span = float(np.ptp(wave_nm))
     n_bins = max(1, int(round(span / bin_size)))
@@ -173,14 +173,14 @@ def _disk_moment_jvp(primals, tangents):
 
 
 def rotational_kernel(vsini_kms, dv_kms, *, half_width: int, epsilon: float) -> jnp.ndarray:
-    """Gray's (2005) rotational broadening kernel, normalised to unit sum, on the pixel
+    """Gray's (2005) rotational broadening kernel, normalised to unit sum, on the sample
     offsets ``k = −half_width … half_width`` (static) of a grid of step ``dv_kms`` (km/s).
 
     The rotation profile with linear limb darkening ``ε`` is, in ``u = Δv / vsini``,
     ``G(u) ∝ 2(1 − ε)√(1 − u²) + (πε/2)(1 − u²)`` for ``|u| < 1``, 0 beyond. Tap
     ``k`` is ``G`` integrated over the linear-interpolation hat of offset ``k``, ∝
     ``M(u_{k+1}) − 2 M(u_k) + M(u_{k−1})`` with ``u_k = k dv / vsini`` and ``M`` the second
-    antiderivative of ``G``: the kernel convolves the template, linear between pixels, with
+    antiderivative of ``G``: the kernel convolves the template, linear between samples, with
     ``G`` exactly, and its taps are twice continuously differentiable in vsini, where
     samples of ``G`` would switch on with an infinite slope. The hat adds a variance of
     ``dv²/6``, which a fitted vsini takes up. ``half_width`` must reach ``vsini / dv``.

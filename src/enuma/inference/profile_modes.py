@@ -1,13 +1,13 @@
 """Profile modes: the directions of the T and H2O profiles that a spectrum measures.
 
-In the notation of :mod:`enuma.inference.information`, for a profile ``k`` with every other
-free element retrieved jointly, ``K̃ = S_y^-½ K_k S_a,k^½ = U Λ Vᵀ``. In prior-whitened
-coordinates, ``x_p = S_a^½ z``, the spectrum measures the component of ``z`` along ``v_i``
-``λ_i²`` times as precisely as the prior knows it: its retrieval variance is
-``1 / (1 + λ_i²)``. The fit retrieves each profile on its modes with
-``λ_i ≥ profile_min_singular_value``, ``x_p = S_a^½ V_k w`` with ``w ~ N(0, I)``
-(:func:`select_profile_modes`); the other components stay at the a priori, so that a
-profile cannot drift where the spectrum carries no information.
+In the notation of :mod:`enuma.inference.information`, a profile ``k`` retrieved jointly
+with every other free element ``r`` has ``K̃ = S_y^-½ K_k S_a,k^½ = U Λ Vᵀ``, with
+``S_y = S_ε + K_r S_a,r K_rᵀ``. In prior-whitened coordinates, ``x_p = S_a^½ z``, the
+spectrum measures the component of ``z`` along ``v_i`` ``λ_i²`` times as precisely as the
+prior knows it: its retrieval variance is ``1 / (1 + λ_i²)``. The fit retrieves each profile
+on its modes with ``λ_i ≥ profile_min_singular_value``, ``x_p = S_a^½ V_k w`` with
+``w ~ N(0, I)`` (:func:`select_profile_modes`); the other components stay at the a priori,
+so that a profile cannot drift where the spectrum carries no information.
 """
 
 import logging
@@ -136,15 +136,10 @@ def profile_posterior(result, *, information: Information | None = None) -> Prof
     computed.
     """
     ctx, free = result.context, result.free_sites
-    dry = [name for name in free if name.startswith(DRY_PREFIX)]
+    dry = [name.removeprefix(DRY_PREFIX) for name in free if name.startswith(DRY_PREFIX)]
     info = information
     if info is None and (dry or any(site in free for _, site, _ in PROFILES)):
         info = best_fit_information(result)
-    dry_sigma, dry_sigma_prior = {}, {}
-    for name in dry:
-        species = name.removeprefix(DRY_PREFIX)
-        dry_sigma[species] = float(info.posterior_sigma(name)[0])
-        dry_sigma_prior[species] = float(np.diag(info.Sa_sqrt)[info.spans[name]][0])
     t_ref = np.asarray(ctx.t_ref_centers)
     fields = {}
     for _, site, prefix in PROFILES:
@@ -152,9 +147,9 @@ def profile_posterior(result, *, information: Information | None = None) -> Prof
         # K_kᵀ S_y⁻¹ K_k, none for a pinned profile.
         KtSyK = info.marginal(site) if site in free else np.zeros(Sa_sqrt.shape)
         lam, V = _prewhitened_svd(KtSyK, Sa_sqrt)
-        Shat_sqrt = Sa_sqrt @ V / np.sqrt(1.0 + lam ** 2)
-        Shat = Shat_sqrt @ Shat_sqrt.T
         lam2 = lam ** 2
+        Shat_sqrt = Sa_sqrt @ V / np.sqrt(1.0 + lam2)
+        Shat = Shat_sqrt @ Shat_sqrt.T
         # T deviates relatively, ΔT/T, so its σ times T_ref are in K; H2O deviates in dex.
         unit, to_unit = ("k", t_ref) if prefix == "temp" else ("dex", 1.0)
         fields.update({
@@ -165,5 +160,7 @@ def profile_posterior(result, *, information: Information | None = None) -> Prof
             f"{prefix}_dofs": float(np.sum(lam2 / (1.0 + lam2))),
             f"{prefix}_modes": np.shape(getattr(ctx, f"{prefix}_basis"))[1] if site in free else 0,
         })
-    return ProfileInfo(z_km=np.asarray(ctx.z_centers) / CM_PER_KM, **fields,
-                       dry_sigma_dex=dry_sigma, dry_sigma_prior_dex=dry_sigma_prior)
+    return ProfileInfo(
+        z_km=np.asarray(ctx.z_centers) / CM_PER_KM, **fields,
+        dry_sigma_dex={s: float(info.posterior_sigma(f"{DRY_PREFIX}{s}")[0]) for s in dry},
+        dry_sigma_prior_dex={s: result.config.priors.dry_vmr_for(s).sigma for s in dry})

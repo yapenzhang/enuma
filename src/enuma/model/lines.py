@@ -8,6 +8,7 @@ lines whose width and shift are corrected too (the shape lines) are computed in 
 layer instead. The formulas of the grids are written here once, for NumPy (the tables)
 and JAX (the fit).
 """
+
 from collections.abc import Sequence
 from pathlib import Path
 from typing import NamedTuple
@@ -16,7 +17,6 @@ import h5py
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax import device_put
 
 from enuma._paths import data_root
 from enuma.backend import MATMUL_PRECISION
@@ -37,9 +37,9 @@ __all__ = [
 
 # Conventions of the pyROX run that made the opacity grids.
 T_REF = 296.0                   # K, reference temperature of the listed strengths
-WING_CUTOFF = 25.0              # cm^-1 from the line centre
+WING_CUTOFF = 25.0              # cm⁻¹ from the line centre
 
-_WING_CHUNK = 128               # far wings are evaluated in chunks of this many wave channels
+_WING_CHUNK = 128               # far wings are evaluated in chunks of this many samples
 # A line's far wing reaches to where a strength correction of _WING_CORRECTION, seen at
 # airmass _WING_AIRMASS, changes its optical depth by less than _WING_FLOOR.
 _WING_CORRECTION = 0.3
@@ -80,7 +80,7 @@ def mixing_ratio(reference: tuple[np.ndarray, np.ndarray], pressure) -> np.ndarr
 
 
 def _voigt_parameters(lines, p_atm, t, x, *, scale=1.0):
-    """``(centre, γ_L, γ_G)``, each ``(n, m)``: the Voigt parameters of the n ``lines`` at m
+    """``(nu_center, γ_L, γ_G)``, each ``(n, m)``: the Voigt parameters of the n ``lines`` at m
     points of pressure ``p_atm`` (atm) and temperature ``t`` (K), the species at mixing
     ratio ``x`` ``(n, m)``, the collisional width scaled by ``scale``."""
     sqrt = jnp.sqrt if isinstance(t, jax.Array) else np.sqrt
@@ -91,11 +91,11 @@ def _voigt_parameters(lines, p_atm, t, x, *, scale=1.0):
             lines.doppler[:, None] * sqrt(t))
 
 
-def _voigt(nu, centre, gamma_l, gamma_g, strength):
+def _voigt(nu, nu_center, gamma_l, gamma_g, strength):
     """``(amplitude, H)``: lines of ``strength`` (its part beyond the cut-off restored) are
     the Voigt profiles ``amplitude[..., None] * H`` over ``nu`` ``(..., W)`` (cm² per
     molecule); the other arguments, and ``amplitude``, are ``(...)``."""
-    x = (nu - centre[..., None]) / gamma_g[..., None]
+    x = (nu - nu_center[..., None]) / gamma_g[..., None]
     return strength / (gamma_g * np.sqrt(np.pi)), hjert(x, (gamma_l / gamma_g)[..., None])
 
 
@@ -127,7 +127,7 @@ class CorrectedLines(NamedTuple):
     sw: jnp.ndarray
     #: ``(n,)`` peak optical depth through the reference column.
     tau_peak: jnp.ndarray
-    #: ``(n, 3)`` prior σ of the corrections: ln strength, ln width, shift (km/s).
+    #: ``(n, 3)`` prior σ of the corrections ln strength, ln width and shift (km/s).
     prior: jnp.ndarray
     #: ``(n,)`` model-grid sample at the line centre.
     center: jnp.ndarray
@@ -156,29 +156,29 @@ class CorrectedLines(NamedTuple):
 
     @property
     def window(self) -> np.ndarray:
-        """``(n, 2)``: the wave channels ``[start, stop)`` that each line changes, its
-        core and far wings."""
+        """``(n, 2)`` model-grid samples ``[start, stop)`` that each line changes, its core
+        and far wings."""
         center, extent = np.asarray(self.center), np.asarray(self.extent)
         return np.stack([center - extent, center + extent + 1], axis=1)
 
 
 class CoreWindows(NamedTuple):
-    """The cores of lines that share one window width: which lines, the wave channels of
-    each core, and the lines' cross sections there at every node as the grids hold them
-    (none for the shape lines, whose cores are computed in every layer)."""
+    """The cores of lines that share one window width: which lines, the samples of each
+    core, and the lines' cross sections there at every node as the grids hold them (none
+    for the shape lines, whose cores are computed in every layer)."""
 
     #: ``(n,)`` rows of ``LineTables.lines``.
     rows: jnp.ndarray
-    #: ``(n, W)`` wave channels, the line centre in the middle.
+    #: ``(n, W)`` model-grid samples, the line centre in the middle.
     channels: jnp.ndarray
     #: ``(n, n_PT, W)`` float32 cross sections (cm²), or None.
     cross_section: jnp.ndarray | None = None
 
 
 class WingChunks(NamedTuple):
-    """The far wings of lines, each cut into chunks of consecutive wave channels from the
-    edge of the line's core outward (a line's outermost chunk can reach past its extent or
-    off the grid, and adds nothing there).
+    """The far wings of lines, each cut into chunks of consecutive samples from the edge
+    of the line's core outward (a line's outermost chunk can reach past its extent or off
+    the grid, and adds nothing there).
 
     Beyond its core, ``d`` cm⁻¹ from its centre, a line is
     ``A/(π d²) + (3/2 B − C)/(π d⁴)``: the Voigt profile to second order in the widths over
@@ -189,7 +189,7 @@ class WingChunks(NamedTuple):
 
     #: ``(m,)`` the line of each chunk, its row of ``LineTables.lines``.
     rows: jnp.ndarray
-    #: ``(m,)`` the chunk's first wave channel on the model grid (negative: off it).
+    #: ``(m,)`` the chunk's first sample on the model grid (negative when off it).
     start: jnp.ndarray
 
 
@@ -304,10 +304,10 @@ def _read_line_tables(species: Sequence[str], model_wave: np.ndarray, tau_min: f
 
 
 @jax.jit
-def _core_cross_sections(nu_window, centre, gamma_l, gamma_g, strength):
+def _core_cross_sections(nu_window, nu_center, gamma_l, gamma_g, strength):
     """``(n, n_PT, W)`` float32: the cross sections (cm²) of n lines at every (P, T) node
     over their windows ``nu_window`` ``(n, W)`` (cm⁻¹)."""
-    amplitude, profile = _voigt(nu_window[:, None, :], centre, gamma_l, gamma_g, strength)
+    amplitude, profile = _voigt(nu_window[:, None, :], nu_center, gamma_l, gamma_g, strength)
     return (amplitude[..., None] * profile).astype(jnp.float32)
 
 
@@ -369,11 +369,11 @@ def load_line_tables(species: Sequence[str], model_wave: np.ndarray, p_layers: n
         mixing[s_index] = mixing_ratio(ref, pressure)
 
     # Every line at every node: its Voigt parameters and its far-wing terms.
-    centre, gamma_l, gamma_g = _voigt_parameters(lines, p / ATM, t,
-                                                 mixing[lines.species, :p.size])
+    nu_center, gamma_l, gamma_g = _voigt_parameters(lines, p / ATM, t,
+                                                    mixing[lines.species, :p.size])
     restored = lines.strength * wing_normalisation(gamma_l)
     lines = lines._replace(wing=np.stack(
-        _wing_terms(restored, gamma_l, gamma_g, centre - lines.nu[:, None]), axis=1))
+        _wing_terms(restored, gamma_l, gamma_g, nu_center - lines.nu[:, None]), axis=1))
 
     def cores(rows, *, cross_sections=True):
         """The core windows of the lines ``rows``, one entry per window width, with the
@@ -382,13 +382,14 @@ def load_line_tables(species: Sequence[str], model_wave: np.ndarray, p_layers: n
         for h in np.unique(half[rows]):
             r = rows[half[rows] == h]
             channels = lines.center[r, None] + np.arange(-h, h + 1)
-            sigma = (_core_cross_sections(nu_grid[channels], centre[r], gamma_l[r], gamma_g[r],
-                                          restored[r]) if cross_sections else None)
-            out.append(CoreWindows(r, channels.astype(np.int32), sigma))
+            cross_section = (_core_cross_sections(nu_grid[channels], nu_center[r], gamma_l[r],
+                                                  gamma_g[r], restored[r])
+                             if cross_sections else None)
+            out.append(CoreWindows(r, channels.astype(np.int32), cross_section))
         return tuple(out)
 
     def wings(rows):
-        """The far wings of the lines ``rows``: the channels beyond their core out to their
+        """The far wings of the lines ``rows``: the samples beyond their core out to their
         extent, on the grid, in chunks of ``_WING_CHUNK`` from the core outward."""
         rows = rows[extent[rows] > half[rows]]
         c, h, e = lines.center[rows], half[rows], extent[rows]
@@ -406,7 +407,7 @@ def load_line_tables(species: Sequence[str], model_wave: np.ndarray, p_layers: n
         return WingChunks(line[run].astype(np.int32), first.astype(np.int32))
 
     every = np.arange(lines.nu.size)
-    return device_put(LineTables(
+    return jax.device_put(LineTables(
         lines=lines, shape_rows=shape_rows, cores=cores(every), wings=wings(every),
         shape_cores=cores(shape_rows, cross_sections=False), shape_wings=wings(shape_rows),
         self_mixing=mixing[:, p.size:]))
@@ -436,7 +437,7 @@ def subset_lines(tables: LineTables, keep_strength: np.ndarray, keep_shape: np.n
         """The ``parts`` that hold a line."""
         return tuple(part for part in parts if part.rows.size)
 
-    return device_put(tables._replace(
+    return jax.device_put(tables._replace(
         lines=tables.lines.take(kept), shape_rows=new[shape],
         cores=nonempty(select(part, kept) for part in tables.cores),
         wings=select(tables.wings, kept),
@@ -472,15 +473,15 @@ def line_optical_depth(tables: LineTables, nu_grid: jnp.ndarray, log_strength: j
     n_grid = nu_grid.shape[0]
     node_columns = weighted_cols[lines.species]               # (n, n_PT)
 
-    def add_far_wing(tau, chunks, centre, c1, c2):
-        """``tau`` plus ``c1/d² + c2/d⁴`` over the channels of ``chunks`` within their line's
-        extent and on the grid, ``d`` from ``centre`` and the coefficients those of each
+    def add_far_wing(tau, chunks, nu_center, c1, c2):
+        """``tau`` plus ``c1/d² + c2/d⁴`` over the samples of ``chunks`` within their line's
+        extent and on the grid, ``d`` from ``nu_center`` and the coefficients those of each
         chunk's line."""
         r = chunks.rows
         channel = chunks.start[:, None] + jnp.arange(_WING_CHUNK)         # (m, _WING_CHUNK)
         valid = ((jnp.abs(channel - lines.center[r][:, None]) <= lines.extent[r][:, None])
                  & (channel >= 0) & (channel < n_grid))
-        d = nu_grid[jnp.clip(channel, 0, n_grid - 1)] - centre[r][:, None]
+        d = nu_grid[jnp.clip(channel, 0, n_grid - 1)] - nu_center[r][:, None]
         near = valid & (jnp.abs(d) <= WING_CUTOFF)
         d2 = jnp.where(near, d * d, 1.0)
         wing = jnp.where(near, (c1[r][:, None] + c2[r][:, None] / d2) / d2, 0.0)
@@ -499,9 +500,9 @@ def line_optical_depth(tables: LineTables, nu_grid: jnp.ndarray, log_strength: j
     c = jnp.expm1(log_strength).at[tables.shape_rows].set(-1.0)
     tau = jnp.zeros(n_grid, nu_grid.dtype)
     for cores in tables.cores:
-        sigma = cores.cross_section
-        core = jnp.einsum("np,npw->nw", node_columns[cores.rows].astype(sigma.dtype), sigma,
-                          precision=MATMUL_PRECISION).astype(nu_grid.dtype)
+        cross_section = cores.cross_section
+        core = jnp.einsum("np,npw->nw", node_columns[cores.rows].astype(cross_section.dtype),
+                          cross_section, precision=MATMUL_PRECISION).astype(nu_grid.dtype)
         tau = tau.at[cores.channels].add(c[cores.rows][:, None] * core)
     A, B, C, D = jnp.einsum("np,nkp->kn", node_columns, lines.wing, precision=MATMUL_PRECISION)
     tau = add_far_wing(tau, tables.wings, lines.nu + D / jnp.maximum(A, 1e-300),
@@ -514,10 +515,10 @@ def line_optical_depth(tables: LineTables, nu_grid: jnp.ndarray, log_strength: j
     on_lines = jnp.zeros(lines.nu.shape[0], nu_grid.dtype)
     scale = jnp.exp(log_strength)
     width = jnp.exp(on_lines.at[tables.shape_rows].set(log_width))
-    shifts = lines.nu * on_lines.at[tables.shape_rows].set(shift_kms) / C_KMS   # cm^-1, red
+    shifts = lines.nu * on_lines.at[tables.shape_rows].set(shift_kms) / C_KMS   # cm⁻¹, red
     p = p_centers / BA_PER_PA                                               # Pa
     x = tables.self_mixing[lines.species]
-    centre, gamma_0, gamma_g = _voigt_parameters(lines, p / ATM, t_centers, x)   # (n, L)
+    nu_center, gamma_0, gamma_g = _voigt_parameters(lines, p / ATM, t_centers, x)   # (n, L)
     _, gamma_l, _ = _voigt_parameters(lines, p / ATM, t_centers, x, scale=width[:, None])
     # A line's strength in a layer comes from the four nodes about it: linear in log P,
     # and ln S linear in 1/T, as the Boltzmann factor is.
@@ -535,7 +536,7 @@ def line_optical_depth(tables: LineTables, nu_grid: jnp.ndarray, log_strength: j
     for cores in tables.shape_cores:
         r = cores.rows
         amplitude, profile = _voigt(nu_grid[cores.channels][:, None, :],
-                                    centre[r] - shifts[r][:, None], gamma_l[r], gamma_g[r],
+                                    nu_center[r] - shifts[r][:, None], gamma_l[r], gamma_g[r],
                                     column[r] * wing_normalisation(gamma_l[r]))
         own = jnp.einsum("nl,nlw->nw", amplitude, profile,
                          precision=MATMUL_PRECISION)                        # over the layers
@@ -543,7 +544,7 @@ def line_optical_depth(tables: LineTables, nu_grid: jnp.ndarray, log_strength: j
 
     # Their far wings: the sums over the layers, the width scaling γ_L whole.
     A, B, C, D = (term.sum(axis=1) for term in _wing_terms(
-        column * wing_normalisation(gamma_0), gamma_0, gamma_g, centre - lines.nu[:, None]))
+        column * wing_normalisation(gamma_0), gamma_0, gamma_g, nu_center - lines.nu[:, None]))
     tau = add_far_wing(tau, tables.shape_wings, lines.nu + D / jnp.maximum(A, 1e-300) - shifts,
                        scale * width * A / jnp.pi,
                        scale * (1.5 * width * B - width ** 3 * C) / jnp.pi)

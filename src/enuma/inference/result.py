@@ -2,10 +2,10 @@
 pixels the likelihood uses, saving and loading a best fit, and the telluric transmission of
 a fit at other airmasses."""
 
-import dataclasses
 import logging
 import os
 import pickle
+from dataclasses import replace
 from typing import NamedTuple
 
 import jax
@@ -62,7 +62,7 @@ class FitResult(NamedTuple):
     config: ModelConfig
     #: The fit configuration.
     fit_config: FitConfig
-    #: The noise σ of every pixel in ``S_ε``: ``data.err``, with the NewEra template's error
+    #: The noise σ of every pixel in ``S_ε``, ``data.err`` with the NewEra template's error
     #: added in quadrature when the fit adds it (``FitConfig.stellar_template_error``).
     obs_err: np.ndarray
     #: Traces ``{site: trace}`` of the free sites at the start and after every iteration;
@@ -123,8 +123,8 @@ class FitResult(NamedTuple):
         over the pixels the likelihood used, with their noise ``obs_err``, over the pixels
         minus the free parameters."""
         model = np.asarray(model_flux(self.params, self.context, self.config))
-        mask = np.asarray(self.obs_mask, bool)
-        resid = (self.data.flux[mask] - model[mask]) / np.asarray(self.obs_err)[mask]
+        mask = self.obs_mask
+        resid = (self.data.flux[mask] - model[mask]) / self.obs_err[mask]
         chi2 = float(resid @ resid)
         n_pix = int(mask.sum())
         sites = self.sites
@@ -194,11 +194,11 @@ def load_model_params(path: str | os.PathLike, data: Spectra) -> FitResult:
         raise ValueError(f"data are not the spectra fitted in {path}: their flux is "
                          f"{data.flux.shape}, not {saved['mask'].shape}. Load them as for "
                          "the fit, from the same file with the same wave_range.")
-    data = dataclasses.replace(data, mask=saved["mask"])
+    data = replace(data, mask=saved["mask"])
     fit_config = saved["fit_config"]
 
     # Without the star: the saved template replaces the one setup would load.
-    context, _ = setup_model(data, dataclasses.replace(fit_config, stellar_enabled=False))
+    context, _ = setup_model(data, replace(fit_config, stellar_enabled=False))
     # The lines the fit corrected, of those the line tables hold; none when it corrected
     # none.
     tables = None
@@ -237,9 +237,8 @@ def save_best_fit_spectrum(result: FitResult, path: str | os.PathLike, *,
         model = model_flux(params, ctx, config)
     if telluric is None:
         telluric = telluric_flux(params, ctx, config)
-    np.savez(path, wave=corrected_wave(params, ctx),
-             flux=result.data.flux, model=np.asarray(model),
-             telluric=np.asarray(telluric), mask=np.asarray(result.obs_mask, bool))
+    np.savez(path, wave=corrected_wave(params, ctx), flux=result.data.flux, model=model,
+             telluric=telluric, mask=result.obs_mask)
 
 
 def save_fit(result: FitResult, output_dir: str | os.PathLike, *, suffix: str = "") -> None:

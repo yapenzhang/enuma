@@ -11,7 +11,7 @@ import numpy as np
 from enuma._paths import output_paths
 from enuma.constants import CM_PER_KM
 from enuma.inference.result import FitResult
-from enuma.model.forward import continuum_flux, forward_model, profile_deviations, telluric_only
+from enuma.model.forward import continuum_flux, model_flux, profile_deviations, telluric_flux
 from enuma.model.instrument import corrected_wave, legendre_polyval, resolving_power
 
 __all__ = [
@@ -53,13 +53,13 @@ def plot_spectrum(result: FitResult, path: str | os.PathLike, *,
     The flux panels show the observed flux, the best-fit model, the telluric transmission
     and the continuum; the residual panels show observed − model on the pixels the
     likelihood used, with the RMS of each order. ``model`` and ``telluric`` are the
-    best-fit model and telluric transmission (:func:`~enuma.model.forward.forward_model`,
-    :func:`~enuma.model.forward.telluric_only`) when already computed.
+    best-fit model and telluric transmission (:func:`~enuma.model.forward.model_flux`,
+    :func:`~enuma.model.forward.telluric_flux`) when already computed.
     """
     params, ctx, config = result.params, result.context, result.config
-    model = np.asarray(model if model is not None else forward_model(params, ctx, config))
+    model = np.asarray(model if model is not None else model_flux(params, ctx, config))
     telluric = np.asarray(telluric if telluric is not None
-                          else telluric_only(params, ctx, config))
+                          else telluric_flux(params, ctx, config))
     wave = corrected_wave(params, ctx)
     continuum = np.asarray(continuum_flux(params, ctx))
     obs, mask = result.data.flux, result.obs_mask
@@ -67,11 +67,8 @@ def plot_spectrum(result: FitResult, path: str | os.PathLike, *,
     n_orders = obs.shape[0]
     n_cols = 3
     n_rows = math.ceil(n_orders / n_cols)
-    fig, axes = plt.subplots(
-        nrows=n_rows * 2, ncols=1, figsize=(14, max(3.0, 3.0 * n_rows)),
-        gridspec_kw={"height_ratios": [1, 1] * n_rows}, sharex=False, constrained_layout=True)
-    for row in range(n_rows):
-        fx, rx = axes[row * 2], axes[row * 2 + 1]
+    fig, axes = plt.subplots(n_rows * 2, 1, figsize=(14, 3.0 * n_rows), constrained_layout=True)
+    for row, (fx, rx) in enumerate(axes.reshape(n_rows, 2)):
         rx.sharex(fx)
         orders = range(row * n_cols, min(n_orders, row * n_cols + n_cols))
         for i in orders:
@@ -122,35 +119,31 @@ def plot_profiles(result: FitResult, path: str | os.PathLike) -> None:
     z_km = np.asarray(ctx.z_centers) / CM_PER_KM
     _, t_fit, h2o_dex = profile_deviations(params, ctx)
 
-    fig = plt.figure(figsize=(10, 5))
-    gs = fig.add_gridspec(1, 2, width_ratios=[1, 1])
+    fig, (ax_vmr, ax_t) = plt.subplots(1, 2, figsize=(10, 5))
+    ax_t.sharey(ax_vmr)
 
     # VMR: H2O with its offset (dex) per layer, the dry species with their scalar offset.
-    ax_vmr = fig.add_subplot(gs[0, 0])
     curves = [("h2o", h2o_dex)] if "h2o" in ctx.vmr_ref_centers else []
     curves += list(params.dry_vmr_scalars.items())
     free = result.fit_config.free_species
     curves = [(species, dex) for species, dex in curves if species in free]
     dry_sigma = {} if profile_info is None else profile_info.dry_sigma_dex
     for i, (species, dex) in enumerate(curves):
-        color = f"C{i % 10}"
-        vmr_ref = ctx.vmr_ref_centers[species]
+        color = f"C{i}"
+        ref = np.asarray(ctx.vmr_ref_centers[species])
+        fit = ref * 10.0 ** np.asarray(dex)
         label = species
         if species in dry_sigma:
             # The column relative to the reference, 10^δ, as a change in percent ± σ.
             ratio = 10.0 ** float(np.ravel(dex)[0])
             label = (f"{species} {100.0 * (ratio - 1.0):+.2f} ± "
                      f"{100.0 * np.log(10.0) * ratio * dry_sigma[species]:.2f}%")
-            fit = np.asarray(vmr_ref) * ratio
             ax_vmr.fill_betweenx(z_km, fit * 10 ** -dry_sigma[species],
                                  fit * 10 ** dry_sigma[species], color=color, alpha=0.35,
                                  linewidth=0)
-        ax_vmr.plot(np.asarray(vmr_ref * (10 ** dex)), z_km, color=color, linestyle="-",
-                    linewidth=1, label=label)
-        ax_vmr.plot(np.asarray(vmr_ref), z_km, color=color, linestyle="--", alpha=0.6)
+        ax_vmr.plot(fit, z_km, color=color, linestyle="-", linewidth=1, label=label)
+        ax_vmr.plot(ref, z_km, color=color, linestyle="--", alpha=0.6)
         if species == "h2o" and profile_info is not None:
-            ref = np.asarray(vmr_ref)
-            fit = ref * 10 ** np.asarray(dex)
             prior, post = profile_info.h2o_sigma_prior_dex, profile_info.h2o_sigma_dex
             ax_vmr.fill_betweenx(z_km, ref * 10 ** -prior, ref * 10 ** prior, color=color,
                                  alpha=0.12, linewidth=0)
@@ -166,7 +159,6 @@ def plot_profiles(result: FitResult, path: str | os.PathLike) -> None:
 
     # Temperature.
     t_ref, t_fit = np.asarray(ctx.t_ref_centers), np.asarray(t_fit)
-    ax_t = fig.add_subplot(gs[0, 1], sharey=ax_vmr)
     ax_t.plot(t_fit, z_km, color="k", linestyle="-", linewidth=1, label="Fitted")
     ax_t.plot(t_ref, z_km, color="k", linestyle="--", linewidth=1, alpha=0.6, label="Initial")
     if profile_info is not None:
@@ -224,7 +216,6 @@ def plot_instrument_diagnostics(result: FitResult, path: str | os.PathLike) -> N
     else:
         sm = plt.cm.ScalarMappable(cmap=plt.cm.viridis,
                                    norm=plt.Normalize(vmin=0, vmax=n_orders - 1))
-        sm.set_array([])
         fig.colorbar(sm, ax=[ax1, ax2], pad=0.02).set_label("Order index")
 
     ax2.set_xlabel("Pixel Number")
@@ -254,8 +245,7 @@ def plot_param_convergence(result: FitResult, path: str | os.PathLike) -> None:
     for ax, name in zip(axes.flat, names):
         trace = np.asarray(history[name])
         flat = trace.reshape(trace.shape[0], -1)
-        for j in range(flat.shape[1]):
-            ax.plot(np.arange(flat.shape[0]), flat[:, j], lw=0.7, alpha=0.7, marker=".", ms=3)
+        ax.plot(flat, lw=0.7, alpha=0.7, marker=".", ms=3)
         ax.set_title(f"{name}  (n={flat.shape[1]})", fontsize=9)
         ax.set_xlabel("iteration")
         ax.grid(True, alpha=0.3)
@@ -308,3 +298,4 @@ def plot_spectrum_diagnostics(result: FitResult, output_dir: str | os.PathLike, 
         plot_instrument_diagnostics(result, path("fit_instrument.png"))
         plot_loss_history(result, path("fit_loss_history.png"))
         plot_param_convergence(result, path("fit_param_convergence.png"))
+    logger.info("Saved single-exposure diagnostics → %s", output_dir)

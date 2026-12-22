@@ -1,27 +1,23 @@
 """The linearisation of the forward model about a fit: the columns of its Jacobian ``K``,
 the information ``Kᵀ S_ε⁻¹ K`` and the marginal information of each site.
 
-The notation is that of Rodgers (2000), *Inverse Methods for Atmospheric Sounding:
-Theory and Practice*, linearised about a parameter point::
+The notation is that of Rodgers (2000), as in ``docs/method.rst``; the names in the code are
+in parentheses::
 
-    x      state vector: every free element of the fit, the per-layer T and H2O
-           deviations x_p first, then the other free parameters x_b (dry-species
-           column offsets, LSF, wavelength solution, continuum, stellar RV, ln vsini)
-    S_a    a priori covariance: the GP priors on x_p
-           (:meth:`enuma.priors.GaussianProcess.cholesky`), diagonal on x_b
-    y      the observed spectrum, S_ε its noise covariance (diagonal, err²)
-    F(x)   the forward model, K = ∂F/∂x its weighting functions (Jacobian)
-    Ŝ      retrieval covariance (Kᵀ S_ε⁻¹ K + S_a⁻¹)⁻¹
+    x      state vector: the free sites in order, each flattened, the per-layer T and H2O
+           deviations x_p first, then the others x_b
+    S_a    a priori covariance: the GP priors on x_p, diagonal on x_b (Sa_sqrt is S_a^½; any
+           square root gives the same λ_i and modes)
+    S_ε    noise covariance, diagonal (err²)
+    K      weighting functions ∂F/∂x of the forward model F (KtSeK is Kᵀ S_ε⁻¹ K)
+    Ŝ      retrieval covariance (Kᵀ S_ε⁻¹ K + S_a⁻¹)⁻¹ (Shat)
     A      averaging kernel Ŝ Kᵀ S_ε⁻¹ K
-    K̃      pre-whitened weighting functions S_ε^-½ K S_a^½ = U Λ Vᵀ
-    λ_i    singular values of K̃
+    K̃      pre-whitened weighting functions S_ε^-½ K S_a^½ = U Λ Vᵀ, with the singular
+           values λ_i (lam)
     d_s    degrees of freedom for signal (DOFS), tr A = Σ λ_i² / (1 + λ_i²)
-
-In the code ``KtSeK`` is ``Kᵀ S_ε⁻¹ K``, ``Sa_sqrt`` is ``S_a^½`` (for a profile the
-Cholesky factor ``*_prior_chol``; any square root gives the same ``λ_i`` and modes),
-``Shat`` is ``Ŝ`` and ``lam`` is ``λ``.
 """
 
+import math
 from collections.abc import Callable
 from functools import partial
 from typing import NamedTuple
@@ -62,7 +58,7 @@ __all__ = [
     "best_fit_information",
 ]
 
-#: The T and H2O profiles, in the order of ``x_p``: ``(label, site, prefix)``, the prefix
+#: The T and H2O profiles as ``(label, site, prefix)``, in the order of ``x_p``; the prefix is
 #: that of the context's ``<prefix>_basis`` and ``<prefix>_prior_chol``.
 PROFILES = (("T", "t_latent", "temp"), ("H2O", "h2o_latent", "h2o"))
 # Columns of K pushed through the linearised model at once.
@@ -98,7 +94,7 @@ class Information(NamedTuple):
     names: tuple[str, ...]
     #: Each site's elements, a mask over ``x``.
     spans: dict[str, np.ndarray]
-    #: ``(m, m)`` ``S_a^½``: the GP factors on ``x_p``, the prior σ on ``x_b``.
+    #: ``(m, m)`` ``S_a^½``, the GP factors on ``x_p`` and the prior σ on ``x_b``.
     Sa_sqrt: np.ndarray
     #: ``(m,)`` whether a night shares the element (else it has one per exposure).
     shared: np.ndarray
@@ -173,7 +169,7 @@ def _weighting_functions(x, tangents, held, ctx, config, names, shapes):
     """``F(x)`` and its derivatives along the rows of ``tangents``, each shaped like the
     model: ``x`` holds the ``names`` sites, flattened, the other sites at their values in
     ``held``. Compiled once per setup and reused for every exposure."""
-    edges = np.cumsum([0] + [int(np.prod(s, dtype=int)) for s in shapes])
+    edges = np.cumsum([0] + [math.prod(s) for s in shapes])
 
     def forward(x):
         vals = [x[a:b].reshape(s) for a, b, s in zip(edges[:-1], edges[1:], shapes)]
@@ -311,9 +307,9 @@ def information_matrix(params: ModelParameters, ctx: ModelContext, config: Model
     if fx is None:                                  # only the continuum and the lines are free
         fx = np.asarray(forward_model(params, ctx, config))
     if "continuum_coeffs" in names:
-        basis = np.asarray(ctx.cont_bspline_matrix)                           # (pixels, K)
+        basis = np.asarray(ctx.cont_bspline_matrix)                      # (P, continuum_n_nodes)
         X = fx / (np.asarray(sites["continuum_coeffs"]) @ basis.T)
-        columns["continuum_coeffs"] = X[None] * basis.T[:, None, :]           # (K, orders, pixels)
+        columns["continuum_coeffs"] = X[None] * basis.T[:, None, :]      # (continuum_n_nodes, O, P)
 
     use = np.asarray(mask, bool)
     sigma_e = np.asarray(err)[use]                                            # √diag S_ε
@@ -321,39 +317,36 @@ def information_matrix(params: ModelParameters, ctx: ModelContext, config: Model
     k_w = {name: c.reshape(len(c), -1)[:, use.ravel()] / sigma_e for name, c in columns.items()}
     edges = np.cumsum([0] + [int(np.size(sites[name])) for name in names])
     span = {name: np.arange(a, b) for name, a, b in zip(names, edges[:-1], edges[1:])}
-    # The sites that act on every order (g, G), and those that act per order.
+    # The sites that act on every order, those that act per order and the line corrections:
+    # of each group, its elements' places in x (at_*) and its columns, as rows (K_*).
     every = [name for name in names if name not in PER_ORDER_SITES and name not in lines]
     local = [name for name in names if name in PER_ORDER_SITES]
-    g = np.concatenate([span[name] for name in every] + [np.zeros(0, int)])
-    G = np.concatenate([k_w[name] for name in every] + [np.zeros((0, sigma_e.size))])
+    at_every = np.concatenate([span[name] for name in every] + [np.zeros(0, int)])
+    K_every = np.concatenate([k_w[name] for name in every] + [np.zeros((0, sigma_e.size))])
     KtSeK = np.zeros((edges[-1], edges[-1]))
-    KtSeK[np.ix_(g, g)] = G @ G.T
+    KtSeK[np.ix_(at_every, at_every)] = K_every @ K_every.T
     order = np.nonzero(use)[0]
-    # Every order's pixels, the elements of the per-order sites that act on it, and
-    # their columns there.
     per_order = []
     for o in range(use.shape[0] if local else 0):
-        rows = np.flatnonzero(order == o)
-        cols = np.concatenate([span[name].reshape(use.shape[0], -1)[o] for name in local])
-        L = np.concatenate([k_w[name][:, rows] for name in local])            # order o's columns
-        per_order.append((rows, cols, L))
-        KtSeK[np.ix_(cols, cols)] = L @ L.T
-        KtSeK[np.ix_(cols, g)] = L @ G[:, rows].T
-        KtSeK[np.ix_(g, cols)] = KtSeK[np.ix_(cols, g)].T
+        pixels = np.flatnonzero(order == o)
+        at_o = np.concatenate([span[name].reshape(use.shape[0], -1)[o] for name in local])
+        K_o = np.concatenate([k_w[name][:, pixels] for name in local])
+        per_order.append((pixels, at_o, K_o))
+        KtSeK[np.ix_(at_o, at_o)] = K_o @ K_o.T
+        KtSeK[np.ix_(at_o, at_every)] = K_o @ K_every[:, pixels].T
+        KtSeK[np.ix_(at_every, at_o)] = KtSeK[np.ix_(at_o, at_every)].T
     if lines:
-        # The line corrections: sparse columns, against themselves, the sites that act
-        # on every order, and each order's own.
-        K_l = line_columns(params_k, ctx_k, config, lines)
-        K_l = (K_l.tocsc()[:, np.flatnonzero(use.ravel())] @ sparse.diags(1.0 / sigma_e)).tocsr()
+        K_lines = line_columns(params_k, ctx_k, config, lines)               # sparse
+        K_lines = (K_lines.tocsc()[:, np.flatnonzero(use.ravel())]
+                   @ sparse.diags(1.0 / sigma_e)).tocsr()
         at_lines = np.concatenate([span[name] for name in lines])
-        KtSeK[np.ix_(at_lines, at_lines)] = (K_l @ K_l.T).toarray()
-        KtSeK[np.ix_(at_lines, g)] = K_l @ G.T
-        KtSeK[np.ix_(g, at_lines)] = KtSeK[np.ix_(at_lines, g)].T
-        if per_order:
-            by_order = K_l.tocsc()
-            for rows, cols, L in per_order:
-                KtSeK[np.ix_(at_lines, cols)] = by_order[:, rows] @ L.T
-                KtSeK[np.ix_(cols, at_lines)] = KtSeK[np.ix_(at_lines, cols)].T
+        KtSeK[np.ix_(at_lines, at_lines)] = (K_lines @ K_lines.T).toarray()
+        KtSeK[np.ix_(at_lines, at_every)] = K_lines @ K_every.T
+        KtSeK[np.ix_(at_every, at_lines)] = KtSeK[np.ix_(at_lines, at_every)].T
+        by_pixel = K_lines.tocsc()
+        for pixels, at_o, K_o in per_order:
+            KtSeK[np.ix_(at_lines, at_o)] = by_pixel[:, pixels] @ K_o.T
+            KtSeK[np.ix_(at_o, at_lines)] = KtSeK[np.ix_(at_lines, at_o)].T
     return KtSeK
 
 
@@ -381,9 +374,10 @@ def gauss_newton_blocks(params: ModelParameters, ctx: ModelContext, config: Mode
     that the matrices of a night's exposures need not all be held at once.
     """
     sites = params_to_sites(params)
-    own = [bool(config.lead(name)) for name in names]   # whether it has one value per exposure
-    size = [int(np.size(sites[name])) // (config.n_exp if o else 1) for name, o in zip(names, own)]
-    start = np.cumsum([0] + [n * (config.n_exp if o else 1) for n, o in zip(size, own)])
+    edges = np.cumsum([0] + [int(np.size(sites[name])) for name in names])
+    # Each site's places in the vector, a row per exposure where it has one value per exposure.
+    places = {name: np.arange(a, b).reshape(config.lead(name) + (-1,))
+              for name, a, b in zip(names, edges[:-1], edges[1:])}
     if config.n_exp:
         exposure_data = [(p, c, err[i], mask[i])
                          for i, (p, c) in enumerate(exposures(params, ctx, config))]
@@ -391,8 +385,7 @@ def gauss_newton_blocks(params: ModelParameters, ctx: ModelContext, config: Mode
         exposure_data = [(params, ctx, err, mask)]
     blocks = []
     for i, (p, c, e, m) in enumerate(exposure_data):
-        index = np.concatenate([a + (i * n if o else 0) + np.arange(n)
-                                for a, n, o in zip(start[:-1], size, own)])
+        index = np.concatenate([at[i] if config.lead(name) else at for name, at in places.items()])
         blocks.append((index, partial(information_matrix, p, c, config, e, m, names,
                                       layers=False)))
     return blocks

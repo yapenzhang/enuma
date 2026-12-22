@@ -1,7 +1,9 @@
-"""Figures of fits: ``spectrum`` for a single exposure (with the instrument, loss and
-convergence figures every fit shares), ``timeseries`` for a night and ``stellar`` for the
-learned stellar template. :meth:`~enuma.inference.result.FitResult.plot` writes those of a
-fit."""
+"""The figures of a fit (:meth:`~enuma.inference.result.FitResult.plot` writes them), by module:
+
+- ``spectrum``: a single exposure, and the instrument, loss and convergence of any fit;
+- ``timeseries``: a night;
+- ``stellar``: the learned stellar template.
+"""
 
 from enuma.plotting.spectrum import (
     STYLE,

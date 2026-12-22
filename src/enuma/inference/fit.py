@@ -2,12 +2,12 @@
 fit and the checks after a fit; and the entry points :func:`fit_spectrum`,
 :func:`fit_timeseries` and :func:`fit_nights`."""
 
-import dataclasses
 import itertools
 import logging
 import os
 import time
 from collections.abc import Sequence
+from dataclasses import replace
 from functools import partial
 from typing import NamedTuple
 
@@ -23,14 +23,14 @@ from enuma.inference.lines import line_posterior, select_lines
 from enuma.inference.optimizer import optimize
 from enuma.inference.profile_modes import profile_posterior, select_profile_modes
 from enuma.inference.result import FitResult, MultiNightResult, likelihood_mask, save_fit
-from enuma.inference.sites import LINE_SITES, PER_ORDER_SITES, partition_sites, registry
+from enuma.inference.sites import PER_ORDER_SITES, partition_sites, registry
 from enuma.inference.stellar import TemplateSolver, mask_order_overlaps
 from enuma.model.forward import model_flux
 from enuma.model.opacity import Opacities, load_opacities
 from enuma.model.setup import setup_model
 from enuma.observation import Spectra, prepare_spectra
 from enuma.priors import POLYNOMIAL_N_SIGMA, LogNormal, Normal
-from enuma.state import DRY_PREFIX, ModelConfig, ModelContext, sites_to_params
+from enuma.state import ModelConfig, ModelContext, sites_to_params
 
 __all__ = [
     "FitProblem",
@@ -74,14 +74,14 @@ def _solve_continuum(sites: dict[str, jnp.ndarray], ctx: ModelContext, config: M
     shape = np.shape(sites["continuum_coeffs"])
     params = sites_to_params({**sites, "continuum_coeffs": jnp.ones(shape)})
     model = model_flux(params, ctx, config)
-    basis = np.asarray(ctx.cont_bspline_matrix)       # (P, K)
+    basis = np.asarray(ctx.cont_bspline_matrix)       # (P, continuum_n_nodes)
     model = np.asarray(model).reshape(-1, basis.shape[0])
     mask = np.asarray(obs_mask, bool).reshape(model.shape)
     flux = np.where(mask, np.asarray(obs_flux).reshape(model.shape), 0.0)
     weight = np.where(mask, 1.0 / np.asarray(obs_err).reshape(model.shape) ** 2, 0.0)
-    mean, sd = registry(())["continuum_coeffs"].normal(ctx, config)
-    prec = np.broadcast_to(sd ** -2, shape).reshape(model.shape[0], -1)
-    mean = np.broadcast_to(mean, shape).reshape(prec.shape)
+    loc, scale = registry(())["continuum_coeffs"].normal(ctx, config)
+    prec = np.broadcast_to(scale ** -2, shape).reshape(model.shape[0], -1)
+    mean = np.broadcast_to(loc, shape).reshape(prec.shape)
     out = np.empty(prec.shape)
     for r in range(model.shape[0]):
         design = model[r][:, None] * basis
@@ -106,8 +106,7 @@ def _template_noise(ctx: ModelContext, config: ModelConfig, fit_config: FitConfi
     t_start = time.perf_counter()
     ctx = ctx._replace(line_tables=None)
     fixed, init = partition_sites(ctx, config, fit_config)
-    sites = {**fixed, **init,
-             **{k: v for k, v in (pinned or {}).items() if k not in LINE_SITES}}
+    sites = {**fixed, **init, **(pinned or {})}
     if "continuum_coeffs" in init:
         sites["continuum_coeffs"] = _solve_continuum(sites, ctx, config, obs_flux, obs_err,
                                                      obs_mask)
@@ -205,7 +204,7 @@ class FitProblem(NamedTuple):
         if template_rv is not None:
             # The RV pinned at template_rv, vsini at 0 (no rotation), as the stellar
             # sites, not free here, sit at their prior means.
-            priors = dataclasses.replace(
+            priors = replace(
                 config.priors, rv=Normal(float(template_rv), config.priors.rv.sigma),
                 vsini=LogNormal(0.0, config.priors.vsini.sigma))
             config = config._replace(stellar_enabled=True, stellar_rot_half_width=0,
@@ -243,8 +242,8 @@ class FitProblem(NamedTuple):
 
         opt_sites, losses, param_history = optimize(
             misfit, x_0=self.init_values,
-            x_a={name: x_a for name, (x_a, _) in prior.items()},
-            Sa_inv={name: sd ** -2.0 for name, (_, sd) in prior.items()},
+            x_a={name: loc for name, (loc, _) in prior.items()},
+            Sa_inv={name: scale ** -2.0 for name, (_, scale) in prior.items()},
             KtSeK=KtSeK, max_iterations=self.fit_config.max_iterations,
             tolerance=self.fit_config.convergence_tol)
         return FitResult(
@@ -298,9 +297,8 @@ def _fit_windowed(data: Spectra, fit_config: FitConfig) -> FitResult:
                                     if name not in PER_ORDER_SITES})
     if rest.init_values:
         fitted = rest.solve().sites
-        for name in PER_ORDER_SITES:
-            if name in rest.init_values:
-                sites[name] = sites[name].at[..., rest_idx, :].set(fitted[name])
+        for name in rest.init_values:               # the per-order sites: the others are pinned
+            sites[name] = sites[name].at[..., rest_idx, :].set(fitted[name])
 
     obs_err = np.empty(data.err.shape)
     obs_err[..., order_idx, :] = stage1.obs_err
@@ -465,14 +463,11 @@ def fit_timeseries(data: Spectra, fit_config: FitConfig, *,
             raise ValueError("fit_timeseries fits N exposures, flux (N, O, P); got "
                              f"{data.flux.shape}. Fit one exposure with fit_spectrum.")
         airmass = data.meta.airmass
-        sharing = ["per-exposure" if flag else "shared"
-                   for flag in (fit_config.dry_vmr_per_exposure,
-                                fit_config.temperature_per_exposure,
-                                fit_config.h2o_per_exposure)]
-        logger.info("%d exposures, airmass %.2f–%.2f, per_exposure_dry=%s, "
-                    "per_exposure_temperature=%s, per_exposure_h2o=%s, stellar=%s",
-                    data.n_exp, float(np.min(airmass)), float(np.max(airmass)), *sharing,
-                    fit_config.stellar_enabled)
+        logger.info("%d exposures, airmass %.2f–%.2f, dry_vmr_per_exposure=%s, "
+                    "temperature_per_exposure=%s, h2o_per_exposure=%s, stellar_enabled=%s",
+                    data.n_exp, float(np.min(airmass)), float(np.max(airmass)),
+                    fit_config.dry_vmr_per_exposure, fit_config.temperature_per_exposure,
+                    fit_config.h2o_per_exposure, fit_config.stellar_enabled)
         result = _fit(data, fit_config)
     if output_dir is not None:
         save_fit(result, output_dir, suffix=suffix)
@@ -486,12 +481,12 @@ def _rest_frame(initial: Sequence[FitResult], fit_config: FitConfig) -> tuple[fl
     seeded_star = all(r.config.stellar_enabled for r in initial)
     rv = float(fit_config.priors.rv.mean)
     if seeded_star and fit_config.fit_rv:
-        rvs = [float(np.asarray(r.sites["rv_systemic"])) for r in initial]
+        rvs = [float(r.params.rv_systemic) for r in initial]
         rv = float(np.median(rvs))
         if np.ptp(rvs) > _RV_SPREAD_KMS:
             logger.warning("Seed fits disagree on the systemic RV (%s km/s); using %.2f.",
                            ", ".join(f"{x:.2f}" for x in rvs), rv)
-    vsini = (float(np.median([np.exp(np.asarray(r.sites["ln_vsini"])) for r in initial]))
+    vsini = (float(np.median([np.exp(r.params.ln_vsini) for r in initial]))
              if seeded_star else float(fit_config.priors.vsini.median))
     return rv, vsini
 
@@ -502,7 +497,7 @@ def _template_problems(datasets: Sequence[Spectra], initial: Sequence[FitResult]
     """The nights with the learned template, Doppler-shifted by ``rv``, in place of
     NewEra, and the sites each starts from: every free site from its seed fit where the
     shapes agree."""
-    template_config = dataclasses.replace(fit_config, stellar_enabled=False)
+    template_config = replace(fit_config, stellar_enabled=False)
     problems, sites = [], []
     for data, seed in zip(datasets, initial):
         problem = FitProblem.build(data, template_config, opacities=opacities,
@@ -578,8 +573,7 @@ def fit_nights(datasets: Sequence[Spectra], fit_config: FitConfig, *,
         newera = fit_config.stellar_teff is not None and fit_config.stellar_logg is not None
         logger.info("Seed fits with the %s.", "NewEra template" if newera
                     else "tellurics only (no stellar_teff/logg)")
-        seed_config = dataclasses.replace(fit_config, stellar_model="newera",
-                                          stellar_enabled=newera)
+        seed_config = replace(fit_config, stellar_model="newera", stellar_enabled=newera)
         initial = [FitProblem.build(d, seed_config, opacities=opacities).solve()
                    for d in datasets]
     initial = tuple(initial)
@@ -589,7 +583,7 @@ def fit_nights(datasets: Sequence[Spectra], fit_config: FitConfig, *,
                             rv_kms=rv, vsini_kms=vsini)
 
     history: list[dict] = []
-    last: list[FitResult | None] = [None] * len(problems)  # the latest telluric step
+    traces = [None] * len(problems)              # param_history of the latest telluric step
     losses: list[list[float]] = [[] for _ in problems]
     n_rounds = fit_config.stellar_em_iterations
     for r in itertools.count():
@@ -599,8 +593,8 @@ def fit_nights(datasets: Sequence[Spectra], fit_config: FitConfig, *,
         params = [sites_to_params(s) for s in sites]
         history.append(dict(
             round=r, **solver.solve(params, final=final),
-            dry=[{k.removeprefix(DRY_PREFIX): np.asarray(v).ravel().tolist()
-                  for k, v in s.items() if k.startswith(DRY_PREFIX)} for s in sites]))
+            dry=[{species: np.ravel(dex).tolist() for species, dex in p.dry_vmr_scalars.items()}
+                 for p in params]))
         # The template changed: refit the continuum for it, so that the telluric step
         # starts from it and the results carry it.
         for i, problem in enumerate(problems):
@@ -621,7 +615,7 @@ def fit_nights(datasets: Sequence[Spectra], fit_config: FitConfig, *,
             res = problem._replace(
                 context=solver.context(i),
                 init_values={k: sites[i][k] for k in problem.init_values}).solve()
-            last[i], sites[i] = res, dict(res.sites)
+            sites[i], traces[i] = dict(res.sites), res.param_history
             losses[i].extend(res.losses)
             mstep_loss.append(float(res.losses[-1]))
         history[-1]["mstep_loss"] = mstep_loss
@@ -633,8 +627,7 @@ def fit_nights(datasets: Sequence[Spectra], fit_config: FitConfig, *,
         nights.append(_assess(FitResult(
             params=sites_to_params(sites[i]), losses=losses[i], data=datasets[i],
             context=solver.context(i), config=problem.config, fit_config=fit_config,
-            obs_err=np.asarray(problem.obs_err),
-            param_history=None if last[i] is None else last[i].param_history,
+            obs_err=np.asarray(problem.obs_err), param_history=traces[i],
             stellar=stellar, stellar_history=history)))
     return MultiNightResult(nights=tuple(nights), stellar=stellar, history=history,
                             initial=initial)

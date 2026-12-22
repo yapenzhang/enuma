@@ -1,7 +1,12 @@
 """The model's three NamedTuples: :class:`ModelParameters`, which the fit optimises;
 :class:`ModelContext`, the arrays the setup fixes and JAX traces; and :class:`ModelConfig`,
-the static configuration. Also the parameters as the optimiser's sites, and the slicing
-of a night into its exposures."""
+the static configuration. Also the parameters as sites, the named parameters of the
+optimiser, and the slicing of a night into its exposures.
+
+In the shapes, ``O`` is the number of orders, ``P`` that of pixels per order, ``N`` that of
+the exposures of a night and ``n_layers`` that of the layers, one less than
+``FitConfig.n_layers``, which counts their boundaries."""
+
 from collections.abc import Iterator, Sequence
 from typing import NamedTuple
 
@@ -22,7 +27,7 @@ __all__ = [
     "exposures",
 ]
 
-#: Prefix of the site of a species' VMR offset: ``dry_vmr_<species>``.
+#: Prefix of the site of a dry species' column offset, ``dry_vmr_<species>``.
 DRY_PREFIX = "dry_vmr_"
 
 
@@ -33,16 +38,16 @@ class ModelParameters(NamedTuple):
     t_latent: jnp.ndarray
     #: Amplitudes of the H2O profile modes, ``(n_modes,)``.
     h2o_latent: jnp.ndarray
-    #: The scalar VMR offset (dex) of each dry species, by species.
+    #: The column offset (dex) of each dry species, by species.
     dry_vmr_scalars: dict[str, jnp.ndarray]
-    #: Legendre coefficients of the wavelength-solution correction,
-    #: ``(n_orders, n_wave_coeffs)``, constant term first.
+    #: Legendre coefficients (pixels) of each order's wavelength shift,
+    #: ``(O, n_wave_coeffs)``, constant term first.
     wave_coeffs: jnp.ndarray
     #: Each order's departure from the instrument's ln R model, a Legendre series in the
-    #: order's coordinate (``ModelContext.res_x``), ``(n_orders, n_resolution_coeffs)``,
-    #: constant term first.
+    #: order's coordinate (``ModelContext.res_x``), ``(O, n_resolution_coeffs)``, constant
+    #: term first.
     resolution_coeffs: jnp.ndarray
-    #: B-spline coefficients of the continuum, ``(n_orders, n_cont_nodes)``.
+    #: B-spline weights of the continuum, ``(O, continuum_n_nodes)``.
     continuum_coeffs: jnp.ndarray
     #: Systemic RV of the star (km/s); used only when ``ModelConfig.stellar_enabled``.
     rv_systemic: jnp.ndarray
@@ -58,7 +63,7 @@ class ModelParameters(NamedTuple):
     line_log_width: jnp.ndarray
     #: Line-centre shifts (km/s), ``(n_w,)``.
     line_shift_kms: jnp.ndarray
-    #: ln(R₀ / 10⁵), R₀ the instrument's resolving power at the reference dispersion
+    #: ln(R₀ / R_UNIT), R₀ the instrument's resolving power at the reference dispersion
     #: D_ref (``ModelContext.res_ref``); ``()`` or ``(N,)``.
     resolution_level: jnp.ndarray
     #: ln of the full width of the top-hat LSF's top hat in units of its Gaussian σ; used
@@ -67,7 +72,7 @@ class ModelParameters(NamedTuple):
     #: κ, the share of ln R that follows the pixel dispersion D = ln(λ / (dλ/dpix))
     #: (``ModelContext.res_disp``).
     resolution_dispersion: jnp.ndarray
-    #: b, the curvature of ln R that every order shares: the coefficient of
+    #: b, the curvature of ln R that every order shares, the coefficient of
     #: P₂(x) = (3x² − 1) / 2 in the order's coordinate x (``ModelContext.res_x``).
     resolution_curvature: jnp.ndarray
 
@@ -101,15 +106,15 @@ def sites_to_params(sites: dict[str, jnp.ndarray]) -> ModelParameters:
 class ModelContext(NamedTuple):
     """The arrays the setup fixes for the forward model; JAX traces them."""
 
-    #: Altitudes of the layer centres (cm).
+    #: Altitudes of the layer centres (cm), ``(n_layers,)``.
     z_centers: jnp.ndarray
-    #: Reference temperature of the layers (K).
+    #: Reference temperature of the layers (K), ``(n_layers,)``.
     t_ref_centers: jnp.ndarray
-    #: Reference pressure of the layers (Ba = dyn/cm² = 0.1 Pa).
+    #: Reference pressure of the layers (Ba = dyn/cm² = 0.1 Pa), ``(n_layers,)``.
     p_ref_centers: jnp.ndarray
-    #: Reference pressure at the layer boundaries (Ba).
+    #: Reference pressure at the layer boundaries (Ba), ``(n_layers + 1,)``.
     p_ref_boundaries: jnp.ndarray
-    #: Reference volume mixing ratio of each species in the layers, by species.
+    #: Reference volume mixing ratio of each species, ``(n_layers,)``, by species.
     vmr_ref_centers: dict[str, jnp.ndarray]
 
     #: Cross sections of each species on the (P, T) mesh and the model grid,
@@ -123,32 +128,31 @@ class ModelContext(NamedTuple):
 
     #: Model wavelength grid (nm), uniform in velocity, ``(n_model,)``.
     model_wave: jnp.ndarray
-    #: Observed wavelengths (nm), ``(n_orders, n_pixels)``.
+    #: Observed wavelengths (nm), ``(O, P)``.
     obs_wave: jnp.ndarray
-    #: Each order's [-1, 1] coordinate of the wavelength-solution correction,
-    #: ``(n_orders, n_pixels)``.
+    #: Each order's [-1, 1] coordinate of the wavelength-solution correction, ``(O, P)``.
     obs_wave_norm: jnp.ndarray
-    #: Wavelength step of the observed pixels (nm), ``(n_orders, n_pixels)``.
+    #: Wavelength step of the observed pixels (nm), ``(O, P)``.
     obs_d_wave: jnp.ndarray
-    #: Index of each order's first sample on the model grid, ``(n_orders,)``.
+    #: Index of each order's first sample on the model grid, ``(O,)``.
     order_start_idx: jnp.ndarray
-    #: Model wavelengths minus the order's central wavelength, ``(n_orders, order_size)``.
+    #: Model wavelengths minus the order's central wavelength, ``(O, order_size)``.
     model_wave_off: jnp.ndarray
-    #: Observed wavelengths minus the order's central wavelength, ``(n_orders, n_pixels)``.
+    #: Observed wavelengths minus the order's central wavelength, ``(O, P)``.
     obs_wave_off: jnp.ndarray
     #: Each order's [-1, 1] coordinate (that of ``obs_wave_norm``) on its model chunk, the
-    #: coordinate of its ln R departures, ``(n_orders, order_size)``.
+    #: coordinate of its ln R departures, ``(O, order_size)``.
     res_x: jnp.ndarray
     #: D = ln(λ / (dλ/dpix)) of the order's pixels on its model chunk, the ln R (up to a
-    #: constant) of an LSF of fixed width in pixels, ``(n_orders, order_size)``.
+    #: constant) of an LSF of fixed width in pixels, ``(O, order_size)``.
     res_disp: jnp.ndarray
-    #: The references ``(ln λ_ref, D_ref)`` of the ln R model: the means of ln λ and D over
+    #: The references ``(ln λ_ref, D_ref)`` of the ln R model, the means of ln λ and D over
     #: the observed pixels (of the first stage of a windowed fit, which every stage shares).
     res_ref: jnp.ndarray
-    #: B-spline design matrix of the continuum, ``(n_pixels, n_cont_nodes)``.
+    #: B-spline design matrix of the continuum, ``(P, continuum_n_nodes)``.
     cont_bspline_matrix: jnp.ndarray
 
-    #: Temperature profile modes, ``(n_layers, n_modes)``: the profile's deviation is
+    #: Temperature profile modes, ``(n_layers, n_modes)``; the profile's deviation is
     #: ``temp_basis @ t_latent``.
     temp_basis: jnp.ndarray
     #: H2O profile modes, ``(n_layers, n_modes)``.
@@ -182,7 +186,7 @@ class ModelContext(NamedTuple):
 class ModelConfig(NamedTuple):
     """The static configuration of the forward model, a static argument of ``jax.jit``."""
 
-    #: The LSF profile: ``"gaussian"``, ``"voigt"``, ``"tophat"`` or ``"custom"``.
+    #: The LSF profile, ``"gaussian"``, ``"voigt"``, ``"tophat"`` or ``"custom"``.
     lsf_profile: str
     #: Width of the LSF kernel (model-grid samples); odd.
     lsf_kernel_width: int
@@ -260,4 +264,4 @@ def exposures(params: ModelParameters, ctx: ModelContext, config: ModelConfig, *
     ``indices``, one after the other, for loops on the host."""
     mapped = exposure_inputs(params, ctx, config)
     for i in range(config.n_exp) if indices is None else indices:
-        yield exposure_slice(params, ctx, jax.tree_util.tree_map(lambda a: a[i], mapped))
+        yield exposure_slice(params, ctx, jax.tree.map(lambda a: a[i], mapped))

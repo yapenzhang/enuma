@@ -19,6 +19,7 @@ the Gauss-Newton step (``γ = 0``) would lower ``c`` by less than ``tolerance``,
 """
 
 import logging
+import math
 import time
 from collections.abc import Callable, Sequence
 
@@ -140,7 +141,7 @@ def optimize(misfit: Callable[[dict[str, jnp.ndarray]],
     t_start = time.perf_counter()
     names = tuple(x_0)
     shapes = [np.shape(x_0[name]) for name in names]
-    edges = np.cumsum([0] + [int(np.prod(s, dtype=int)) for s in shapes])
+    edges = np.cumsum([0] + [math.prod(s) for s in shapes])
     spans = {name: slice(a, b) for name, a, b in zip(names, edges[:-1], edges[1:])}
 
     def vector(by_site):

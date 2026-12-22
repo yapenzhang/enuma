@@ -1,5 +1,6 @@
 """The spectra to fit and their observation metadata: read from a FITS file or built by
 hand, and prepared for a fit."""
+
 import logging
 import os
 import warnings
@@ -23,8 +24,8 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-#: The :class:`ObsMetaData` fields with one value per exposure: ``(N,)`` for a night.
-PER_EXPOSURE_FIELDS = ("mjd", "airmass", "baryrv", "iwv_mm", "rh_pct", "ambient_temp_k")
+# The ObsMetaData fields with one value per exposure, (N,) for a night.
+_PER_EXPOSURE_FIELDS = ("mjd", "airmass", "baryrv", "iwv_mm", "rh_pct", "ambient_temp_k")
 
 
 @dataclass(frozen=True, eq=False)
@@ -62,7 +63,7 @@ class ObsMetaData:
 
     def __post_init__(self):
         """Convert the fields to floats and float arrays."""
-        for name in PER_EXPOSURE_FIELDS:
+        for name in _PER_EXPOSURE_FIELDS:
             value = getattr(self, name)
             if value is not None:
                 value = np.asarray(value, dtype=float)
@@ -76,16 +77,16 @@ class ObsMetaData:
                              f"alt_m); got {self.observatory}.")
 
     def exposure(self, i: int) -> "ObsMetaData":
-        """The metadata of exposure ``i`` of a time-series."""
+        """The metadata of exposure ``i`` of a time series."""
         return replace(self, **{name: np.asarray(getattr(self, name))[i]
-                                for name in PER_EXPOSURE_FIELDS
+                                for name in _PER_EXPOSURE_FIELDS
                                 if getattr(self, name) is not None})
 
     def median(self) -> "ObsMetaData":
-        """The median metadata of a time-series: the time and conditions its reference
+        """The median metadata of a time series: the time and conditions its reference
         atmosphere is built for."""
         return replace(self, **{name: np.median(getattr(self, name))
-                                for name in PER_EXPOSURE_FIELDS
+                                for name in _PER_EXPOSURE_FIELDS
                                 if getattr(self, name) is not None})
 
     @property
@@ -181,7 +182,7 @@ class Spectra:
     #: Vacuum wavelength (nm) of each pixel, ``(O, P)`` for ``O`` orders of ``P`` pixels,
     #: shared by every exposure.
     wave: np.ndarray
-    #: Flux, in any unit: ``(O, P)`` for one exposure, ``(N, O, P)`` for N.
+    #: Flux, in any unit, ``(O, P)`` for one exposure or ``(N, O, P)`` for N.
     flux: np.ndarray
     #: Flux uncertainty, in the unit and of the shape of ``flux``.
     err: np.ndarray
@@ -206,7 +207,7 @@ class Spectra:
                 raise ValueError(f"{name} {getattr(self, name).shape} must match flux {flux}.")
         if not isinstance(self.meta, ObsMetaData):
             raise TypeError(f"meta must be an ObsMetaData; got {type(self.meta).__name__}.")
-        for name in PER_EXPOSURE_FIELDS:
+        for name in _PER_EXPOSURE_FIELDS:
             value = getattr(self.meta, name)
             if value is None:
                 continue
@@ -219,13 +220,13 @@ class Spectra:
 
     @property
     def n_exp(self) -> int:
-        """The number of exposures of a time-series; 0 for a single exposure."""
+        """The number of exposures of a time series; 0 for a single exposure."""
         return self.flux.shape[0] if self.flux.ndim == 3 else 0
 
     def exposure(self, i: int) -> "Spectra":
-        """Exposure ``i`` of a time-series, with its metadata, to fit it on its own."""
+        """Exposure ``i`` of a time series, with its metadata, to fit it on its own."""
         if not self.n_exp:
-            raise ValueError("These are the spectra of one exposure, not of a time-series.")
+            raise ValueError("These are the spectra of one exposure, not of a time series.")
         return replace(self, flux=self.flux[i], err=self.err[i], mask=self.mask[i],
                        meta=self.meta.exposure(i))
 
@@ -319,7 +320,7 @@ def load_fits_spectra(path: str | os.PathLike, *,
         # value per exposure (a single value for one exposure); they take precedence
         # over the header.
         extensions = {name: np.asarray(hdul[name].data, dtype=float).squeeze()
-                      for name in PER_EXPOSURE_FIELDS
+                      for name in _PER_EXPOSURE_FIELDS
                       if name in hdul and hdul[name].data is not None}
     if extensions:
         logger.info("Read %s from the extensions.", ", ".join(n.upper() for n in extensions))
@@ -329,7 +330,7 @@ def load_fits_spectra(path: str | os.PathLike, *,
     values = {**recorded, **extensions, **{k: v for k, v in meta.items() if v is not None}}
     if series:
         values.update({k: np.full(flux.shape[0], v) for k, v in values.items()
-                       if k in PER_EXPOSURE_FIELDS and v is not None and np.ndim(v) == 0})
+                       if k in _PER_EXPOSURE_FIELDS and v is not None and np.ndim(v) == 0})
     obs_meta = ObsMetaData(**values)
     if obs_meta.mjd is None:
         logger.warning("No MJD in the file; observation time unavailable.")

@@ -1,6 +1,7 @@
 """The Voigt profile, from the Voigt–Hjerting function of Hui, Armstrong & Wray (1978)."""
+
+import jax
 import jax.numpy as jnp
-from jax import custom_jvp, jit
 
 __all__ = [
     "hjert",
@@ -29,7 +30,7 @@ def _polyval(coefficients, t_re, t_im):
     return coefficients[-1] + t_re * b0 - s * b1, t_im * b0
 
 
-@jit
+@jax.jit
 def _wofz(x, y):
     """``(Re w, Im w)`` of the Faddeeva function ``w(x + iy)``, ``y ≥ 0``."""
     p_re, p_im = _polyval(_P, y, -x)            # t = y − ix
@@ -39,7 +40,7 @@ def _wofz(x, y):
     return (p_re * q_re + p_im * q_im) * norm, (p_im * q_re - p_re * q_im) * norm
 
 
-@custom_jvp
+@jax.custom_jvp
 def hjert(x, a):
     """The Voigt–Hjerting function ``H(x, a) = Re w(x + ia)``, ``a ≥ 0``."""
     re, _ = _wofz(x, a)
@@ -58,7 +59,7 @@ def _hjert_jvp(primals, tangents):
     return h_re, dh_dx * x_dot + dh_da * a_dot
 
 
-@jit
+@jax.jit
 def voigt_profile(nu, sigma_d, gamma_l):
     """The area-normalised Voigt profile of a line centred at 0, from ``hjert``.
 

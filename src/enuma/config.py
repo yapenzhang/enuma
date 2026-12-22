@@ -1,4 +1,5 @@
 """The fit configuration, :class:`FitConfig`, and the choices of its string fields."""
+
 from dataclasses import dataclass, replace
 
 from enuma.priors import Priors
@@ -12,7 +13,7 @@ __all__ = [
 
 #: The instrument LSF shapes (:attr:`FitConfig.lsf_profile`).
 LSF_PROFILE_CHOICES = ("gaussian", "voigt", "tophat", "custom")
-#: The sources of the reference T, P and H2O profiles
+#: The sources of the reference T, P, H2O and O3 profiles
 #: (:attr:`FitConfig.reference_profile_source`).
 REFERENCE_PROFILE_CHOICES = ("mipas", "gdas")
 #: The stellar models (:attr:`FitConfig.stellar_model`).
@@ -29,7 +30,7 @@ class FitConfig:
     #: Species in the forward model; each needs an opacity grid
     #: ``<opacity_dir>/<species>.hdf5``.
     species: tuple[str, ...] = ("h2o", "co2", "n2o", "ch4", "co", "o3", "o2", "no")
-    #: The species of ``species`` whose columns are free: ``None`` frees every one, an
+    #: The species of ``species`` whose columns are free; ``None`` frees every one, an
     #: empty tuple none (all held at the reference VMR).
     fit_species: tuple[str, ...] | None = None
 
@@ -47,9 +48,9 @@ class FitConfig:
     #: of ``S_ε^-½ K S_a^½`` (Rodgers 2000) reaches this (1: as well as the prior knows them),
     #: and at least the best measured; the others stay at the reference. ``None`` fits all.
     profile_min_singular_value: float | None = 1.0
-    #: Source of the reference T, P, H2O and O3 profiles: ``"gdas"``, the NOAA GDAS column
-    #: of the date and site, or ``"mipas"``, the bundled MIPAS ``.atm`` file, which always
-    #: gives the dry species.
+    #: Source of the reference T, P, H2O and O3 profiles, either ``"gdas"``, the NOAA GDAS
+    #: column of the date and site, or ``"mipas"``, the bundled MIPAS ``.atm`` file, which
+    #: always gives the other species.
     reference_profile_source: str = "gdas"
     #: Doppler-shift each layer's opacity by the GDAS line-of-sight wind (to first order);
     #: needs ``reference_profile_source="gdas"``.
@@ -80,11 +81,11 @@ class FitConfig:
     #: Number of coefficients of each order's departure, a Legendre series across the
     #: order (1: a constant factor, 2: + linear in λ).
     n_resolution_coeffs: int = 2
-    #: LSF shape: ``"gaussian"``, ``"voigt"`` (``priors.lsf_gamma_ratio``), ``"tophat"``
+    #: LSF shape, ``"gaussian"``, ``"voigt"`` (``priors.lsf_gamma_ratio``), ``"tophat"``
     #: (the slit's image convolved with a Gaussian, ``priors.lsf_tophat_ratio``) or
     #: ``"custom"``, which ``lsf_kernel_file`` sets.
     lsf_profile: str = "gaussian"
-    #: Odd pixel extent of the per-chunk LSF kernel on the model grid.
+    #: Width of the LSF kernel (model-grid samples); odd.
     lsf_kernel_width: int = 101
     #: Number of constant-σ chunks per order that apply the variable-width LSF.
     lsf_n_chunks: int = 20
@@ -93,8 +94,8 @@ class FitConfig:
     #: Fit each order's wavelength-solution correction (``priors.wave_shift``); else it
     #: stays at the prior mean, no shift by default.
     fit_wave_solution: bool = True
-    #: Number of coefficients of each order's wavelength shift, a Legendre series (1: a
-    #: constant shift, 2: + linear, 3: + quadratic).
+    #: Number of coefficients of each order's wavelength shift, a Legendre series
+    #: (1: a constant shift, 2: + linear, 3: + quadratic).
     n_wave_coeffs: int = 3
     #: Fit each order's B-spline continuum (``priors.continuum``); else it stays at the
     #: prior mean, 1 by default.
@@ -118,8 +119,8 @@ class FitConfig:
     fit_rv: bool = True
     #: Fit vsini, as ln vsini (``priors.vsini``).
     fit_stellar_vsini: bool = True
-    #: Half-width of the rotation kernel in model pixels; raise it for a fast rotator, so
-    #: that the kernel covers ±vsini.
+    #: Half-width of the rotation kernel (model-grid samples); raise it for a fast rotator,
+    #: so that the kernel covers ±vsini.
     stellar_rot_half_width: int = 151
     #: Linear limb-darkening coefficient of the rotation kernel.
     stellar_epsilon: float = 0.6
@@ -180,7 +181,7 @@ class FitConfig:
     wave_per_exposure: bool = True
 
     # ---- Data selection ----
-    #: Optional ``((min_nm, max_nm), ...)`` windows: the full fit runs on the orders they
+    #: Optional ``((min_nm, max_nm), ...)`` windows; the full fit runs on the orders they
     #: overlap, then the atmosphere is held and the continuum, LSF and wavelength solution
     #: of the other orders are fitted. ``None`` fits every order at once.
     fit_windows: tuple[tuple[float, float], ...] | None = None
@@ -191,7 +192,7 @@ class FitConfig:
     # ---- Optimiser ----
     #: Cap on the Levenberg-Marquardt iterations; a fit usually converges in 5-20.
     max_iterations: int = 100
-    #: Once the Gauss-Newton step would lower the cost −ln P(x|y) by less than this
+    #: Once the Gauss-Newton step would lower the loss −ln P(x|y) by less than this
     #: (Rodgers's d² below twice it), the fit takes that step undamped and stops.
     convergence_tol: float = 1.0
 
@@ -215,13 +216,13 @@ class FitConfig:
 
     @property
     def free_species(self) -> tuple[str, ...]:
-        """The species whose columns are free: ``fit_species``, or every species when it
-        is None."""
+        """The species whose columns are free, ``fit_species`` or every species when it is
+        None."""
         return self.species if self.fit_species is None else self.fit_species
 
     @property
     def dry_species(self) -> tuple[str, ...]:
-        """The species other than H2O, each with a column-offset site, free when it is in
+        """The species other than H2O, each with a column offset, free when it is in
         :attr:`free_species`."""
         return tuple(s for s in self.species if s != "h2o")
 
@@ -295,11 +296,11 @@ class FitConfig:
             raise ValueError(f"priors.vsini must have a positive median to be fitted, which "
                              f"is in ln vsini; got {self.priors.vsini.median}.")
 
-        if (self.fit_line_widths or self.fit_line_shifts) and not self.fit_line_strengths:
+        fit_line_shapes = self.fit_line_widths or self.fit_line_shifts
+        if fit_line_shapes and not self.fit_line_strengths:
             raise ValueError("fit_line_widths and fit_line_shifts need fit_line_strengths: a "
                              "line's width and shift are fitted only with its strength.")
-        if ((self.fit_line_widths or self.fit_line_shifts)
-                and self.line_width_tau_min < self.line_strength_tau_min):
+        if fit_line_shapes and self.line_width_tau_min < self.line_strength_tau_min:
             raise ValueError(f"line_width_tau_min ({self.line_width_tau_min}) is below "
                              f"line_strength_tau_min ({self.line_strength_tau_min}): a line's "
                              "width and shift are corrected only with its strength.")

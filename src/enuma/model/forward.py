@@ -1,6 +1,7 @@
 """The forward model: the layers of the atmosphere, their optical depth on the model grid,
 the transmission at the airmass and the modelled flux on the detector pixels (the
 instrument's part is in :mod:`enuma.model.instrument`)."""
+
 from functools import partial
 
 import jax
@@ -47,16 +48,15 @@ def layer_properties(params: ModelParameters, ctx: ModelContext
     column takes the mean molecular weight of moist air with the model's H2O."""
     _, t_centers, h2o_dex = profile_deviations(params, ctx)
 
-    gas_mixing = {}
-    for species, vmr in ctx.vmr_ref_centers.items():
+    vmr = {}
+    for species, vmr_ref in ctx.vmr_ref_centers.items():
         dex = (h2o_dex if species == "h2o"
                else params.dry_vmr_scalars.get(species, jnp.array([0.0])))
-        gas_mixing[species] = vmr * (10.0 ** dex)
+        vmr[species] = vmr_ref * (10.0 ** dex)
 
-    vmr_h2o = gas_mixing.get("h2o", jnp.zeros_like(t_centers))
-    m_ratio = 1.0 - vmr_h2o * (1.0 - MMW_H2O / MMW_DRY_AIR)
-    total_air_column = dry_air_column(ctx.p_ref_boundaries) / m_ratio
-    return ctx.p_ref_centers, t_centers, total_air_column, gas_mixing
+    m_ratio = 1.0 - vmr.get("h2o", jnp.zeros_like(t_centers)) * (1.0 - MMW_H2O / MMW_DRY_AIR)
+    air_column = dry_air_column(ctx.p_ref_boundaries) / m_ratio
+    return ctx.p_ref_centers, t_centers, air_column, vmr
 
 
 def integrated_water_vapour(params: ModelParameters, ctx: ModelContext) -> float:
@@ -66,8 +66,8 @@ def integrated_water_vapour(params: ModelParameters, ctx: ModelContext) -> float
     profile. NumPy, on the host."""
     if "h2o" not in ctx.vmr_ref_centers:
         raise ValueError("The model has no H2O; add 'h2o' to FitConfig.species.")
-    _, _, _, gas_mixing = layer_properties(params, ctx)
-    return zenith_iwv_mm(np.asarray(gas_mixing["h2o"]), np.asarray(ctx.p_ref_boundaries))
+    _, _, _, vmr = layer_properties(params, ctx)
+    return zenith_iwv_mm(np.asarray(vmr["h2o"]), np.asarray(ctx.p_ref_boundaries))
 
 
 def _optical_depth(params: ModelParameters, ctx: ModelContext,
@@ -83,9 +83,9 @@ def _optical_depth(params: ModelParameters, ctx: ModelContext,
     strength, width and shift of the corrected lines are added
     (:func:`~enuma.model.lines.line_optical_depth`).
     """
-    p_centers, t_centers, n_col_air, gas_mixing = layer_properties(params, ctx)
+    p_centers, t_centers, air_column, vmr = layer_properties(params, ctx)
     position, (w_p, w_t) = mesh_weights(ctx, p_centers, t_centers)
-    grid0 = ctx.opacity_grids[next(iter(ctx.opacity_grids))]
+    grid0 = next(iter(ctx.opacity_grids.values()))
     n_pt = grid0.shape[0] * grid0.shape[1]
 
     def on_nodes(column):
@@ -102,15 +102,13 @@ def _optical_depth(params: ModelParameters, ctx: ModelContext,
         tau32_wind = jnp.zeros(ctx.model_wave.shape, grid0.dtype)  # weighted by the wind (B)
     columns, weighted_cols = {}, {}          # of every species, for the line corrections
     for species, grid_values in ctx.opacity_grids.items():
-        col_density = gas_mixing[species] * n_col_air                       # (n_layers,)
+        columns[species] = vmr[species] * air_column                        # (n_layers,)
         grid_flat = grid_values.reshape(n_pt, -1)
-        weighted_col = on_nodes(col_density)
-        tau32 += jnp.matmul(weighted_col.astype(grid_flat.dtype), grid_flat,
+        weighted_cols[species] = on_nodes(columns[species])
+        tau32 += jnp.matmul(weighted_cols[species].astype(grid_flat.dtype), grid_flat,
                             precision=MATMUL_PRECISION)
-        columns[species] = col_density
-        weighted_cols[species] = weighted_col
         if config.wind_enabled:
-            weighted_col_wind = on_nodes(col_density * ctx.wind_v_los)
+            weighted_col_wind = on_nodes(columns[species] * ctx.wind_v_los)
             tau32_wind += jnp.matmul(weighted_col_wind.astype(grid_flat.dtype), grid_flat,
                                      precision=MATMUL_PRECISION)
     tau = tau32.astype(ctx.model_wave.dtype)
@@ -121,19 +119,19 @@ def _optical_depth(params: ModelParameters, ctx: ModelContext,
     if ctx.line_tables is not None:
         # The line tables number the species by sorted name: the order of the grids here
         # is not fixed, since jit hands a dict back with its keys sorted.
-        order = sorted(ctx.opacity_grids)
+        names = sorted(ctx.opacity_grids)
         tau = tau + line_optical_depth(
             ctx.line_tables, NM_PER_CM / ctx.model_wave, params.line_log_strength,
             params.line_log_width, params.line_shift_kms,
-            jnp.stack([weighted_cols[s] for s in order]),
-            jnp.stack([columns[s] for s in order]), p_centers, t_centers, position)
+            jnp.stack([weighted_cols[s] for s in names]),
+            jnp.stack([columns[s] for s in names]), p_centers, t_centers, position)
     return tau
 
 
 def _transmission(params: ModelParameters, ctx: ModelContext,
                   config: ModelConfig) -> jnp.ndarray:
     """The transmission at the airmass, times the stellar spectrum when enabled, as the
-    instrument records it, ``(n_orders, n_pixels)``: the model without the continuum."""
+    instrument records it, ``(O, P)``: the model without the continuum."""
     tau = _optical_depth(params, ctx, config)
     transmission = jnp.exp(-tau * ctx.airmass)
     if config.stellar_enabled:
@@ -144,26 +142,26 @@ def _transmission(params: ModelParameters, ctx: ModelContext,
     return observe(params, ctx, config, transmission)
 
 
-@partial(jax.jit, static_argnums=(2,))
+@partial(jax.jit, static_argnames=("config",))
 def forward_model(params: ModelParameters, ctx: ModelContext,
                   config: ModelConfig) -> jnp.ndarray:
-    """The modelled flux of a single exposure, ``(n_orders, n_pixels)``: the transmission,
-    times the stellar spectrum when enabled, times the continuum."""
+    """The modelled flux of a single exposure, ``(O, P)``: the transmission, times the
+    stellar spectrum when enabled, times the continuum."""
     continuum = continuum_flux(params, ctx)
     return _transmission(params, ctx, config) * continuum
 
 
-@partial(jax.jit, static_argnums=(2,))
+@partial(jax.jit, static_argnames=("config",))
 def telluric_only(params: ModelParameters, ctx: ModelContext,
                   config: ModelConfig) -> jnp.ndarray:
-    """The telluric transmission of a single exposure, ``(n_orders, n_pixels)``: the model
-    without the continuum and the star."""
+    """The telluric transmission of a single exposure, ``(O, P)``: the model without the
+    continuum and the star."""
     return _transmission(params, ctx, config._replace(stellar_enabled=False))
 
 
 def continuum_flux(params: ModelParameters, ctx: ModelContext) -> jnp.ndarray:
-    """The continuum of a single exposure, ``(n_orders, n_pixels)``: the B-spline basis
-    times each order's weights."""
+    """The continuum of a single exposure, ``(O, P)``: the B-spline basis times each
+    order's weights."""
     return jax.vmap(lambda w: jnp.matmul(ctx.cont_bspline_matrix, w,
                                          precision=MATMUL_PRECISION))(params.continuum_coeffs)
 
@@ -171,8 +169,8 @@ def continuum_flux(params: ModelParameters, ctx: ModelContext) -> jnp.ndarray:
 def _over_exposures(fn, params: ModelParameters, ctx: ModelContext,
                     config: ModelConfig) -> jnp.ndarray:
     """``fn(params, ctx, config)`` of a single exposure, or of every exposure of a night
-    stacked, ``(N, n_orders, n_pixels)``: mapped with :func:`jax.lax.map`, so that the
-    memory stays one exposure's."""
+    stacked, ``(N, O, P)``: mapped with :func:`jax.lax.map`, so that the memory stays one
+    exposure's."""
     if not config.n_exp:
         return fn(params, ctx, config)
 
@@ -184,12 +182,12 @@ def _over_exposures(fn, params: ModelParameters, ctx: ModelContext,
 
 def model_flux(params: ModelParameters, ctx: ModelContext, config: ModelConfig) -> jnp.ndarray:
     """The modelled flux (:func:`forward_model`) of a single exposure, or of every exposure
-    of a night, ``(N, n_orders, n_pixels)``."""
+    of a night, ``(N, O, P)``."""
     return _over_exposures(forward_model, params, ctx, config)
 
 
 def telluric_flux(params: ModelParameters, ctx: ModelContext,
                   config: ModelConfig) -> jnp.ndarray:
     """The telluric transmission (:func:`telluric_only`) of a single exposure, or of every
-    exposure of a night, ``(N, n_orders, n_pixels)``."""
+    exposure of a night, ``(N, O, P)``."""
     return _over_exposures(telluric_only, params, ctx, config)
