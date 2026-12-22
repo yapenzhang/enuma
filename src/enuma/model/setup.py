@@ -5,6 +5,7 @@ import logging
 
 import jax
 import numpy as np
+from scipy.interpolate import BSpline
 
 from enuma.config import FitConfig
 from enuma.constants import C_KMS, CM_PER_KM
@@ -72,25 +73,6 @@ def _order_geometry(model_wave: np.ndarray, obs_wave: np.ndarray) -> tuple[int, 
         model_wave_off=model_wave_off, obs_wave_off=obs_wave_off,
         res_x=(model_chunks - obs_mean) / obs_half, res_disp=res_disp,
         res_ref=np.array([np.log(obs_wave).mean(), disp.mean()]))
-
-
-def _bspline_basis(x, knots, degree: int) -> np.ndarray:
-    """The B-spline basis of ``degree`` on ``knots`` at the points ``x``, ``(len(x),
-    len(knots) - degree - 1)``, by the Cox-de Boor recursion: what
-    ``scipy.interpolate.BSpline.design_matrix`` gives, without importing scipy's
-    interpolate package."""
-    t, x = np.asarray(knots, float), np.asarray(x, float)
-    # Degree 0: the knot span holding each point; the last point closes the last non-empty span.
-    basis = ((t[:-1] <= x[:, None]) & (x[:, None] < t[1:])).astype(float)
-    basis[x == t[-1], np.flatnonzero(t[:-1] < t[1:])[-1]] = 1.0
-    for k in range(1, degree + 1):
-        left, right = t[k:-1] - t[:-k - 1], t[k + 1:] - t[1:-k]
-        a = np.divide(x[:, None] - t[:-k - 1], left, out=np.zeros((x.size, left.size)),
-                      where=left > 0)
-        b = np.divide(t[k + 1:] - x[:, None], right, out=np.zeros((x.size, right.size)),
-                      where=right > 0)
-        basis = a * basis[:, :-1] + b * basis[:, 1:]
-    return basis
 
 
 def _load_lsf_kernel(path: str, model_dv_kms: float) -> np.ndarray:
@@ -212,7 +194,8 @@ def setup_model(data: Spectra, fit_config: FitConfig, *, opacities: Opacities | 
     # (FitConfig keeps continuum_n_nodes >= 4).
     knots = np.concatenate(([0.0] * 3, np.linspace(0.0, 1.0, fit_config.continuum_n_nodes - 2),
                             [1.0] * 3))
-    cont_bspline_matrix = _bspline_basis(np.linspace(0.0, 1.0, obs_wave.shape[1]), knots, 3)
+    cont_bspline_matrix = BSpline.design_matrix(
+        np.linspace(0.0, 1.0, obs_wave.shape[1]), knots, 3).toarray()
 
     # The NewEra template of the star on the model grid; a placeholder without the star.
     stellar_template = np.zeros(1)
