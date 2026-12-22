@@ -29,6 +29,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
+from scipy.ndimage import gaussian_filter1d
 
 from enuma.config import FitConfig
 from enuma.constants import C_KMS
@@ -461,11 +462,8 @@ def _template_prior(nodes: TemplateNodes, fit_config: FitConfig,
 
     # The envelope: |1 − β_ref| on the real nodes, smoothed by a Gaussian of σ = ℓ.
     sigma_nodes = fit_config.priors.stellar_template.length_scale_kms / nodes.h_kms
-    width = max(1, int(math.ceil(4 * sigma_nodes)))
-    kernel = np.exp(-0.5 * (np.arange(-width, width + 1) / sigma_nodes) ** 2)
-    kernel /= kernel.sum()
-    envelope = np.stack([np.convolve(row, kernel, mode="same")
-                         for row in np.abs(1.0 - beta_ref) * nodes.real])
+    envelope = gaussian_filter1d(np.abs(1.0 - beta_ref) * nodes.real, sigma_nodes, axis=-1,
+                                 mode="constant", radius=max(1, math.ceil(4 * sigma_nodes)))
     return NodePrior(jnp.asarray(np.where(nodes.real, beta_ref, 1.0)),
                      jnp.asarray(np.where(nodes.real, envelope, 0.0)),
                      jnp.asarray(nodes.real), jnp.asarray(nodes.h_kms))
