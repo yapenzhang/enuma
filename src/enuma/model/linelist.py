@@ -411,18 +411,10 @@ def _peak_optical_depth(lines: Lines, mass: float, partition, mixing, column, *,
 # The line table
 # ---------------------------------------------------------------------------
 
-def _sha256(path, *, limit: int = 1 << 26) -> str:
-    """SHA-256 of the first and last ``limit`` bytes of a file and of its size: enough
-    to tell two line lists or grids apart without reading gigabytes."""
-    path = Path(path)
-    size = path.stat().st_size
-    digest = hashlib.sha256(str(size).encode())
+def _sha256(path) -> str:
+    """The SHA-256 of a file."""
     with open(path, "rb") as fh:
-        digest.update(fh.read(limit))
-        if size > 2 * limit:
-            fh.seek(size - limit)
-            digest.update(fh.read(limit))
-    return digest.hexdigest()
+        return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
 def build_line_table(species: str, input_dir: str | os.PathLike, *, opacity_dir: str | None = None,
