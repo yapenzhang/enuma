@@ -63,6 +63,7 @@ def plot_spectrum(result: FitResult, path: str | os.PathLike, *,
     wave = corrected_wave(params, ctx)
     continuum = np.asarray(continuum_flux(params, ctx))
     obs, mask = result.data.flux, result.obs_mask
+    residuals = np.where(mask, obs - model, np.nan)                         # (O, P)
 
     n_orders = obs.shape[0]
     n_cols = 3
@@ -79,20 +80,22 @@ def plot_spectrum(result: FitResult, path: str | os.PathLike, *,
             fx.plot(wave[i], obs[i], "k-", label=lab_obs, alpha=0.9, linewidth=1)
             fx.plot(wave[i], model[i], "C1-", label=lab_model, alpha=0.9, linewidth=1)
             fx.plot(wave[i], telluric[i], "C0-", label=lab_tell, alpha=0.7, linewidth=1)
-            residuals = np.where(mask[i], obs[i] - model[i], np.nan)
-            rx.plot(wave[i], residuals, "C1-", alpha=0.8, linewidth=1)
+            rx.plot(wave[i], residuals[i], "C1-", alpha=0.8, linewidth=1)
             fx.plot(wave[i], continuum[i], "C2:", label=lab_cont, alpha=0.8, linewidth=1)
-            rx.text(0.02 + (i - row * n_cols) * 0.34, 0.85,
-                    f"RMS: {np.sqrt(np.nanmean(residuals ** 2)) * 100:.2f}%",
-                    transform=rx.transAxes, fontsize="small", color="k")
+            label = (f"RMS: {np.sqrt(np.nanmean(residuals[i] ** 2)) * 100:.2f}%"
+                     if mask[i].any() else "all pixels masked")
+            # Every label starts with its order.
+            rx.annotate(label, (wave[i][0], 0.85), xycoords=("data", "axes fraction"),
+                        xytext=(20, 0), textcoords="offset points", fontsize="small", color="k")
 
         rx.set_xlim(float(min(wave[o][0] for o in orders)),
                     float(max(wave[o][-1] for o in orders)))
-        ymax = np.quantile(np.abs(residuals[np.isfinite(residuals)]), 0.99) * 2.0
+        if mask[orders].any():
+            ymax = np.nanquantile(np.abs(residuals[orders]), 0.99) * 2.0
+            rx.set_ylim(-ymax, ymax)
         fx.set_ylabel("Flux")
         fx.tick_params(labelbottom=False)
         rx.set_ylabel("Obs. - Mod.")
-        rx.set_ylim(-ymax, ymax)
         for ax in (fx, rx):
             ax.grid(True, alpha=0.25)
             ax.minorticks_on()

@@ -87,13 +87,17 @@ def plot_static_residuals(result: FitResult, path: str | os.PathLike, *,
                              constrained_layout=True)
     axes = np.atleast_1d(axes)
     for o, ax in enumerate(axes):
-        rms = float(np.sqrt(np.nanmean(mean[o] ** 2)))
         ax.plot(wave[o], mean[o], color="k", lw=0.7)
         ax.fill_between(wave[o], -noise[o], noise[o], color="C0", alpha=0.3, lw=0)
         ax.axhline(0.0, color="0.5", lw=0.6)
         ax.set_ylabel("⟨obs/model⟩ − 1")
-        ax.set_title(f"Order {o}: static rms {100 * rms:.2f} %, noise of the mean "
-                     f"{100 * float(np.nanmedian(noise[o])):.2f} %", fontsize="medium")
+        if mask[:, o].any():
+            rms = float(np.sqrt(np.nanmean(mean[o] ** 2)))
+            ax.set_title(f"Order {o}: static rms {100 * rms:.2f} %, noise of the mean "
+                         f"{100 * float(np.nanmedian(noise[o])):.2f} %", fontsize="medium")
+        else:
+            ax.set_xlim(wave[o][0], wave[o][-1])        # no curve to set the limits
+            ax.set_title(f"Order {o}: all pixels masked", fontsize="medium")
     axes[-1].set_xlabel("Wavelength (nm)")
     fig.savefig(path)
     plt.close(fig)
