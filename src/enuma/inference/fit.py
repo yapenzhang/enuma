@@ -463,11 +463,12 @@ def fit_timeseries(data: Spectra, fit_config: FitConfig, *,
             raise ValueError("fit_timeseries fits N exposures, flux (N, O, P); got "
                              f"{data.flux.shape}. Fit one exposure with fit_spectrum.")
         airmass = data.meta.airmass
-        logger.info("%d exposures, airmass %.2f–%.2f, dry_vmr_per_exposure=%s, "
-                    "temperature_per_exposure=%s, h2o_per_exposure=%s, stellar_enabled=%s",
-                    data.n_exp, float(np.min(airmass)), float(np.max(airmass)),
-                    fit_config.dry_vmr_per_exposure, fit_config.temperature_per_exposure,
-                    fit_config.h2o_per_exposure, fit_config.stellar_enabled)
+        if airmass is not None:                          # setup_model raises without it
+            logger.info("%d exposures, airmass %.2f–%.2f, dry_vmr_per_exposure=%s, "
+                        "temperature_per_exposure=%s, h2o_per_exposure=%s, stellar_enabled=%s",
+                        data.n_exp, float(np.min(airmass)), float(np.max(airmass)),
+                        fit_config.dry_vmr_per_exposure, fit_config.temperature_per_exposure,
+                        fit_config.h2o_per_exposure, fit_config.stellar_enabled)
         result = _fit(data, fit_config)
     if output_dir is not None:
         save_fit(result, output_dir, suffix=suffix)
