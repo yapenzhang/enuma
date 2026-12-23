@@ -42,7 +42,8 @@ logger = logging.getLogger(__name__)
 # Conventions of the pyROX run that made the opacity grids.
 _LOCAL_CUTOFF = 0.25            # fraction of a bin's strength merged into its strongest line
 _LOCAL_SUBSAMPLING = 5          # bins per grid step
-# pyROX's 1e-45, applied in its own units (s^-1 m^2): in cm^-1/(molecule cm^-2).
+# The cutoff of 1e-45 in pyROX's configuration, which it scales by 1e-2 (cm to m) and compares
+# with strengths in s^-1 m^2 per molecule; here in cm^-1/(molecule cm^-2).
 _GLOBAL_CUTOFF = 1e-47 / (C_CGS * 1e-4)
 _LOG10_DECIMALS = 3             # decimals of the grids' log10 cross sections
 _RECORD = 161                   # bytes per line of the .par: 160 characters and the newline
