@@ -50,7 +50,7 @@ from enuma.state import (
 __all__ = [
     "PROFILES",
     "Information",
-    "information",
+    "information_at",
     "information_matrix",
     "line_columns",
     "middle_exposure",
@@ -133,8 +133,8 @@ class Information(NamedTuple):
         return np.sqrt(np.diag(np.linalg.inv(self.marginal(site) + np.diag(prior ** -2.0))))
 
 
-def information(params: ModelParameters, ctx: ModelContext, config: ModelConfig,
-                err: np.ndarray, mask: np.ndarray, names: tuple[str, ...]) -> Information:
+def information_at(params: ModelParameters, ctx: ModelContext, config: ModelConfig,
+                   err: np.ndarray, mask: np.ndarray, names: tuple[str, ...]) -> Information:
     """The :class:`Information` on the sites ``names``, in the order of ``x``, at ``params``:
     ``Kᵀ S_ε⁻¹ K`` of a single exposure or of the middle exposure of a night
     (:func:`middle_exposure`), with the noise σ ``err`` and the pixels ``mask`` of the
@@ -395,5 +395,5 @@ def best_fit_information(result) -> Information:
     """The :class:`Information` about the best fit of a
     :class:`~enuma.inference.result.FitResult` on its free sites, ``K`` re-evaluated there,
     for a night at its middle exposure."""
-    return information(result.params, result.context, result.config, result.obs_err,
-                       result.obs_mask, result.free_sites)
+    return information_at(result.params, result.context, result.config, result.obs_err,
+                          result.obs_mask, result.free_sites)

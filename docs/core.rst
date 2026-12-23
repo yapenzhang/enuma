@@ -26,6 +26,7 @@ Priors
 
 .. automodapi:: enuma.priors
    :no-inheritance-diagram:
+   :include-all-objects:
 
 
 Spectra and metadata
@@ -40,6 +41,7 @@ Constants
 
 .. automodapi:: enuma.constants
    :no-inheritance-diagram:
+   :include-all-objects:
 
 
 Backend

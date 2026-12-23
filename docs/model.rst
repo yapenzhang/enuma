@@ -36,8 +36,8 @@ Opacities
    :no-inheritance-diagram:
 
 
-Line list, line tables and line corrections
--------------------------------------------
+Line tables and line corrections
+--------------------------------
 
 .. automodapi:: enuma.model.lines
    :no-inheritance-diagram:
@@ -50,8 +50,8 @@ Line-list builder
    :no-inheritance-diagram:
 
 
-Reference atmosphere & GP priors
---------------------------------
+Reference atmosphere
+--------------------
 
 .. automodapi:: enuma.model.atmosphere
    :no-inheritance-diagram:

@@ -45,7 +45,8 @@ def band_to_blocks(band: jnp.ndarray) -> tuple[jnp.ndarray, jnp.ndarray]:
 
 
 def block_cholesky(diag: jnp.ndarray, sub: jnp.ndarray) -> tuple[jnp.ndarray, jnp.ndarray]:
-    """The Cholesky factor ``(Ld, Ls)`` of a block-tridiagonal SPD matrix, by the recurrence::
+    """The Cholesky factor ``(Ld, Ls)`` of a block-tridiagonal SPD matrix, by the
+    recurrence::
 
         L[k, k − 1] = M[k, k − 1] · L[k − 1, k − 1]⁻ᵀ
         L[k, k]     = chol( M[k, k] − L[k, k − 1] · L[k, k − 1]ᵀ )

@@ -1,7 +1,7 @@
 """End-to-end single-exposure telluric fit on a CRIRES+ standard-star spectrum.
 
 The canonical smoke run of the high-level ``fit_spectrum`` API: load the FITS,
-build a ``FitConfig``, run the fit, and write the standard diagnostic PDFs plus
+build a ``FitConfig``, run the fit, and write the standard diagnostic PNGs plus
 the best fit (model_params.pkl) and spectrum (best_fit.npz) into an output directory.
 """
 

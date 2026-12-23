@@ -22,7 +22,7 @@ from enuma.inference.information import (
     PROFILES,
     Information,
     best_fit_information,
-    information,
+    information_at,
 )
 from enuma.inference.sites import partition_sites
 from enuma.state import DRY_PREFIX, ModelConfig, ModelContext, sites_to_params
@@ -64,7 +64,8 @@ def select_profile_modes(ctx: ModelContext, config: ModelConfig, err: np.ndarray
     fixed, free = partition_sites(ctx, config, fit_config)
     if not any(site in free for _, site, _ in PROFILES):
         return ctx
-    info = information(sites_to_params({**fixed, **free}), ctx, config, err, mask, tuple(free))
+    info = information_at(sites_to_params({**fixed, **free}), ctx, config, err, mask,
+                          tuple(free))
     min_singular_value = fit_config.profile_min_singular_value
     bases = {}
     for label, site, prefix in PROFILES:

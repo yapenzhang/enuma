@@ -32,7 +32,7 @@ differentiable physical model. The typical workflow is: load observations to a
 :class:`~enuma.observation.Spectra` object, build a configuration
 :class:`~enuma.config.FitConfig`, run :func:`~enuma.inference.fit.fit_spectrum` 
 for single exposure or :func:`~enuma.inference.fit.fit_timeseries` for a sequence 
-of exposures, and inspect the resulting :class:`~enuma.inference.fit.FitResult`.
+of exposures, and inspect the resulting :class:`~enuma.inference.result.FitResult`.
 
 
 .. _input-data:
@@ -59,6 +59,7 @@ the spectra, including:
 * (optional) onsite integrated water vapour (mm) ``iwv_mm``;
 * (optional) relative humidity (%) ``rh_pct``;
 * (optional) air temperature (K) ``ambient_temp_k``.
+
 The reference GDAS atmosphere profile is build on the metadata.
 
 
@@ -183,7 +184,7 @@ not fitted (i.e., its ``fit_*`` is ``False``), it will be kept at its prior mean
      - b, the curvature of ln R that every order shares (below 0: R peaks inside the
        orders)
    * - ``resolution_scatter``
-     - ``(0.05, 0.05)``
+     - ``Normal(0.0, (0.05, 0.05))``
      - sigma per polynomial degree of each order's departure from the instrument's
        ln R model
    * - ``lsf_gamma_ratio``
@@ -237,7 +238,7 @@ The fit then runs in two stages:
 2. **Stage 2** freezes the fitted atmosphere and fits only the per-order
    continuum, resolution and wavelength solution of the remaining orders.
 
-The returned :class:`~enuma.inference.fit.FitResult` covers every loaded order. Its
+The returned :class:`~enuma.inference.result.FitResult` covers every loaded order. Its
 ``losses`` and ``param_history`` describe stage 1.
 
 
@@ -265,7 +266,7 @@ Doppler-shifted and rotationally broadened:
         stellar_logg=5.0,      # (cgs)
         fit_rv=True,             # fit systemic RV
         fit_stellar_vsini=True,  # fit vsini
-        priors=Priors(rv=Normal(20.27, 2)),  # systemic RV (km/s), default σ of 10 km/s
+        priors=Priors(rv=Normal(20.27, 2)),  # systemic RV (km/s), default σ of 1 km/s
     )
 
 * The stellar parameters, including ``stellar_teff``, ``stellar_logg``, ``stellar_feh`` 
@@ -274,7 +275,7 @@ Doppler-shifted and rotationally broadened:
   :ref:`data`).
 * The systemic velocity and vsini can be fitted, starting from their prior means
   ``priors.rv`` and ``priors.vsini`` (:ref:`priors`). The velocity has a Gaussian
-  prior, ``Normal(0.0, 10.0)`` km/s by default. vsini is fitted as its natural log,
+  prior, ``Normal(0.0, 1.0)`` km/s by default. vsini is fitted as its natural log,
   with a ``LogNormal(1.0, 1.0)`` prior by default: σ = 1 in ln vsini knows vsini to
   within a factor e ≈ 2.7 a priori. Set ``fit_rv=False`` / ``fit_stellar_vsini=False``
   to hold them at their prior means.
@@ -323,7 +324,8 @@ CH4, O2, …) lets the change in airmass over the night constrain them.
     )
     res = fit_timeseries(data, fc, output_dir="fit_out")
 
-All flags default to ``True``, which is equivalent to fitting each exposure
+All flags default to ``True`` except ``resolution_per_exposure``; all ``True`` is
+equivalent to fitting each exposure
 independently. 
 
 
@@ -331,7 +333,7 @@ The fit result
 **************
 
 Both :func:`~enuma.inference.fit.fit_spectrum` and :func:`~enuma.inference.fit.fit_timeseries`
-return a :class:`~enuma.inference.fit.FitResult` with the following fields:
+return a :class:`~enuma.inference.result.FitResult` with the following fields:
 
 
 .. list-table::
@@ -346,14 +348,14 @@ return a :class:`~enuma.inference.fit.FitResult` with the following fields:
      - ``params`` as a flat dict, e.g. ``{"t_latent": ..., "dry_vmr_co2":
        ..., "wave_coeffs": ...}``. 
    * - ``losses``
-     - Loss (i.e. negative log-likelihood) history.
+     - Loss (i.e. negative log-posterior) history.
    * - ``data``, ``obs_mask``
      - The :class:`~enuma.observation.Spectra` the fit used, masked and normalised by
        :func:`~enuma.observation.prepare_spectra`, and the pixel mask the
-       likelihood used (:func:`~enuma.inference.fit.likelihood_mask`).
+       likelihood used (:func:`~enuma.inference.result.likelihood_mask`).
    * - ``context``, ``config``
      - Model context (opacities, reference atmosphere) and static model configuration. 
-       Pass them with ``params`` to :func:`~enuma.model.forward.forward_model` to 
+       Pass them with ``params`` to :func:`~enuma.model.forward.model_flux` to 
        recompute the model.
    * - ``fit_config``
      - The :class:`~enuma.config.FitConfig` used.
@@ -406,7 +408,7 @@ Fitted parameters
      - ``(O, n_wave_coeffs)``
      - Per-order Legendre series (constant term first) for the wavelength-solution
        correction, in pixels, with x from −1 to 1 across the order.
-       :func:`~enuma.model.forward.pixel_shift` evaluates the shift at every pixel.
+       :func:`~enuma.model.instrument.legendre_polyval` evaluates the shift at every pixel.
    * - ``resolution_level``
      - scalar
      - ln(R₀ / 10\ :sup:`5`), the instrument's resolving power in the middle of the
@@ -422,7 +424,7 @@ Fitted parameters
      - ``(O, n_resolution_coeffs)``
      - Each order's departure from the instrument's ln R model, a Legendre series
        (constant term first) with x from −1 to 1 across the order.
-       :func:`~enuma.model.forward.resolving_power` gives R on the model grid.
+       :func:`~enuma.model.instrument.resolving_power` gives R on the model grid.
    * - ``ln_lsf_gamma_ratio``
      - scalar
      - Natural log of the Lorentzian half-width of the Voigt LSF in units of its
@@ -449,7 +451,7 @@ Saved files and plots
 
 Given an ``output_dir``, both :func:`~enuma.inference.fit.fit_spectrum` and 
 :func:`~enuma.inference.fit.fit_timeseries` functions write the following files and 
-diagnostic plots into it:
+diagnostic plots into it (the plots below are from ``fit_spectrum``):
 
 ``model_params.pkl``
     The best fit: the fields of the ``FitResult`` as a pickled dict.
@@ -474,11 +476,11 @@ diagnostic plots into it:
     the observed wavelength grid shifted by the fitted wave-shift polynomial 
     (``wave_coeffs``, in pixels) times the pixel's width.
 
-    .. To recompute the best-fit model from the instance of :class:`~enuma.inference.fit.FitResult`:
+    .. To recompute the best-fit model from the instance of :class:`~enuma.inference.result.FitResult`:
 
     .. .. code-block:: python
 
-    ..     from enuma import forward_model, forward_model_batched
+    ..     from enuma import forward_model, model_flux
     ..     from enuma.model.forward import telluric_only
 
     ..     # for single exposure: (O, P)
@@ -486,7 +488,7 @@ diagnostic plots into it:
     ..     transmission = telluric_only(result.params, result.context, result.config)
 
     ..     # for time series: (N, O, P)
-    ..     model = forward_model_batched(result.params, result.context, result.config)
+    ..     model = model_flux(result.params, result.context, result.config)
 
 
 ``best_fit_spectrum.png``
@@ -524,7 +526,7 @@ Correcting a science target with a telluric standard
 A telluric standard star, observed before or after the science target in the same
 instrument setting, measures the atmosphere of the night. Fit the standard, then
 evaluate its telluric model at the airmass of each science exposure with
-:func:`~enuma.model.forward.telluric_at_airmass`:
+:func:`~enuma.inference.result.telluric_at_airmass`:
 
 .. code-block:: python
 
@@ -554,7 +556,7 @@ the standard star is not necessarily the same as the recorded IWV value in the h
 
     from enuma.model.forward import integrated_water_vapour
 
-    iwv_fit = integrated_water_vapour(fit.context, fit.params)
+    iwv_fit = integrated_water_vapour(fit.params, fit.context)
     # iwv_fit may not equal std.meta.iwv_mm, so maaybe scale it to the science header
     iwv_sci = iwv_fit * sci.meta.iwv_mm / std.meta.iwv_mm
     transmission = telluric_at_airmass(fit, sci.meta.airmass, iwv_mm=iwv_sci)

@@ -166,20 +166,21 @@ Line corrections do not yet combine with ``wind_enabled`` or ``fit_windows``.
 
 .. .. code-block:: python
 
-..     from enuma.model.lines import build_line_table
+..     from enuma.model.linelist import build_line_table
 
 ..     for species in ("h2o", "co2", "ch4", "n2o", "co", "o3", "o2"):
 ..         build_line_table(species, "/path/to/input_data")
 
 .. The input directory holds the line list in HITRAN format
 .. (``hitran_numbering_atm_*.par``), ``molparam.csv`` and the partition sums
-.. ``q<id>.txt``. :func:`~enuma.model.lines.build_line_table` writes
+.. ``q<id>.txt``. :func:`~enuma.model.linelist.build_line_table` writes
 .. ``data/lines/<species>.hdf5`` (``line_dir``) for H2O, CO2, CH4, N2O, CO, O3 and O2.
 .. For each line it holds the line's parameters, its peak optical depth,
 .. its prior σ and its strength at every node of the grid. The strength needs the whole
 .. line list, since the grid merges weak lines into a stronger neighbour; the rest of the
 .. line at a node follows from its parameters. It applies the conventions of
-.. the pyROX run that made the grids, fixed in :mod:`enuma.model.lines`:
+.. the pyROX run that made the grids, fixed in :mod:`enuma.model.lines` and
+.. :mod:`enuma.model.linelist`:
 
 .. * each isotopologue on its own (those numbered 0 to 9), with the listed strengths,
 ..   scaled from 296 K with the partition sums;
@@ -190,15 +191,16 @@ Line corrections do not yet combine with ``wind_enabled`` or ``fit_windows``.
 .. * every line cut off 25 cm⁻¹ from its centre and its strength raised by the Lorentzian
 ..   wing lost beyond.
 
-.. ``--check MIN,MAX`` first recomputes the grids from the line list over that window (nm)
-.. and stops if they disagree. They agree exactly, up to the grids' rounding of
+.. :func:`~enuma.model.linelist.check_opacity_grid` recomputes the grids from the line
+.. list over given windows (nm) and compares them.
+.. They agree exactly, up to the grids' rounding of
 .. ``log10 σ`` to 0.001. The cross-sections the fit computes from the tables agree with
 .. the grids' to 1.2·10⁻⁴ of their peak, the accuracy of its Voigt profile.
 
-.. A line is tabulated when its peak optical depth reaches ``--tau-min`` (0.05), taken
+.. A line is tabulated when its peak optical depth reaches ``tau_min`` (0.05), taken
 .. through the reference atmosphere above 2 km at the zenith, at a resolving power of
 .. 10\ :sup:`5`. Over 300–5200 nm the seven tables hold about 23,000 lines, take 25 MB
-.. and are built in about 25 s, so a lower ``--tau-min`` costs little. A fit reads only
+.. and are built in about 25 s, so a lower ``tau_min`` costs little. A fit reads only
 .. the lines in its wavelength range. The tables belong to their opacity grids: rebuild
 .. them when the grids change.
 
@@ -290,6 +292,8 @@ variations and normalisation errors. The weights have the prior ``priors.continu
 ``Normal(1.0, 0.1)`` by default.
 
 
+.. _stellar-learned:
+
 Stellar spectrum
 ****************
 
@@ -349,7 +353,8 @@ estimate. With Gaussian noise and the Normal priors of the fitted parameters it 
     + (\mathbf{x} - \mathbf{x}_a)^\top \mathbf{S}_a^{-1} (\mathbf{x} - \mathbf{x}_a).
 
 
-The fit starts from the a priori state :math:`\mathbf{x}_a`, then takes the 
+The fit starts from the a priori state :math:`\mathbf{x}_a`, with the continuum fitted
+to the data, then takes the 
 Levenberg-Marquardt steps of optimal estimation (Rodgers 2000, eq. 5.36):
 
 .. math::
@@ -381,7 +386,7 @@ The test measures the change to :math:`\mathcal{L}` that a step can make:
 
     d_i^2 = (\mathbf{x}_i - \mathbf{x}_{i+1})^\top \hat{\mathbf{S}}_i^{-1} (\mathbf{x}_i - \mathbf{x}_{i+1}),
 
-where ::math:`\hat{\mathbf{S}}_i^{-1}` is the inverse retrieval error covariance at :math:`\mathbf{x}_i`:
+where :math:`\hat{\mathbf{S}}_i^{-1}` is the inverse retrieval error covariance at :math:`\mathbf{x}_i`:
 
 .. math::
 
@@ -395,5 +400,5 @@ so that
 
     d_i^2 = \tfrac{1}{4}\, \nabla\mathcal{L}(\mathbf{x}_i)^\top \hat{\mathbf{S}}_i \nabla\mathcal{L}(\mathbf{x}_i). 
 
-The fit stops when :math:`d_i^2` is below the threshold ``convergence_tol`` (1 by default).
+The fit stops when :math:`d_i^2` is below twice the threshold ``convergence_tol`` (1 by default).
 ``max_iterations`` caps the iterations. Typically, the fit converges in tens of iterations.

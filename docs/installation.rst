@@ -75,12 +75,12 @@ Line tables
 
 Fits that correct the line list (:ref:`method-lines`) also read
 ``data/lines/<species>.hdf5``. Build them once with
-:func:`~enuma.model.lines.build_line_table`, from the line list behind the opacity
+:func:`~enuma.model.linelist.build_line_table`, from the line list behind the opacity
 grids (the HITRAN-format ``.par`` file, ``molparam.csv`` and the partition sums):
 
 .. code-block:: python
 
-    from enuma.model.lines import build_line_table
+    from enuma.model.linelist import build_line_table
 
     for species in ("h2o", "co2", "ch4", "n2o", "co", "o3", "o2"):
         build_line_table(species, "/path/to/input_data")
