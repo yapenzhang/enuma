@@ -167,16 +167,18 @@ _CONTINUUM = Param(
     is_free=lambda fit_config: fit_config.fit_continuum,
     per_order=True,
 )
-# The star's systemic RV and ln vsini, free only with the stellar template on. The model
-# shifts the template by rv_systemic + context.baryrv, so a single exposure and a night
-# share one systemic site; a vsini median of 0 (fit_nights' unrotated template) pins
-# ln vsini at −inf.
+# The star's systemic RV and ln vsini, free only with the NewEra template on: the RV defines
+# the rest frame of the learned template, which is already broadened. The model shifts the
+# template by rv_systemic + context.baryrv, so a single exposure and a night share one
+# systemic site; a vsini median of 0 (fit_nights' unrotated template) pins ln vsini at −inf.
 _RV_SYSTEMIC = _scalar(
     "rv_systemic", "rv",
-    lambda fit_config: fit_config.stellar_enabled and fit_config.fit_rv)
+    lambda fit_config: (fit_config.stellar_enabled and fit_config.stellar_model == "newera"
+                        and fit_config.fit_rv))
 _LN_VSINI = _scalar(
     "ln_vsini", "vsini",
-    lambda fit_config: fit_config.stellar_enabled and fit_config.fit_stellar_vsini)
+    lambda fit_config: (fit_config.stellar_enabled and fit_config.stellar_model == "newera"
+                        and fit_config.fit_stellar_vsini))
 #: The sites that act through the stellar template alone.
 STELLAR_SITES = (_RV_SYSTEMIC.name, _LN_VSINI.name)
 

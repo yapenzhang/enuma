@@ -535,7 +535,8 @@ def fit_nights(datasets: Sequence[Spectra], fit_config: FitConfig, *,
     Args:
         datasets: the spectra of every night, as for :func:`fit_timeseries`.
         fit_config: the fit configuration; ``priors.stellar_template`` and the
-            ``stellar_*`` fields apply, not ``stellar_model``.
+            ``stellar_*`` fields apply, not ``stellar_model``, which the results give as
+            ``"gp"``.
         initial: seed fits, one per night, such as NewEra :func:`fit_timeseries` results.
 
     Returns:
@@ -626,7 +627,8 @@ def fit_nights(datasets: Sequence[Spectra], fit_config: FitConfig, *,
     for i, problem in enumerate(problems):
         nights.append(_assess(FitResult(
             params=sites_to_params(sites[i]), losses=losses[i], data=datasets[i],
-            context=solver.context(i), config=problem.config, fit_config=fit_config,
+            context=solver.context(i), config=problem.config,
+            fit_config=replace(fit_config, stellar_model="gp"),
             obs_err=np.asarray(problem.obs_err), param_history=traces[i],
             stellar=stellar, stellar_history=history)))
     return MultiNightResult(nights=tuple(nights), stellar=stellar, history=history,
