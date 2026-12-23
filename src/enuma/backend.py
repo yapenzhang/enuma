@@ -21,9 +21,9 @@ jax.config.update("jax_enable_x64", True)
 # Backend discovery logs a TPU/GPU probe failure at INFO on every CPU-only run.
 logging.getLogger("jax._src.xla_bridge").setLevel(logging.WARNING)
 
-#: Precision of every matmul of the forward model, the operands' full precision. JAX's
-#: GPU default (TF32 on Ampere, ~3 significant digits) roughens the loss surface enough
-#: to stall the fit; on the CPU it changes nothing.
+#: Precision of the float32 matmuls of the optical depth, the operands' full precision.
+#: JAX's GPU default (TF32 on Ampere, ~3 significant digits) roughens the loss surface
+#: enough to stall the fit; on the CPU, and for float64 operands, it changes nothing.
 MATMUL_PRECISION = "highest"
 
 # The name of the handler set_log_level gives the "enuma" logger.

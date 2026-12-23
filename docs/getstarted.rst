@@ -353,6 +353,9 @@ return a :class:`~enuma.inference.result.FitResult` with the following fields:
      - The :class:`~enuma.observation.Spectra` the fit used, masked and normalised by
        :func:`~enuma.observation.prepare_spectra`, and the pixel mask the
        likelihood used (:func:`~enuma.inference.result.likelihood_mask`).
+   * - ``obs_err``
+     - The noise σ the likelihood used: the errors of ``data``, with the error of the
+       NewEra template added in quadrature when the fit adds it.
    * - ``context``, ``config``
      - Model context (opacities, reference atmosphere) and static model configuration. 
        Pass them with ``params`` to :func:`~enuma.model.forward.model_flux` to 

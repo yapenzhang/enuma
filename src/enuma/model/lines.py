@@ -404,7 +404,7 @@ def load_line_tables(species: Sequence[str], model_wave: np.ndarray, p_layers: n
         line = np.concatenate([rows, rows])
         n_chunks = -(-(stop - start) // _WING_CHUNK)                   # chunks of each run
         run = np.repeat(np.arange(start.size), n_chunks)               # the run of each chunk
-        within = np.arange(run.size) - (np.cumsum(n_chunks) - n_chunks)[run]   # its place in it
+        within = np.arange(run.size) - np.repeat(np.cumsum(n_chunks) - n_chunks, n_chunks)
         # From the core outward: the chunks of a blue wing end at its stop, those of a red
         # wing begin at its start, so that only a wing's outermost chunk reaches past it.
         blue = run < rows.size
@@ -500,7 +500,7 @@ def line_optical_depth(tables: LineTables, nu_grid: jnp.ndarray, log_strength: j
                                      chunks.start[:, None] + _WING_CHUNK, wing, windows)
         return tau + padded[_WING_CHUNK:-_WING_CHUNK]
 
-    # Every line as the grids hold it, core and far wing, times c = e^ln(S/S_ref) − 1. A
+    # Every line as the grids hold it, core and far wing, times c = e^ln(S/S_list) − 1. A
     # core is the node cross sections, float32 as the grids, contracted with the node
     # columns of the line's species.
     c = jnp.expm1(log_strength).at[tables.shape_rows].set(-1.0)
@@ -510,7 +510,7 @@ def line_optical_depth(tables: LineTables, nu_grid: jnp.ndarray, log_strength: j
         core = jnp.einsum("np,npw->nw", node_columns[cores.rows].astype(cross_section.dtype),
                           cross_section, precision=MATMUL_PRECISION).astype(nu_grid.dtype)
         tau = tau.at[cores.channels].add(c[cores.rows][:, None] * core)
-    A, B, C, D = jnp.einsum("np,nkp->kn", node_columns, lines.wing, precision=MATMUL_PRECISION)
+    A, B, C, D = jnp.einsum("np,nkp->kn", node_columns, lines.wing)
     tau = add_far_wing(tau, tables.wings, lines.nu + D / jnp.maximum(A, 1e-300),
                        c * A / jnp.pi, c * (1.5 * B - C) / jnp.pi)
     if tables.shape_rows.shape[0] == 0:
@@ -544,8 +544,7 @@ def line_optical_depth(tables: LineTables, nu_grid: jnp.ndarray, log_strength: j
         amplitude, profile = _voigt(nu_grid[cores.channels][:, None, :],
                                     nu_center[r] - shifts[r][:, None], gamma_l[r], gamma_g[r],
                                     column[r] * wing_normalisation(gamma_l[r]))
-        own = jnp.einsum("nl,nlw->nw", amplitude, profile,
-                         precision=MATMUL_PRECISION)                        # over the layers
+        own = jnp.einsum("nl,nlw->nw", amplitude, profile)                  # over the layers
         tau = tau.at[cores.channels].add(scale[r][:, None] * own)
 
     # Their far wings: the sums over the layers, the width scaling γ_L whole.

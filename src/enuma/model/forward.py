@@ -34,8 +34,8 @@ def profile_deviations(params: ModelParameters, ctx: ModelContext
     """The profiles that the latents give the layers, ``(n_layers,)`` each: the relative
     deviation of the temperature from the reference, the temperature (K) and the deviation
     of H2O (dex), each deviation a basis of profile modes times its latents."""
-    t_dev = jnp.matmul(ctx.temp_basis, params.t_latent, precision=MATMUL_PRECISION)
-    h2o_dex = jnp.matmul(ctx.h2o_basis, params.h2o_latent, precision=MATMUL_PRECISION)
+    t_dev = ctx.temp_basis @ params.t_latent
+    h2o_dex = ctx.h2o_basis @ params.h2o_latent
     return t_dev, ctx.t_ref_centers * (1.0 + t_dev), h2o_dex
 
 
@@ -162,8 +162,7 @@ def telluric_only(params: ModelParameters, ctx: ModelContext,
 def continuum_flux(params: ModelParameters, ctx: ModelContext) -> jnp.ndarray:
     """The continuum of a single exposure, ``(O, P)``: the B-spline basis times each
     order's weights."""
-    return jax.vmap(lambda w: jnp.matmul(ctx.cont_bspline_matrix, w,
-                                         precision=MATMUL_PRECISION))(params.continuum_coeffs)
+    return jax.vmap(lambda w: ctx.cont_bspline_matrix @ w)(params.continuum_coeffs)
 
 
 def _over_exposures(fn, params: ModelParameters, ctx: ModelContext,

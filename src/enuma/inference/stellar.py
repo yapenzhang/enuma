@@ -707,7 +707,8 @@ def fit_hyperparameters(G_band: jnp.ndarray, b: jnp.ndarray, beta0: jnp.ndarray,
     def loss(h):
         return posterior(G_band, b, 0.0, beta0, prior, h).neg2_lnz
 
-    # atol absorbs rounding of the ~10⁵–10⁶ objective near the optimum (sized for float32).
+    # atol accepts a step that raises the ~10⁵–10⁶ objective by less than 0.1, so that the
+    # search does not backtrack over its rounding near the optimum.
     solver = optax.lbfgs(linesearch=optax.scale_by_backtracking_linesearch(
         max_backtracking_steps=15, atol=0.1, store_grad=True))
     value_and_grad = optax.value_and_grad_from_state(loss)

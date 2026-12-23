@@ -142,9 +142,9 @@ The line tables carry the priors of the corrections: σ = 0.10 in ln S and ln γ
 them, for every species or species by species (:ref:`priors`).
 
 
-The fit's corrections and their posterior σ, with every other free parameter retrieved
-jointly, are in ``FitResult.line_info``; :func:`~enuma.inference.lines.line_table`
-lists them line by line.
+The fit's corrections are in ``FitResult.params`` and their posterior σ, with every other
+free parameter retrieved jointly, in ``FitResult.line_info``;
+:func:`~enuma.inference.lines.line_table` lists them line by line.
 
 Line corrections do not yet combine with ``wind_enabled`` or ``fit_windows``.
 
