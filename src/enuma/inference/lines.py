@@ -35,7 +35,7 @@ from enuma.inference.sites import (
     LINE_WIDTH,
     partition_sites,
 )
-from enuma.model.lines import CorrectedLines, subset_lines
+from enuma.model.lines import subset_lines
 from enuma.state import ModelConfig, ModelContext, ModelParameters, sites_to_params
 
 __all__ = [
@@ -165,8 +165,8 @@ def line_posterior(result, *, information: Information | None = None) -> LineInf
 def line_table(result) -> dict[str, np.ndarray]:
     """The line corrections of a :class:`~enuma.inference.result.FitResult`, one row per
     corrected line, as columns by name: the line (``species``, ``iso``, ``nu`` in cm⁻¹,
-    ``wave_nm``, the listed strength ``sw``, its ``row`` in the line list and its peak
-    optical depth ``tau_peak``), and each correction with its retrieval σ
+    ``wave_nm``, the listed strength ``sw``, its ``row`` in the line list of its species and
+    its peak optical depth ``tau_peak``), and each correction with its retrieval σ
     (``log_strength``, ``log_width``, ``shift_kms`` and ``*_sigma``; NaN where the line
     has none). Empty without line corrections."""
     tables = result.context.line_tables
@@ -176,27 +176,23 @@ def line_table(result) -> dict[str, np.ndarray]:
     if tables is None:
         return {name: np.zeros(0) for name in columns}
     line_info = result.line_info if result.line_info is not None else line_posterior(result)
-    species = np.asarray(sorted(result.context.opacity_grids))
-    strength, shape = tables.lines, tables.shape_lines
-    rows = np.unique(np.asarray(strength.row))
-    n = rows.size
-    out = {name: np.full(n, np.nan) for name in columns}
-    out["species"] = np.full(n, "", dtype=object)
-
-    def fill(catalog: CorrectedLines, values: dict[str, np.ndarray]):
-        """The columns of the lines of ``catalog``, and their corrections ``values``."""
-        at = np.searchsorted(rows, np.asarray(catalog.row))
-        out["species"][at] = species[np.asarray(catalog.species)]
-        for name in ("iso", "row", "nu", "sw", "tau_peak"):
-            out[name][at] = np.asarray(getattr(catalog, name))
-        for name, value in values.items():
-            if np.size(value) == at.size:
-                out[name][at] = np.asarray(value)
-
-    fill(strength, dict(log_strength=result.params.line_log_strength,
-                        log_strength_sigma=line_info.strength_sigma))
-    fill(shape, dict(log_width=result.params.line_log_width, log_width_sigma=line_info.width_sigma,
-                     shift_kms=result.params.line_shift_kms, shift_kms_sigma=line_info.shift_sigma))
+    lines, params = tables.lines, result.params
+    every, shape = np.arange(lines.nu.size), np.asarray(tables.shape_rows)
+    out = {name: np.full(every.size, np.nan) for name in columns}
+    species = np.asarray(sorted(result.context.opacity_grids), dtype=object)
+    out["species"] = species[np.asarray(lines.species)]
+    for name in ("iso", "row", "nu", "sw", "tau_peak"):
+        out[name][:] = np.asarray(getattr(lines, name))
     out["wave_nm"] = NM_PER_CM / out["nu"]
-    by_wave = np.argsort(out["wave_nm"])
+    # Each correction and its σ, on the lines that have it; a pinned one has no σ.
+    for name, at, value in (
+            ("log_strength", every, params.line_log_strength),
+            ("log_strength_sigma", every, line_info.strength_sigma),
+            ("log_width", shape, params.line_log_width),
+            ("log_width_sigma", shape, line_info.width_sigma),
+            ("shift_kms", shape, params.line_shift_kms),
+            ("shift_kms_sigma", shape, line_info.shift_sigma)):
+        if np.size(value):
+            out[name][at] = np.asarray(value)
+    by_wave = np.argsort(out["wave_nm"], kind="stable")
     return {name: value[by_wave] for name, value in out.items()}

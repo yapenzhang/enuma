@@ -166,8 +166,8 @@ def save_model_params(result: FitResult, path: str | os.PathLike) -> None:
     arrays = jax.device_get({
         "params": result.params._asdict(),
         "context": {name: getattr(ctx, name) for name in _SAVED_CONTEXT},
-        "line_rows": (None if tables is None
-                      else (tables.lines.row, tables.shape_lines.row))})
+        "line_keys": (None if tables is None
+                      else (tables.lines.key, tables.shape_lines.key))})
     with open(path, "wb") as f:
         pickle.dump({**arrays, "mask": result.data.mask,
                      **{name: getattr(result, name) for name in _SAVED_FIELDS}}, f)
@@ -202,11 +202,11 @@ def load_model_params(path: str | os.PathLike, data: Spectra) -> FitResult:
     # The lines the fit corrected, of those the line tables hold; none when it corrected
     # none.
     tables = None
-    if saved["line_rows"] is not None:
-        rows_s, rows_w = saved["line_rows"]
-        keep_s = np.isin(np.asarray(context.line_tables.lines.row), rows_s)
-        keep_w = np.isin(np.asarray(context.line_tables.shape_lines.row), rows_w)
-        if keep_s.sum() != rows_s.size or keep_w.sum() != rows_w.size:
+    if saved["line_keys"] is not None:
+        keys_s, keys_w = saved["line_keys"]
+        keep_s = np.isin(context.line_tables.lines.key, keys_s)
+        keep_w = np.isin(context.line_tables.shape_lines.key, keys_w)
+        if keep_s.sum() != keys_s.size or keep_w.sum() != keys_w.size:
             raise ValueError(f"The lines corrected in {path} are not all in the line "
                              "tables: they changed since the fit.")
         tables = subset_lines(context.line_tables, keep_s, keep_w)

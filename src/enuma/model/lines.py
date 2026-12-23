@@ -119,7 +119,7 @@ class CorrectedLines(NamedTuple):
     species: jnp.ndarray
     #: ``(n,)`` isotopologue digit.
     iso: jnp.ndarray
-    #: ``(n,)`` row of the ``.par`` line list.
+    #: ``(n,)`` row of the ``.par`` line list that the species' table was built from.
     row: jnp.ndarray
     #: ``(n,)`` line centre (cm⁻¹, vacuum).
     nu: jnp.ndarray
@@ -153,6 +153,12 @@ class CorrectedLines(NamedTuple):
     def take(self, rows) -> "CorrectedLines":
         """The lines ``rows`` (indices or a mask)."""
         return CorrectedLines(*(column[rows] for column in self))
+
+    @property
+    def key(self) -> np.ndarray:
+        """``(n,)`` records (species, row) that identify the lines; the row alone does not,
+        as the tables of two species can come from two line lists."""
+        return np.rec.fromarrays([self.species, self.row], names=["species", "row"])
 
     @property
     def window(self) -> np.ndarray:
