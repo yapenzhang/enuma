@@ -136,7 +136,7 @@ def normalize_template(wave_nm: np.ndarray, flux: np.ndarray, *, bin_size: float
 
 
 def newera_template(teff: float, logg: float, feh: float, alpha: float, wave_min: float,
-                    wave_max: float, *, cache_dir: str | None
+                    wave_max: float, *, cache_dir: str | None = None
                     ) -> tuple[np.ndarray, np.ndarray]:
     """The continuum-normalised PHOENIX-NewEra spectrum of the star, ``(wave_nm, flux)``
     (:func:`fetch_phoenix_spectrum`, :func:`normalize_template`), over ``wave_min`` to

@@ -160,9 +160,9 @@ def telluric_only(params: ModelParameters, ctx: ModelContext,
 
 
 def continuum_flux(params: ModelParameters, ctx: ModelContext) -> jnp.ndarray:
-    """The continuum of a single exposure, ``(O, P)``: the B-spline basis times each
-    order's weights."""
-    return jax.vmap(lambda w: ctx.cont_bspline_matrix @ w)(params.continuum_coeffs)
+    """The continuum of a single exposure, ``(O, P)``: each order's weights times the
+    B-splines."""
+    return params.continuum_coeffs @ ctx.cont_bspline_matrix.T
 
 
 def _over_exposures(fn, params: ModelParameters, ctx: ModelContext,
