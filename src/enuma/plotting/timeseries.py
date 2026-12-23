@@ -41,9 +41,9 @@ def plot_timeseries_residuals(result: FitResult, path: str | os.PathLike, *,
     minus 1. Masked pixels are grey.
 
     A second figure, ``std_path`` (by default ``path`` with ``_std`` before the extension),
-    plots the standard deviation of ``resid_n`` over the exposures against wavelength.
-    ``model`` is the best-fit model (:func:`~enuma.model.forward.model_flux`) when already
-    computed.
+    plots the standard deviation of ``resid_n`` over each pixel's unmasked exposures against
+    wavelength. ``model`` is the best-fit model (:func:`~enuma.model.forward.model_flux`)
+    when already computed.
     """
     if std_path is None:
         std_path = add_suffix(path, "std")
@@ -55,12 +55,13 @@ def plot_timeseries_residuals(result: FitResult, path: str | os.PathLike, *,
                       else model_flux(result.params, result.context, result.config))
     n_exp, n_orders, _ = obs.shape
     # Masked and zero-model pixels are NaN, and a pixel masked in every exposure has an
-    # empty mean: the NaN-aware plotting handles both.
+    # empty mean and standard deviation: the NaN-aware plotting handles both.
     with np.errstate(divide="ignore", invalid="ignore"):
         resid = np.where(mask & (full != 0), obs / full, np.nan)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         resid_n = resid / np.nanmean(resid, axis=0, keepdims=True) - 1.0
+        resid_std = np.nanstd(resid_n, axis=0)                              # (O, P)
 
     # A robust colour scale, symmetric about zero and shared by the orders.
     vmax = np.nanpercentile(np.abs(resid_n), 95)
@@ -85,7 +86,7 @@ def plot_timeseries_residuals(result: FitResult, path: str | os.PathLike, *,
     plt.close(fig)
 
     fig, ax = plt.subplots(figsize=(13, 4), constrained_layout=True)
-    ax.plot(wave.ravel(), np.std(resid_n, axis=0).ravel(), color="k", lw=1.2)
+    ax.plot(wave.T, resid_std.T, color="k", lw=1.2)                 # a line per order
     ax.set_xlabel("Wavelength (nm)")
     ax.set_ylabel("Residual stddev")
     fig.savefig(std_path)
