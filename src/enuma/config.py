@@ -49,8 +49,8 @@ class FitConfig:
     #: and at least the best measured; the others stay at the reference. ``None`` fits all.
     profile_min_singular_value: float | None = 1.0
     #: Source of the reference T, P, H2O and O3 profiles, either ``"gdas"``, the NOAA GDAS
-    #: column of the date and site, or ``"mipas"``, the bundled MIPAS ``.atm`` file, which
-    #: always gives the other species.
+    #: column of the date and observatory, or ``"mipas"``, the bundled MIPAS ``.atm`` file,
+    #: which always gives the other species.
     reference_profile_source: str = "gdas"
     #: Doppler-shift each layer's opacity by the GDAS line-of-sight wind (to first order);
     #: needs ``reference_profile_source="gdas"``.
@@ -207,7 +207,7 @@ class FitConfig:
     #: ``~/.cache/enuma``.
     cache_dir: str | None = None
     #: A pre-fetched GDAS column file for ``reference_profile_source="gdas"``; ``None``
-    #: fetches the one of the observation's date and site.
+    #: fetches the one of the observation's date and observatory.
     reference_profile_nc_path: str | None = None
     #: An empirical LSF, a two-column text file of velocity offset (km/s) and amplitude.
     #: It sets ``lsf_profile="custom"``: the kernel is applied as measured, and the fitted

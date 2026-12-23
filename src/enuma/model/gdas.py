@@ -1,5 +1,5 @@
 """NOAA GDAS analysis columns: the download from NOAA's public AWS bucket, the extraction
-of the site's column from the GRIB file, and the reading of the cached column."""
+of the observatory's column from the GRIB file, and the reading of the cached column."""
 
 import datetime as dt
 import logging
@@ -61,12 +61,12 @@ class GdasColumn(NamedTuple):
 
 def fetch_gdas_profile(mjd: float, lat: float, lon: float, *, cache_dir: str | None = None,
                        force_refresh: bool = False) -> str:
-    """The path of the GDAS analysis column nearest the time ``mjd`` (MJD, UTC) and the site
-    ``(lat, lon)`` (deg), downloaded once and cached.
+    """The path of the GDAS analysis column nearest the time ``mjd`` (MJD, UTC) and the
+    observatory at ``(lat, lon)`` (deg), downloaded once and cached.
 
-    The time is snapped to the nearest analysis cycle (00/06/12/18 UTC) and the site to the
-    0.25° grid; the column is cached as NetCDF in ``gdas/`` of the cache directory
-    (``cache_dir``, else ``$ENUMA_CACHE``, else ``~/.cache/enuma``).
+    The time is snapped to the nearest analysis cycle (00/06/12/18 UTC) and the
+    observatory to the 0.25° grid; the column is cached as NetCDF in ``gdas/`` of the cache
+    directory (``cache_dir``, else ``$ENUMA_CACHE``, else ``~/.cache/enuma``).
     """
     date_utc = Time(float(mjd), format="mjd", scale="utc").to_datetime(timezone=dt.timezone.utc)
     cycle = min(
@@ -126,7 +126,7 @@ def _q_from_rh(rh_pct, t_k, p_hpa):
 
 
 def _extract_gdas_column(grib_path: str, lat: float, lon: float):
-    """The column nearest the site in a GDAS GRIB file, an xarray Dataset of
+    """The column nearest the observatory in a GDAS GRIB file, an xarray Dataset of
     ``_GDAS_VARIABLES`` on descending ``isobaricInhPa``.
 
     Each variable is read on its own because the level sets differ between variables and

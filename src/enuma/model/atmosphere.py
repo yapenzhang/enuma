@@ -3,9 +3,9 @@ layers, about which the fit perturbs the profiles.
 
 The bundled MIPAS ``.atm`` file gives every species, with CO2, CH4 and N2O brought to the
 date of the observation by the NOAA global means; a GDAS analysis column of the date and
-site (:mod:`enuma.model.gdas`) can give T, P, H2O and O3 instead. H2O is then scaled to the
-observation's integrated water vapour (IWV), or failing that to its relative humidity at
-the site.
+observatory (:mod:`enuma.model.gdas`) can give T, P, H2O and O3 instead. H2O is then scaled
+to the observation's integrated water vapour (IWV), or failing that to its relative humidity
+at the observatory.
 """
 
 import logging
@@ -214,7 +214,7 @@ def reference_atmosphere(species: Sequence[str], z_boundaries: np.ndarray, meta:
     boundary pressures: its column is ``ΔP / (m g)`` and the far wing of a
     pressure-broadened line ∝ P, so the layer holds the far wings of every line as the
     continuous atmosphere does. H2O is scaled to the observation's IWV or, failing that,
-    to its relative humidity at the site.
+    to its relative humidity at the observatory.
     """
     atmosphere = standard_atmosphere(species, gdas=gdas, obs_mjd=meta.mjd)
 
@@ -243,15 +243,16 @@ def reference_atmosphere(species: Sequence[str], z_boundaries: np.ndarray, meta:
 
 
 def _h2o_scale(meta: ObsMetaData, vmr_h2o: np.ndarray, p_boundaries: np.ndarray,
-               t_site: float, vmr_site: float) -> float:
+               t_surface: float, vmr_surface: float) -> float:
     """The factor that brings the reference H2O VMR of the layers, ``vmr_h2o``, to the IWV
-    of ``meta`` or, without one, to its relative humidity at the site; 1 where it skips.
+    of ``meta`` or, without one, to its relative humidity at the observatory; 1 where it
+    skips.
 
     The relative humidity and the air temperature (``meta.ambient_temp_k``, else the
-    reference temperature at the site ``t_site``) give the vapour pressure
+    reference temperature at the observatory, ``t_surface``) give the vapour pressure
     ``e = RH e_s(T)``, over liquid water as weather stations report it. The profile is
-    scaled so that its VMR at the site, ``vmr_site``, becomes ``e / (p − e)``, the dry-air
-    ratio of the GDAS column, at the reference pressure ``p`` at the site.
+    scaled so that its VMR at the observatory, ``vmr_surface``, becomes ``e / (p − e)``, the
+    dry-air ratio of the GDAS column, at the reference pressure ``p`` there.
     """
     iwv_ref_mm = zenith_iwv_mm(vmr_h2o, p_boundaries)
     if meta.iwv_mm is not None:
@@ -270,10 +271,10 @@ def _h2o_scale(meta: ObsMetaData, vmr_h2o: np.ndarray, p_boundaries: np.ndarray,
         return 1.0
 
     temp_k = meta.ambient_temp_k
-    t_k = float(t_site) if temp_k is None else float(temp_k)
+    t_k = float(t_surface) if temp_k is None else float(temp_k)
     p_pa = float(p_boundaries[0]) * _PA_PER_BA
     e_pa = rh_pct / 100.0 * saturation_vapour_pressure(t_k)
-    scale = e_pa / (p_pa - e_pa) / float(vmr_site)
+    scale = e_pa / (p_pa - e_pa) / float(vmr_surface)
     logger.info("Scaled H2O reference by %.3f to match surface RH=%.1f%% at T=%.1f K%s: "
                 "reference IWV=%.3f mm → %.3f mm.", scale, rh_pct, t_k,
                 " (reference T)" if temp_k is None else "", iwv_ref_mm, iwv_ref_mm * scale)

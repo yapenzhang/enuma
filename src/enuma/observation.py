@@ -52,13 +52,13 @@ class ObsMetaData:
     #: Barycentric RV term ``-v_bary`` (km/s); derived from ``ra``, ``dec``, ``mjd`` and
     #: the observatory when ``None``.
     baryrv: float | np.ndarray | None = None
-    #: Integrated water vapour (IWV) at the site (mm), which the reference H2O profile is
-    #: scaled to.
+    #: Integrated water vapour (IWV) above the observatory (mm), which the reference H2O
+    #: profile is scaled to.
     iwv_mm: float | np.ndarray | None = None
-    #: Relative humidity at the site (%), which scales the reference H2O profile when there
-    #: is no IWV.
+    #: Relative humidity at the observatory (%), which scales the reference H2O profile when
+    #: there is no IWV.
     rh_pct: float | np.ndarray | None = None
-    #: Ambient temperature at the site (K); the reference temperature when ``None``.
+    #: Ambient temperature at the observatory (K); the reference temperature when ``None``.
     ambient_temp_k: float | np.ndarray | None = None
 
     def __post_init__(self):
@@ -108,7 +108,7 @@ class ObsMetaData:
             return None
 
     def _pointing(self) -> tuple[SkyCoord, Time, EarthLocation]:
-        """The target, the time of each exposure and the site.
+        """The target, the time of each exposure and the observatory.
 
         Raises:
             ValueError: ``ra``, ``dec`` or ``mjd`` is missing, or the observatory is not set
@@ -186,7 +186,7 @@ class Spectra:
     flux: np.ndarray
     #: Flux uncertainty, in the unit and of the shape of ``flux``.
     err: np.ndarray
-    #: Where, when and what was observed, and the conditions at the site.
+    #: Where, when and what was observed, and the conditions at the observatory.
     meta: ObsMetaData
     #: ``True`` for the pixels to fit, of the shape of ``flux``; every pixel when ``None``.
     mask: np.ndarray | None = None
