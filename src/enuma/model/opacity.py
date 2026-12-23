@@ -217,10 +217,11 @@ def _load_grid(path: Path, wave_min: float, wave_max: float, pool: ThreadPoolExe
 
 
 def _padded_span(obs_wave: np.ndarray) -> tuple[float, float]:
-    """The span (nm) of the observed wavelengths ``(O, P)``, from the first pixel to the
-    last, widened by ``_WAVE_PAD`` of each end."""
-    return (float(obs_wave[0, 0]) * (1.0 - _WAVE_PAD),
-            float(obs_wave[-1, -1]) * (1.0 + _WAVE_PAD))
+    """The span (nm) of the observed wavelengths ``(O, P)``, from the bluest pixel to the
+    reddest, widened by ``_WAVE_PAD`` of each end."""
+    # A NaN wavelength fails the fit later; a NaN span would first read the whole grids.
+    return (float(np.nanmin(obs_wave)) * (1.0 - _WAVE_PAD),
+            float(np.nanmax(obs_wave)) * (1.0 + _WAVE_PAD))
 
 
 def load_opacities(species: Sequence[str], *obs_waves: np.ndarray,
@@ -244,7 +245,9 @@ def load_opacities(species: Sequence[str], *obs_waves: np.ndarray,
             grid, grid_mesh, grid_wave = _load_grid(path, wave_min, wave_max, pool)
             if wave is None:
                 mesh, wave = grid_mesh, grid_wave
-            elif not (grid_wave.shape == wave.shape and np.allclose(grid_wave, wave, atol=1e-5)):
+            # The default rtol, 1e-5, is ten samples: they are 1e-6 of their wavelength apart.
+            elif not (grid_wave.shape == wave.shape
+                      and np.allclose(grid_wave, wave, rtol=0, atol=1e-5)):
                 raise ValueError(f"The wavelength grid of {name} differs from that of "
                                  f"{species[0]}.")
             elif not all(a.shape == b.shape and np.allclose(a, b)
