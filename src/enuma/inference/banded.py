@@ -61,7 +61,7 @@ def block_cholesky(diag: jnp.ndarray, sub: jnp.ndarray) -> tuple[jnp.ndarray, jn
 
     # Step k takes M[k, k − 1], a zero block for k = 0.
     _, (Ld, Ls_all) = jax.lax.scan(step, jnp.eye(B, dtype=diag.dtype),
-                                   (diag, jnp.concatenate([jnp.zeros_like(sub[:1]), sub])))
+                                   (diag, jnp.concatenate([jnp.zeros_like(diag[:1]), sub])))
     return Ld, Ls_all[1:]
 
 
@@ -75,7 +75,7 @@ def block_solve(Ld: jnp.ndarray, Ls: jnp.ndarray, rhs: jnp.ndarray) -> jnp.ndarr
 
     # Step k takes L[k, k − 1], a zero block for k = 0.
     _, y = jax.lax.scan(forward, jnp.zeros_like(rhs[0]),
-                        (Ld, jnp.concatenate([jnp.zeros_like(Ls[:1]), Ls]), rhs))
+                        (Ld, jnp.concatenate([jnp.zeros_like(Ld[:1]), Ls]), rhs))
 
     def backward(x_next, inputs):
         Ld_k, Lnext_k, y_k = inputs
@@ -84,7 +84,7 @@ def block_solve(Ld: jnp.ndarray, Ls: jnp.ndarray, rhs: jnp.ndarray) -> jnp.ndarr
 
     # Step k takes L[k + 1, k], a zero block for the last k.
     _, x = jax.lax.scan(backward, jnp.zeros_like(rhs[0]),
-                        (Ld, jnp.concatenate([Ls, jnp.zeros_like(Ls[:1])]), y), reverse=True)
+                        (Ld, jnp.concatenate([Ls, jnp.zeros_like(Ld[:1])]), y), reverse=True)
     return x
 
 
@@ -114,7 +114,7 @@ def block_inverse_diag(Ld: jnp.ndarray, Ls: jnp.ndarray) -> jnp.ndarray:
 
     # Step k takes L[k + 1, k], a zero block for the last k.
     _, d = jax.lax.scan(step, jnp.zeros_like(Ld[0]),
-                        (Ld, jnp.concatenate([Ls, jnp.zeros_like(Ls[:1])])), reverse=True)
+                        (Ld, jnp.concatenate([Ls, jnp.zeros_like(Ld[:1])])), reverse=True)
     return d
 
 
