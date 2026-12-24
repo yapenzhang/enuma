@@ -21,12 +21,8 @@ def data_root() -> Path:
 def cache_root(subdir: str, *, cache_dir: str | os.PathLike | None = None) -> Path:
     """The writable cache directory ``subdir`` (e.g. ``"gdas"``), created if absent, in
     ``cache_dir`` when given, else in ``$ENUMA_CACHE``, else in ``~/.cache/enuma``."""
-    if cache_dir:
-        root = Path(cache_dir)
-    else:
-        env = os.environ.get(CACHE_ENV_VAR)
-        root = Path(env).expanduser() if env else Path.home() / ".cache" / "enuma"
-    path = root / subdir
+    root = cache_dir or os.environ.get(CACHE_ENV_VAR) or "~/.cache/enuma"
+    path = Path(root).expanduser() / subdir
     path.mkdir(parents=True, exist_ok=True)
     return path
 

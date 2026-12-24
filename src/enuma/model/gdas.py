@@ -181,24 +181,26 @@ def _extract_gdas_column(grib_path: str, lat: float, lon: float):
 
 
 def read_gdas_profile(path: str | os.PathLike) -> GdasColumn:
-    """The GDAS column in the file ``path``, as :func:`fetch_gdas_profile` caches it
-    (NetCDF4, read with h5py, which spares importing xarray and pandas).
+    """The GDAS column in the NetCDF4 file ``path``, as :func:`fetch_gdas_profile` caches it.
+
+    h5py reads it, which spares importing xarray and pandas; fill values become NaN and
+    packed variables (``scale_factor``, ``add_offset``) are unpacked, as xarray does.
 
     Raises:
-        ValueError: h5py cannot read the file, a variable is packed (``scale_factor`` /
-            ``add_offset``), or the levels, T, q, gh or o3mr are missing.
+        ValueError: h5py cannot read the file, or the levels, T, q, gh or o3mr are missing.
     """
     columns = {}
     try:
-        with h5py.File(path, "r") as f:
+        with h5py.File(os.path.expanduser(path), "r") as f:
             for name in ("isobaricInhPa",) + _GDAS_VARIABLES:
                 if name not in f:
                     continue
-                var = f[name]
-                if "scale_factor" in var.attrs or "add_offset" in var.attrs:
-                    raise ValueError(f"GDAS file {path}: packed variable {name!r} "
-                                     "(scale_factor/add_offset) is not supported.")
-                columns[name] = np.asarray(var[()], dtype=float).squeeze()
+                attrs = f[name].attrs
+                values = np.asarray(f[name][()], dtype=float).squeeze()
+                for fill in ("_FillValue", "missing_value"):
+                    values[np.isin(values, attrs.get(fill, np.nan))] = np.nan
+                columns[name] = (values * attrs.get("scale_factor", 1.0)
+                                 + attrs.get("add_offset", 0.0))
     except OSError as exc:
         raise ValueError(f"Could not read the GDAS column {path!r}: {exc}") from exc
     try:
