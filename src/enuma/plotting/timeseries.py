@@ -41,9 +41,9 @@ def plot_timeseries_residuals(result: FitResult, path: str | os.PathLike, *,
     minus 1. Masked pixels are grey.
 
     A second figure, ``std_path`` (by default ``path`` with ``_std`` before the extension),
-    plots the standard deviation of ``resid_n`` over each pixel's unmasked exposures against
-    wavelength. ``model`` is the best-fit model (:func:`~enuma.model.forward.model_flux`)
-    when already computed.
+    plots the standard deviation of ``resid_n`` over each pixel's unmasked exposures, two at
+    least, against wavelength. ``model`` is the best-fit model
+    (:func:`~enuma.model.forward.model_flux`) when already computed.
     """
     if std_path is None:
         std_path = add_suffix(path, "std")
@@ -61,6 +61,7 @@ def plot_timeseries_residuals(result: FitResult, path: str | os.PathLike, *,
         resid = np.where(mask & (model != 0), obs / model, np.nan)
         resid_n = resid / np.nanmean(resid, axis=0, keepdims=True) - 1.0
         resid_std = np.nanstd(resid_n, axis=0)                              # (O, P)
+    resid_std[np.isfinite(resid_n).sum(axis=0) < 2] = np.nan      # one exposure has no scatter
 
     # A robust colour scale, symmetric about zero and shared by the orders.
     vmax = float(np.nanpercentile(np.abs(resid_n), 95)) or 1e-3
