@@ -236,7 +236,8 @@ The fit then runs in two stages:
 1. **Stage 1** fits the full model (atmosphere, instrument, continuum) on the
    orders that overlap any window. 
 2. **Stage 2** freezes the fitted atmosphere and fits only the per-order
-   continuum, resolution and wavelength solution of the remaining orders.
+   continuum, resolution (with ``fit_resolution_per_order``) and wavelength solution of
+   the remaining orders.
 
 The returned :class:`~enuma.inference.result.FitResult` covers every loaded order. Its
 ``losses`` and ``param_history`` describe stage 1.
@@ -380,7 +381,7 @@ return a :class:`~enuma.inference.result.FitResult` with the following fields:
        without line corrections.
    * - ``stellar``, ``stellar_history``
      - With the learned stellar template (``stellar_model="gp"``), the template, a
-       :class:`~enuma.inference.stellar.StellarTemplate`, and one dict per round of
+       :class:`~enuma.inference.stellar.StellarTemplate`, and one dict per star step of
        its fit (see :func:`~enuma.inference.fit.fit_nights`); ``None`` otherwise.
 
 

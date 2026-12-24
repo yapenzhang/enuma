@@ -66,12 +66,12 @@ def plot_spectrum(result: FitResult, path: str | os.PathLike, *,
     residuals = np.where(mask, obs - model, np.nan)                         # (O, P)
 
     n_orders = obs.shape[0]
-    n_cols = 3
-    n_rows = math.ceil(n_orders / n_cols)
+    orders_per_row = 3
+    n_rows = math.ceil(n_orders / orders_per_row)
     fig, axes = plt.subplots(n_rows * 2, 1, figsize=(14, 3.0 * n_rows), constrained_layout=True)
     for row, (fx, rx) in enumerate(axes.reshape(n_rows, 2)):
         rx.sharex(fx)
-        orders = range(row * n_cols, min(n_orders, row * n_cols + n_cols))
+        orders = range(row * orders_per_row, min(n_orders, (row + 1) * orders_per_row))
         for i in orders:
             # Labels on the first order only, so that the legend lists every curve once.
             lab_obs, lab_model, lab_tell, lab_cont = (
@@ -84,7 +84,7 @@ def plot_spectrum(result: FitResult, path: str | os.PathLike, *,
             fx.plot(wave[i], continuum[i], "C2:", label=lab_cont, alpha=0.8, linewidth=1)
             label = (f"RMS: {np.sqrt(np.nanmean(residuals[i] ** 2)) * 100:.2f}%"
                      if mask[i].any() else "all pixels masked")
-            # Every label starts with its order.
+            # Each label starts at the blue end of its order.
             rx.annotate(label, (wave[i][0], 0.85), xycoords=("data", "axes fraction"),
                         xytext=(20, 0), textcoords="offset points", fontsize="small", color="k")
 
@@ -126,10 +126,8 @@ def plot_profiles(result: FitResult, path: str | os.PathLike) -> None:
     ax_t.sharey(ax_vmr)
 
     # VMR: H2O with its offset (dex) per layer, the dry species with their scalar offset.
-    curves = [("h2o", h2o_dex)] if "h2o" in ctx.vmr_ref_centers else []
-    curves += list(params.dry_vmr_scalars.items())
-    free = result.fit_config.free_species
-    curves = [(species, dex) for species, dex in curves if species in free]
+    offsets = {"h2o": h2o_dex, **params.dry_vmr_scalars}
+    curves = [(s, dex) for s, dex in offsets.items() if s in result.fit_config.free_species]
     dry_sigma = {} if profile_info is None else profile_info.dry_sigma_dex
     for i, (species, dex) in enumerate(curves):
         color = f"C{i}"

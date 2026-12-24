@@ -6,7 +6,6 @@ from functools import partial
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 
 from enuma.backend import MATMUL_PRECISION
 from enuma.constants import MMW_DRY_AIR, MMW_H2O, NM_PER_CM
@@ -50,8 +49,7 @@ def layer_properties(params: ModelParameters, ctx: ModelContext
 
     vmr = {}
     for species, vmr_ref in ctx.vmr_ref_centers.items():
-        dex = (h2o_dex if species == "h2o"
-               else params.dry_vmr_scalars.get(species, jnp.array([0.0])))
+        dex = h2o_dex if species == "h2o" else params.dry_vmr_scalars.get(species, 0.0)
         vmr[species] = vmr_ref * (10.0 ** dex)
 
     m_ratio = 1.0 - vmr.get("h2o", jnp.zeros_like(t_centers)) * (1.0 - MMW_H2O / MMW_DRY_AIR)
@@ -67,7 +65,7 @@ def integrated_water_vapour(params: ModelParameters, ctx: ModelContext) -> float
     if "h2o" not in ctx.vmr_ref_centers:
         raise ValueError("The model has no H2O; add 'h2o' to FitConfig.species.")
     _, _, _, vmr = layer_properties(params, ctx)
-    return zenith_iwv_mm(np.asarray(vmr["h2o"]), np.asarray(ctx.p_ref_boundaries))
+    return zenith_iwv_mm(vmr["h2o"], ctx.p_ref_boundaries)
 
 
 def _optical_depth(params: ModelParameters, ctx: ModelContext,

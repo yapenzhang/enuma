@@ -43,7 +43,7 @@ _WAVE_PAD = 0.01
 
 class OpacityMesh(NamedTuple):
     """The (P, T) mesh of the cross-section grids, which every species shares: ascending
-    nodes, uniformly spaced in T, not necessarily in P."""
+    nodes, not necessarily uniform."""
 
     #: log10 of the pressure nodes (P in Ba = dyn/cm²), ``(n_P,)``.
     log_p: np.ndarray
@@ -83,11 +83,11 @@ class MeshPosition(NamedTuple):
 
     #: The four nodes about each layer, flat indices ``iP·n_T + iT``, ``(4, n_layers)``.
     corners: jnp.ndarray
-    #: The weight of the upper pressure node, linear in log P, ``(n_layers,)``.
+    #: The weight of the nodes at the higher pressure, linear in log P, ``(n_layers,)``.
     frac_p: jnp.ndarray
-    #: The temperature node below each layer (K), ``(n_layers,)``.
+    #: The colder of the temperature nodes about each layer (K), ``(n_layers,)``.
     t_lo: jnp.ndarray
-    #: The temperature node above each layer (K), ``(n_layers,)``.
+    #: The warmer of the temperature nodes about each layer (K), ``(n_layers,)``.
     t_hi: jnp.ndarray
 
 
@@ -114,7 +114,7 @@ def mesh_weights(ctx: ModelContext, p_centers: jnp.ndarray, t_centers: jnp.ndarr
     log_p = jnp.clip(jnp.log10(p_centers), log_p_nodes[0], log_p_nodes[-1])
     t = jnp.clip(t_centers, t_nodes[0], t_nodes[-1])
 
-    # Each node's weight is a cubic in the distance from the node below the layer.
+    # Each node's weight is a cubic in the layer's distance from the next lower log P or T node.
     below, weights = [], []
     for nodes, spline, x in ((log_p_nodes, ctx.opacity_splines.log_p, log_p),
                              (t_nodes, ctx.opacity_splines.t, t)):
@@ -142,10 +142,10 @@ def _read_cross_sections(dataset: h5py.Dataset, lo: int, hi: int, pool: ThreadPo
     """The rows ``lo:hi`` of ``dataset``, log10 of the cross sections in m² ``(n_wave, n_P,
     n_T)``, as cross sections in cm² ``(n_P, n_T, hi - lo)`` float32.
 
-    h5py decompresses on one thread. A chunked dataset whose only filter is deflate is
-    read here as raw chunks instead, which ``pool`` decompresses and converts in parallel
-    (zlib and NumPy release the GIL). Any other layout, or a chunk h5py cannot hand over
-    raw, is read by h5py in one block.
+    h5py decompresses on one thread. A chunked dataset with no filter but deflate is read
+    here as raw chunks instead, which ``pool`` decompresses and converts in parallel (zlib
+    and NumPy release the GIL). Any other layout, or a chunk h5py cannot hand over raw, is
+    read by h5py in one block.
     """
     chunks, shape, dtype = dataset.chunks, dataset.shape, dataset.dtype
     plist = dataset.id.get_create_plist()
@@ -205,12 +205,10 @@ def _load_grid(path: Path, wave_min: float, wave_max: float, pool: ThreadPoolExe
         wave = wave[lo:hi] * _NM_PER_M
         xsec = _read_cross_sections(f["log10(xsec)"], lo, hi, pool)
 
-    # The pressure nodes need not be uniform, but must ascend for the lookup.
+    # The pressure nodes must ascend for the lookup.
     if np.any(np.diff(p_nodes) < 0):
         by_pressure = np.argsort(p_nodes)
         p_nodes, xsec = p_nodes[by_pressure], xsec[by_pressure]
-    if not np.allclose(np.diff(t_nodes), t_nodes[1] - t_nodes[0]):
-        raise ValueError(f"The temperature nodes of {path} are not uniformly spaced.")
     mesh = OpacityMesh(np.log10(p_nodes), np.asarray(t_nodes, np.float64))
     # On the CPU the device array aliases the float32 buffer rather than copying it.
     return jax.device_put(xsec), mesh, wave
@@ -265,7 +263,7 @@ def slice_opacities(opacities: Opacities, obs_wave: np.ndarray) -> Opacities:
     i0 = int(np.searchsorted(opacities.wave, w_lo))
     i1 = int(np.searchsorted(opacities.wave, w_hi, side="right"))
     if i0 >= i1:
-        raise ValueError(f"No prebuilt opacity data in range {w_lo:.3f}-{w_hi:.3f} nm.")
+        raise ValueError(f"No opacity data over {w_lo:.3f}-{w_hi:.3f} nm in the opacities given.")
     grids = {s: g[..., i0:i1] for s, g in opacities.grids.items()}
     return Opacities(grids, opacities.mesh, opacities.wave[i0:i1])
 

@@ -90,9 +90,7 @@ class Information(NamedTuple):
     in order, each flattened, the profiles as their per-layer deviations, and the prior
     ``S_a^½`` of every element."""
 
-    #: The free sites, in the order of ``x``.
-    names: tuple[str, ...]
-    #: Each site's elements, a mask over ``x``.
+    #: Each free site's elements, a mask over ``x``, by site in the order of ``x``.
     spans: dict[str, np.ndarray]
     #: ``(m, m)`` ``S_a^½``, the GP factors on ``x_p`` and the prior σ on ``x_b``.
     Sa_sqrt: np.ndarray
@@ -119,8 +117,8 @@ class Information(NamedTuple):
             return _marginal_information(n_exp * self.KtSeK, self.Sa_sqrt, keep)
         on_shared = _marginal_information(self.KtSeK, self.Sa_sqrt, shared)
         if shared[keep].all():
-            s = np.flatnonzero(shared)
-            return _marginal_information(n_exp * on_shared, self.Sa_sqrt[np.ix_(s, s)], keep[s])
+            return _marginal_information(n_exp * on_shared,
+                                         self.Sa_sqrt[np.ix_(shared, shared)], keep[shared])
         KtSeK = self.KtSeK.copy()
         KtSeK[np.ix_(shared, shared)] += (n_exp - 1) * on_shared
         return _marginal_information(KtSeK, self.Sa_sqrt, keep)
@@ -156,7 +154,7 @@ def information_at(params: ModelParameters, ctx: ModelContext, config: ModelConf
     # Whether a night shares each element (else it has one per exposure).
     shared = np.repeat([not config.lead(name) for name in names], np.diff(edges))
     p, c, e, m = middle_exposure(params, ctx, config, err, mask)
-    return Information(names, spans, block_diag(*blocks), shared, max(config.n_exp, 1),
+    return Information(spans, block_diag(*blocks), shared, max(config.n_exp, 1),
                        information_matrix(p, c, config, e, m, names))
 
 
@@ -208,14 +206,14 @@ def _line_tangents(ctx: ModelContext, config: ModelConfig, names: tuple[str, ...
     ``K``, element ``rows[k]`` at pixel ``cols[k]`` of the flattened spectrum.
     """
     tables = ctx.line_tables
-    window = np.concatenate([np.asarray(tables.lines.window if name == LINE_STRENGTH
-                                        else tables.shape_lines.window) for name in names])
+    window = np.concatenate([tables.lines.window if name == LINE_STRENGTH
+                             else tables.shape_lines.window for name in names])
     wave, obs = np.asarray(ctx.model_wave), np.asarray(ctx.obs_wave)
     n_orders, n_pix = obs.shape
     kernel = (np.shape(ctx.lsf_kernel)[0] if config.lsf_profile == "custom"
               else config.lsf_kernel_width) // 2
     # Pixels either side that the wavelength solution may bring in (the fit warns of
-    # coefficients further out than this allows), and one for the bin.
+    # coefficients further out than this allows), one for the pixel's bin and one to spare.
     margin = int(np.ceil(config.priors.wave_shift.polynomial_bound(config.n_wave_coeffs))) + 2
     lo = np.clip(window[:, 0] - kernel, 0, wave.size - 1)
     hi = np.clip(window[:, 1] + kernel, 1, wave.size)                 # model samples [lo, hi)

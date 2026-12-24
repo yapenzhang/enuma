@@ -80,7 +80,7 @@ class _ShatInv:
             is_e = ~is_s
             rows = place_in_s[index[is_s]]
             self.Shat_inv_ss[np.ix_(rows, rows)] += KtSeK_e[np.ix_(is_s, is_s)]
-            if not is_e.any():                          # a single exposure
+            if not is_e.any():                          # one exposure, or nothing per exposure
                 continue
             Shat_inv_ee = KtSeK_e[np.ix_(is_e, is_e)] + np.diag(Sa_inv[index[is_e]])
             Shat_inv_se = np.zeros((self.shared.size, int(is_e.sum())))   # rows in x_s's order
@@ -95,7 +95,7 @@ class _ShatInv:
         # and, with dx_e substituted, the rows of x_s
         #     [A_ss − Σ_e A_se A_ee⁻¹ A_es] dx_s = r_s − Σ_e A_se A_ee⁻¹ r_e.     (2)
         A_ss = self.Shat_inv_ss + damping * np.diag(self.Sa_inv[self.shared])
-        r_s = r[self.shared].copy()
+        r_s = r[self.shared]                                # a copy
         eliminated = []
         for index, Shat_inv_ee, Shat_inv_se in self.own:
             A_ee = Shat_inv_ee + damping * np.diag(self.Sa_inv[index])
@@ -106,7 +106,7 @@ class _ShatInv:
             r_s -= Shat_inv_se @ Aee_inv_r
             eliminated.append((index, Aee_inv_r, Aee_inv_Aes))
         dx = np.empty_like(r)
-        dx_s = np.linalg.solve(A_ss, r_s) if r_s.size else r_s   # (2)
+        dx_s = np.linalg.solve(A_ss, r_s)                   # (2)
         dx[self.shared] = dx_s
         for index, Aee_inv_r, Aee_inv_Aes in eliminated:
             dx[index] = Aee_inv_r - Aee_inv_Aes @ dx_s          # (1)

@@ -1,12 +1,12 @@
 """Line corrections at run time: the lines a fit corrects and the optical depth they add on
 the model grid.
 
-The line tables, built offline by :mod:`enuma.model.linelist`, hold every line as the
-opacity grids do, at each (P, T) node. A strength correction scales a line's core, taken
-from the tables, and its far wing, the Voigt profile to second order in the widths. The
-lines whose width and shift are corrected too (the shape lines) are computed in every
-layer instead. The formulas of the grids are written here once, for NumPy (the tables)
-and JAX (the fit).
+The line tables, built offline by :mod:`enuma.model.linelist`, hold the parameters of the
+strong lines and their strength at every (P, T) node of the opacity grids. A strength
+correction scales a line's core, computed once at the nodes, and its far wing, the Voigt
+profile to second order in the widths. The lines whose width and shift are corrected too
+(the shape lines) are computed in every layer instead. The formulas of the grids are
+written here once, for NumPy (the tables) and JAX (the fit).
 """
 
 from collections.abc import Sequence
@@ -26,18 +26,27 @@ from enuma.model.voigt import hjert
 from enuma.priors import Priors
 
 __all__ = [
+    "T_REF",
+    "WING_CUTOFF",
+    "lorentz_width",
+    "doppler_width",
+    "wing_normalisation",
+    "mixing_ratio",
     "CorrectedLines",
     "CoreWindows",
     "WingChunks",
     "LineTables",
+    "line_table_path",
     "load_line_tables",
     "subset_lines",
     "line_optical_depth",
 ]
 
 # Conventions of the pyROX run that made the opacity grids.
-T_REF = 296.0                   # K, reference temperature of the listed strengths
-WING_CUTOFF = 25.0              # cm⁻¹ from the line centre
+#: Reference temperature of the listed line strengths (K).
+T_REF = 296.0
+#: Distance from a line's centre at which the grids cut off its wings (cm⁻¹).
+WING_CUTOFF = 25.0
 
 _WING_CHUNK = 128               # far wings are evaluated in chunks of this many samples
 # A line's far wing reaches to where a strength correction of _WING_CORRECTION, seen at
@@ -123,7 +132,7 @@ class CorrectedLines(NamedTuple):
     row: jnp.ndarray
     #: ``(n,)`` line centre (cm⁻¹, vacuum).
     nu: jnp.ndarray
-    #: ``(n,)`` listed strength at 296 K.
+    #: ``(n,)`` listed strength at 296 K, cm⁻¹/(molecule cm⁻²).
     sw: jnp.ndarray
     #: ``(n,)`` peak optical depth through the reference column.
     tau_peak: jnp.ndarray
@@ -170,8 +179,8 @@ class CorrectedLines(NamedTuple):
 
 class CoreWindows(NamedTuple):
     """The cores of lines that share one window width: which lines, the samples of each
-    core, and the lines' cross sections there at every node as the grids hold them (none
-    for the shape lines, whose cores are computed in every layer)."""
+    core, and the lines' cross sections there at every node as the grids hold them (None
+    in ``LineTables.shape_cores``, which are computed in every layer)."""
 
     #: ``(n,)`` rows of ``LineTables.lines``.
     rows: jnp.ndarray
@@ -220,7 +229,8 @@ class LineTables(NamedTuple):
     shape_cores: tuple[CoreWindows, ...]
     #: The shape lines' far wings, computed in every layer.
     shape_wings: WingChunks
-    #: ``(n_species, n_layers)`` the mixing ratio that self-broadens each layer.
+    #: ``(n_species, n_layers)`` the mixing ratio of each species in the reference atmosphere of
+    #: the grids, not the fit's, which self-broadens its lines.
     self_mixing: jnp.ndarray
 
     @property
@@ -277,34 +287,33 @@ def _read_line_tables(species: Sequence[str], model_wave: np.ndarray, tau_min: f
             half = g["half"][:].astype(np.int64)
             keep = ((center - half >= 0) & (center + half < model_wave.size)
                     & (g["tau_peak"][:] >= tau_min))
-            rows = np.flatnonzero(keep)
-            if not rows.size:
+            n = int(keep.sum())
+            if n == 0:
                 continue
-            lo, hi = int(rows[0]), int(rows[-1]) + 1
-            inside = keep[lo:hi]
 
             def read(key):
                 """Column ``key`` of the lines kept."""
-                return g[key][lo:hi][inside]
+                return g[key][:][keep]
 
             nu = read("nu")
             columns.append(dict(
-                species=np.full(rows.size, s_index), iso=read("iso").astype(np.int64),
+                species=np.full(n, s_index), iso=read("iso").astype(np.int64),
                 row=read("row").astype(np.int64), nu=nu, sw=read("sw"),
                 tau_peak=read("tau_peak").astype(np.float64),
                 prior=np.stack([read(k).astype(np.float64)
                                 for k in ("prior_strength", "prior_width", "prior_shift")],
                                axis=1),
-                center=center[rows], half=half[rows], gamma_ref=read("gamma_ref"),
+                center=center[keep], half=half[keep], gamma_ref=read("gamma_ref"),
                 gamma_air=read("gamma_air"), gamma_self=read("gamma_self"), n_air=read("n_air"),
                 delta_air=read("delta_air"), gamma_nat=read("a") / (4.0 * np.pi * C_CGS),
                 doppler=doppler_width(nu, 1.0, read("mass")),
-                strength=read("strength").reshape(rows.size, p_nodes.size * t_nodes.size)))
+                strength=read("strength").reshape(n, p_nodes.size * t_nodes.size)))
             reference[s_index] = (f["reference/log10_pressure"][:], f["reference/log10_vmr"][:])
     if not columns:
-        raise ValueError("No line of the line tables lies on the model grid: build them "
-                         "(enuma.model.linelist.build_line_table) or turn the line "
-                         "corrections off.")
+        raise ValueError("No line of the line tables on the model grid has a peak optical depth "
+                         f"of {tau_min} or more: build the tables "
+                         "(enuma.model.linelist.build_line_table), lower "
+                         "line_strength_tau_min or turn the line corrections off.")
     return ({key: np.concatenate([c[key] for c in columns]) for key in columns[0]},
             reference, *axes)
 
@@ -319,7 +328,7 @@ def _core_cross_sections(nu_window, nu_center, gamma_l, gamma_g, strength):
 
 def load_line_tables(species: Sequence[str], model_wave: np.ndarray, p_layers: np.ndarray,
                      mesh: OpacityMesh, *, strength_tau_min: float,
-                     shape_tau_min: float | None = None, priors: Priors | None = None,
+                     shape_tau_min: float | None = None, priors: Priors = Priors(),
                      line_dir: str | None = None, opacity_dir: str | None = None
                      ) -> LineTables:
     """Put on the device the lines a fit corrects.
@@ -330,11 +339,11 @@ def load_line_tables(species: Sequence[str], model_wave: np.ndarray, p_layers: n
         p_layers: ``(n_layers,)`` the layer pressures (Ba).
         mesh: the (P, T) mesh of the opacity grids, which the line tables must share.
         strength_tau_min: the smallest peak optical depth of a line with a strength
-            correction.
+            correction; the tables hold no line below their ``tau_min``.
         shape_tau_min: the smallest peak optical depth of a line that also has a width and
             a shift correction, and is computed in every layer; None for no such line.
         priors: its ``line_strength``, ``line_width`` and ``line_shift`` replace the prior
-            σ of the line tables for the species they name.
+            σ of the line tables, for every species or for those they name.
         line_dir, opacity_dir: where the line tables and the opacity grids are; by default
             ``lines/`` and ``opacities/`` of the data directory.
     """
@@ -357,11 +366,11 @@ def load_line_tables(species: Sequence[str], model_wave: np.ndarray, p_layers: n
         _WING_CORRECTION * _WING_AIRMASS / _WING_FLOOR * columns["tau_peak"]))
     step = float(np.median(np.diff(np.log(model_wave))))
     extent = np.maximum(half, np.ceil(reach / (columns["nu"] * step)).astype(np.int64))
-    # The priors' σ replace the tables' for the species they name.
+    # The priors' σ replace the tables' where they are given.
     for s_index, name in enumerate(species):
         rows = columns["species"] == s_index
         for k, correction in enumerate(("strength", "width", "shift")):
-            sigma = None if priors is None else priors.line_sigma_for(correction, name)
+            sigma = priors.line_sigma_for(correction, name)
             if sigma is not None:
                 columns["prior"][rows, k] = sigma
     lines = CorrectedLines(**columns, extent=extent)
@@ -500,9 +509,10 @@ def line_optical_depth(tables: LineTables, nu_grid: jnp.ndarray, log_strength: j
                                      chunks.start[:, None] + _WING_CHUNK, wing, windows)
         return tau + padded[_WING_CHUNK:-_WING_CHUNK]
 
-    # Every line as the grids hold it, core and far wing, times c = e^ln(S/S_list) − 1. A
-    # core is the node cross sections, float32 as the grids, contracted with the node
-    # columns of the line's species.
+    # Every line as the grids hold it, core and far wing, times c = S/S_list − 1; c = −1
+    # takes the shape lines out of the grids' optical depth, to be added below as
+    # corrected. A core is the node cross sections, float32 as the grids, contracted with
+    # the node columns of the line's species.
     c = jnp.expm1(log_strength).at[tables.shape_rows].set(-1.0)
     tau = jnp.zeros(n_grid, nu_grid.dtype)
     for cores in tables.cores:
@@ -519,15 +529,17 @@ def line_optical_depth(tables: LineTables, nu_grid: jnp.ndarray, log_strength: j
     # The shape lines: the corrected line in every layer, not from the grids' nodes. Their
     # width and shift corrections on every line, 0 on the others.
     on_lines = jnp.zeros(lines.nu.shape[0], nu_grid.dtype)
-    scale = jnp.exp(log_strength)
-    width = jnp.exp(on_lines.at[tables.shape_rows].set(log_width))
+    strength_ratio = jnp.exp(log_strength)                                  # S / S_list
+    width_ratio = jnp.exp(on_lines.at[tables.shape_rows].set(log_width))    # γ / γ_list
     shifts = lines.nu * on_lines.at[tables.shape_rows].set(shift_kms) / C_KMS   # cm⁻¹, red
     p = p_centers / BA_PER_PA                                               # Pa
     x = tables.self_mixing[lines.species]
     nu_center, gamma_0, gamma_g = _voigt_parameters(lines, p / ATM, t_centers, x)   # (n, L)
-    _, gamma_l, _ = _voigt_parameters(lines, p / ATM, t_centers, x, scale=width[:, None])
-    # A line's strength in a layer comes from the four nodes about it: linear in log P,
-    # and ln S linear in 1/T, as the Boltzmann factor is.
+    _, gamma_l, _ = _voigt_parameters(lines, p / ATM, t_centers, x, scale=width_ratio[:, None])
+    # A line's strength in a layer is interpolated between the four nodes about it,
+    # linearly in log P and in 1/T: ln S, as the Boltzmann factor is an exponential of 1/T,
+    # or S itself for a line that the grid lacks at some node (dropped, or merged into a
+    # neighbour).
     corner, f_p, t_lo, t_hi = position
     t = jnp.clip(t_centers, t_lo, t_hi)
     f_t = (1.0 / t - 1.0 / t_lo) / (1.0 / t_hi - 1.0 / t_lo)
@@ -536,21 +548,22 @@ def line_optical_depth(tables: LineTables, nu_grid: jnp.ndarray, log_strength: j
     log_s = jnp.einsum("cl,ncl->nl", weight,
                        jnp.log(jnp.where(strength > 0.0, strength, 1.0))[:, corner])
     linear = jnp.einsum("cl,ncl->nl", weight, strength[:, corner])
-    column = columns[lines.species] * jnp.where(jnp.all(strength > 0.0, axis=1)[:, None],
-                                                jnp.exp(log_s), linear)    # N S, (n, L)
+    column_strength = columns[lines.species] * jnp.where(
+        jnp.all(strength > 0.0, axis=1)[:, None], jnp.exp(log_s), linear)   # N S, (n, L)
 
     for cores in tables.shape_cores:
         r = cores.rows
         amplitude, profile = _voigt(nu_grid[cores.channels][:, None, :],
                                     nu_center[r] - shifts[r][:, None], gamma_l[r], gamma_g[r],
-                                    column[r] * wing_normalisation(gamma_l[r]))
+                                    column_strength[r] * wing_normalisation(gamma_l[r]))
         own = jnp.einsum("nl,nlw->nw", amplitude, profile)                  # over the layers
-        tau = tau.at[cores.channels].add(scale[r][:, None] * own)
+        tau = tau.at[cores.channels].add(strength_ratio[r][:, None] * own)
 
     # Their far wings: the sums over the layers, the width scaling γ_L whole.
     A, B, C, D = (term.sum(axis=1) for term in _wing_terms(
-        column * wing_normalisation(gamma_0), gamma_0, gamma_g, nu_center - lines.nu[:, None]))
+        column_strength * wing_normalisation(gamma_0), gamma_0, gamma_g,
+        nu_center - lines.nu[:, None]))
     tau = add_far_wing(tau, tables.shape_wings, lines.nu + D / jnp.maximum(A, 1e-300) - shifts,
-                       scale * width * A / jnp.pi,
-                       scale * (1.5 * width * B - width ** 3 * C) / jnp.pi)
+                       strength_ratio * width_ratio * A / jnp.pi,
+                       strength_ratio * (1.5 * width_ratio * B - width_ratio ** 3 * C) / jnp.pi)
     return tau

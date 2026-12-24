@@ -198,7 +198,7 @@ def _line_list(species: str, input_dir: Path, par_file: str | None):
     ``molparam.csv``, in its order, numbered with a single digit and with a partition sum
     file ``q<global id>.txt``."""
     if par_file is not None:
-        par = Path(par_file) if Path(par_file).is_absolute() else input_dir / par_file
+        par = input_dir / par_file              # par_file itself when it is absolute
     else:
         found = sorted(input_dir.glob("hitran_numbering_atm_*.par"))
         if len(found) != 1:
@@ -429,7 +429,7 @@ def build_line_table(species: str, input_dir: str | os.PathLike, *, opacity_dir:
     the table holds its parameters, its peak optical depth, the half-width of its core
     window, its prior σ and its strength at every (P, T) node of the opacity grid, after
     the grid's merges. A fit computes the line from these as the grid holds it, and in
-    every layer when it computes the line exactly
+    every layer when it also corrects the line's width or shift
     (:func:`~enuma.model.lines.load_line_tables`).
 
     Args:

@@ -30,14 +30,15 @@ class FitConfig:
     #: Species in the forward model; each needs an opacity grid
     #: ``<opacity_dir>/<species>.hdf5``.
     species: tuple[str, ...] = ("h2o", "co2", "n2o", "ch4", "co", "o3", "o2", "no")
-    #: The species of ``species`` whose columns are free; ``None`` frees every one, an
-    #: empty tuple none (all held at the reference VMR).
+    #: The species of ``species`` to fit, H2O by its profile and the others by their column;
+    #: ``None`` fits every one, an empty tuple none (all held at their prior means).
     fit_species: tuple[str, ...] | None = None
 
     # ---- Priors ----
-    #: The prior of every free parameter (:class:`~enuma.priors.Priors`); a parameter starts
-    #: at its prior mean and stays there when its ``fit_*`` toggle is off, e.g.
-    #: ``priors=Priors(rv=Normal(20.9, 2.0), resolution=LogNormal(60_000))``.
+    #: The prior of every free parameter (:class:`~enuma.priors.Priors`), e.g.
+    #: ``priors=Priors(rv=Normal(20.9, 2.0), resolution=LogNormal(60_000))``. A parameter
+    #: starts at its prior mean (a free continuum at its best fit to the data) and stays
+    #: there when its ``fit_*`` toggle is off.
     priors: Priors = Priors()
 
     # ---- Atmosphere ----
@@ -154,7 +155,8 @@ class FitConfig:
     #: error of the line position or of its pressure shift.
     fit_line_shifts: bool = False
     #: A line gets a strength correction when its peak optical depth through the
-    #: reference column of the line tables reaches this.
+    #: reference column of the line tables reaches this. The tables hold no line below
+    #: their own ``tau_min`` (0.05), so a lower value adds none.
     line_strength_tau_min: float = 0.05
     #: A line gets a width and a shift correction when its peak optical depth reaches this
     #: (only a strong line's wings show its width); at least ``line_strength_tau_min``.
@@ -182,8 +184,9 @@ class FitConfig:
 
     # ---- Data selection ----
     #: Optional ``((min_nm, max_nm), ...)`` windows; the full fit runs on the orders they
-    #: overlap, then the atmosphere is held and the continuum, LSF and wavelength solution
-    #: of the other orders are fitted. ``None`` fits every order at once.
+    #: overlap, then the other orders get their continuum, their wavelength solution and,
+    #: with ``fit_resolution_per_order``, their departure in R, everything else held.
+    #: ``None`` fits every order at once.
     fit_windows: tuple[tuple[float, float], ...] | None = None
     #: Pixels whose normalised flux is below this (saturated line cores) are masked out
     #: of the likelihood.
@@ -216,8 +219,7 @@ class FitConfig:
 
     @property
     def free_species(self) -> tuple[str, ...]:
-        """The species whose columns are free, ``fit_species`` or every species when it is
-        None."""
+        """The species that are fitted, ``fit_species`` or every species when it is None."""
         return self.species if self.fit_species is None else self.fit_species
 
     @property
@@ -239,8 +241,13 @@ class FitConfig:
                                 f"the string {value!r}.")
             if value is not None:
                 object.__setattr__(self, name, tuple(s.lower() for s in value))
-        for name in ("lsf_profile", "reference_profile_source", "stellar_model"):
-            object.__setattr__(self, name, getattr(self, name).lower())
+        for name, choices in (("lsf_profile", LSF_PROFILE_CHOICES),
+                              ("reference_profile_source", REFERENCE_PROFILE_CHOICES),
+                              ("stellar_model", STELLAR_MODEL_CHOICES)):
+            value = getattr(self, name).lower()
+            if value not in choices:
+                raise ValueError(f"Unknown {name} {value!r}. Choices: {choices}.")
+            object.__setattr__(self, name, value)
         # A kernel file selects the empirical LSF, so that the model only has to test
         # lsf_profile == "custom".
         if self.lsf_kernel_file is not None:
@@ -248,12 +255,6 @@ class FitConfig:
         elif self.lsf_profile == "custom":
             raise ValueError("lsf_profile='custom' requires lsf_kernel_file (a 2-column "
                              "velocity[km/s], amplitude text file).")
-        for name, choices in (("lsf_profile", LSF_PROFILE_CHOICES),
-                              ("reference_profile_source", REFERENCE_PROFILE_CHOICES),
-                              ("stellar_model", STELLAR_MODEL_CHOICES)):
-            value = getattr(self, name)
-            if value not in choices:
-                raise ValueError(f"Unknown {name} {value!r}. Choices: {choices}.")
         for name, minimum in (("n_layers", 4), ("continuum_n_nodes", 4), ("n_wave_coeffs", 1),
                               ("n_resolution_coeffs", 1), ("max_iterations", 0),
                               ("line_max_parameters", 1), ("stellar_template_error", 0),

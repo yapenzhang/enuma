@@ -51,22 +51,19 @@ def plot_timeseries_residuals(result: FitResult, path: str | os.PathLike, *,
     if wave.ndim == 3:                            # a wavelength solution per exposure
         wave = wave.mean(axis=0)
     obs, mask = result.data.flux, result.obs_mask                       # (N, O, P)
-    full = np.asarray(model if model is not None
-                      else model_flux(result.params, result.context, result.config))
+    model = np.asarray(model if model is not None
+                       else model_flux(result.params, result.context, result.config))
     n_exp, n_orders, _ = obs.shape
     # Masked and zero-model pixels are NaN, and a pixel masked in every exposure has an
     # empty mean and standard deviation: the NaN-aware plotting handles both.
-    with np.errstate(divide="ignore", invalid="ignore"):
-        resid = np.where(mask & (full != 0), obs / full, np.nan)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
+        resid = np.where(mask & (model != 0), obs / model, np.nan)
         resid_n = resid / np.nanmean(resid, axis=0, keepdims=True) - 1.0
         resid_std = np.nanstd(resid_n, axis=0)                              # (O, P)
 
     # A robust colour scale, symmetric about zero and shared by the orders.
-    vmax = np.nanpercentile(np.abs(resid_n), 95)
-    if not np.isfinite(vmax) or vmax == 0:
-        vmax = float(np.nanmax(np.abs(resid_n)) or 1e-3)
+    vmax = float(np.nanpercentile(np.abs(resid_n), 95)) or 1e-3
 
     fig, axes = plt.subplots(nrows=n_orders, ncols=1, figsize=(13, max(3.0, 2.6 * n_orders)),
                              sharex=False, constrained_layout=True)
@@ -204,7 +201,7 @@ def plot_timeseries_parameters(result: FitResult, path: str | os.PathLike) -> No
     if has_h2o:
         amp_h = np.linalg.norm(np.asarray(ctx.h2o_basis), axis=1)
         active |= amp_h >= 0.05 * amp_h.max()
-    t_col = 100.0 * np.nanmean(t_dev[active], axis=0)          # (N,) percent
+    t_mean = 100.0 * np.nanmean(t_dev[active], axis=0)         # (N,) percent
 
     n_panels = 3 if has_h2o else 2
     fig, axes = plt.subplots(1, n_panels, figsize=(5 * n_panels, 4), sharex=True,
@@ -233,8 +230,8 @@ def plot_timeseries_parameters(result: FitResult, path: str | os.PathLike) -> No
     axes[0].legend(fontsize="x-small", ncol=2)
 
     if has_h2o:
-        h2o_col = np.nanmean(10.0 ** h2o_dex[active], axis=0)      # (N,) ratio
-        axes[1].plot(x, h2o_col, "C0.-", lw=1.2)
+        h2o_mean = np.nanmean(10.0 ** h2o_dex[active], axis=0)     # (N,) ratio
+        axes[1].plot(x, h2o_mean, "C0.-", lw=1.2)
         axes[1].set(ylabel="Mean H2O / reference", title="H2O column")
 
     # The airmass on a twin axis of the dry-species and H2O panels.
@@ -244,7 +241,7 @@ def plot_timeseries_parameters(result: FitResult, path: str | os.PathLike) -> No
         twin.set_ylabel("airmass", color="0.5", fontsize="small")
         twin.tick_params(axis="y", labelcolor="0.5", labelsize="small")
 
-    axes[-1].plot(x, t_col, "C3.-", lw=1.2)
+    axes[-1].plot(x, t_mean, "C3.-", lw=1.2)
     axes[-1].set(ylabel=r"Mean $\Delta T/T_{\rm ref}$ [%]", title="Temperature")
 
     for ax in axes:

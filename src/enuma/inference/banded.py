@@ -9,8 +9,9 @@ sub-diagonal blocks ``M[k + 1, k]`` (the super-diagonal ones are their transpose
 lower-triangular blocks ``L[k, k]``, and ``Ls`` ``(K − 1, B, B)``, the blocks
 ``L[k + 1, k]``.
 
-Every function is a ``lax.scan`` over the K blocks: jit-compatible, differentiable,
-``O(K·B³)``, and batched over leading axes with ``jax.vmap``. The learned stellar template
+Every function is jit-compatible and differentiable, and batched over leading axes with
+``jax.vmap``. The factorisation, the solve and the diagonal of the inverse are
+``lax.scan`` loops over the K blocks, at most ``O(K·B³)``. The learned stellar template
 (:mod:`enuma.inference.stellar`) solves its normal equations with it.
 """
 
@@ -129,8 +130,8 @@ def jacobi_scale(diag: jnp.ndarray, sub: jnp.ndarray
                  ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
     """The symmetric scaling ``M̃ = S M S``, ``S = diag(1/√M_jj)``, which gives ``M̃`` a unit
     diagonal (better conditioned): ``(diag̃, sub̃, s)``, with ``s`` ``(K, B)`` the diagonal of
-    ``S``. Undo it with ``x = s · x̃`` for solves, ``ln det M = ln det M̃ − 2 Σ ln s`` and
-    ``diag(M⁻¹) = s² · diag(M̃⁻¹)``."""
+    ``S``. ``M x = r`` is ``M̃ x̃ = s · r`` with ``x = s · x̃``,
+    ``ln det M = ln det M̃ − 2 Σ ln s`` and ``diag(M⁻¹) = s² · diag(M̃⁻¹)``."""
     s = 1.0 / jnp.sqrt(jnp.diagonal(diag, axis1=-2, axis2=-1))
     diag_s = s[:, :, None] * diag * s[:, None, :]
     sub_s = s[1:, :, None] * sub * s[:-1, None, :]

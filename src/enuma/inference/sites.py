@@ -3,7 +3,8 @@ its shape, its Normal prior and its ``fit_*`` toggle.
 
 Every prior comes from ``config.priors``, the :class:`~enuma.priors.Priors` of
 :attr:`FitConfig.priors <enuma.config.FitConfig.priors>`, directly or, for the T and H2O
-profiles and the line corrections, through the context the setup built from it.
+profiles and the line corrections, through the context the setup built from it. A line
+correction takes the σ of its line table where the priors give none.
 """
 
 from collections.abc import Callable
@@ -36,7 +37,8 @@ class Param:
 
     ``shape`` and ``prior`` are functions of ``(ctx, config)``, where ``config.lead(name)``
     prepends the per-exposure ``(N,)`` axis of the sites that carry one. The fit starts
-    from the prior mean (:meth:`init`).
+    from the prior mean (:meth:`init`), but for a free continuum, which it first fits to the
+    data.
     """
 
     #: The name, a field of :class:`~enuma.state.ModelParameters` or ``dry_vmr_<species>``.
@@ -67,7 +69,8 @@ class Param:
 
 def _scalar(name: str, prior_field: str, is_free: Callable[[FitConfig], bool]) -> Param:
     """A site of one element under ``config.priors.<prior_field>``: a
-    :class:`~enuma.priors.Normal`, or a :class:`~enuma.priors.LogNormal` on the site's log."""
+    :class:`~enuma.priors.Normal`, or the :class:`~enuma.priors.LogNormal` of the parameter
+    whose ln the site is."""
     def prior(ctx, config):
         distribution = getattr(config.priors, prior_field)
         return distribution.loc, distribution.sigma
@@ -121,7 +124,7 @@ _RESOLUTION_LEVEL = Param(
     "resolution_level",
     shape=lambda ctx, config: config.lead("resolution_level"),
     prior=lambda ctx, config: (float(np.log(config.priors.resolution.median / R_UNIT)),
-                               float(config.priors.resolution.sigma)),
+                               config.priors.resolution.sigma),
     is_free=lambda fit_config: fit_config.fit_resolution and fit_config.lsf_profile != "custom",
 )
 _RESOLUTION_DISPERSION = _scalar(

@@ -50,7 +50,8 @@ class FitResult(NamedTuple):
 
     #: Best-fit (MAP) parameters, free and pinned.
     params: ModelParameters
-    #: Loss (−ln posterior up to a constant) at the start and after every iteration.
+    #: Loss (−ln posterior up to a constant) at the start and after every iteration, of stage 1
+    #: in a windowed fit, of every telluric step in turn with the learned template.
     losses: list[float]
     #: The spectra the fit used, masked and normalised
     #: (:func:`~enuma.observation.prepare_spectra`).
@@ -65,12 +66,13 @@ class FitResult(NamedTuple):
     #: The noise σ of every pixel in ``S_ε``, ``data.err`` with the NewEra template's error
     #: added in quadrature when the fit adds it (``FitConfig.stellar_template_error``).
     obs_err: np.ndarray
-    #: Traces ``{site: trace}`` of the free sites at the start and after every iteration;
-    #: ``None`` for a loaded fit.
+    #: Traces ``{site: trace}`` of the free sites at the start and after every iteration, of
+    #: stage 1 in a windowed fit, of the last telluric step with the learned template (``None``
+    #: without one); ``None`` for a loaded fit.
     param_history: dict[str, np.ndarray] | None = None
     #: The learned stellar template (``stellar_model="gp"``); ``None`` otherwise.
     stellar: StellarTemplate | None = None
-    #: One dict per round of the template fit (:func:`~enuma.inference.fit.fit_nights`);
+    #: One dict per star step of the template fit (:func:`~enuma.inference.fit.fit_nights`);
     #: ``None`` otherwise.
     stellar_history: list[dict] | None = None
     #: What the spectrum measures of the T and H2O profiles and the dry-species columns.
@@ -152,7 +154,9 @@ def likelihood_mask(data: Spectra, fit_config: FitConfig) -> np.ndarray:
     return data.mask & (data.flux >= fit_config.saturation_mask_threshold)
 
 
-# The context fields the fit chose from the data, which save_model_params keeps.
+# The context fields that load_model_params, which sets the model up without the star, may not
+# give back: the profile modes, the star's template, the barycentric RV of a single exposure
+# and, after a windowed fit, the ln R references of its stage 1.
 _SAVED_CONTEXT = ("temp_basis", "h2o_basis", "baryrv", "stellar_template", "res_ref")
 # The fields of FitResult that save_model_params keeps as they are.
 _SAVED_FIELDS = ("losses", "config", "fit_config", "stellar", "stellar_history",
@@ -303,7 +307,7 @@ def telluric_at_airmass(result: FitResult, airmass: float | np.ndarray, *,
         logger.warning("The line-of-sight winds stay those of the fitted pointing.")
 
     # The new values replace the context's with arrays of their shape and type, so that
-    # the jitted model compiled for the fit serves every airmass.
+    # the model, compiled once, serves every airmass.
     airmass = np.broadcast_to(airmass, shape)
     fit_airmass = np.asarray(ctx.airmass)
     out = np.empty(shape + np.shape(ctx.obs_wave))

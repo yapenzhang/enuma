@@ -111,8 +111,8 @@ def _download_gdas_grib(local_path: str, cycle: dt.datetime) -> None:
 
 def _q_from_rh(rh_pct, t_k, p_hpa):
     """Specific humidity (kg/kg) from relative humidity (%): over water above 0 °C, over ice
-    below −20 °C, mixed between; above the 10 hPa level, held at its value on the highest
-    level below it."""
+    below −20 °C, mixed between. Levels at less than 10 hPa take the value of the highest
+    level below them; the humidity is at least 1e-6 kg/kg."""
     es_water = saturation_vapour_pressure(t_k)
     es_ice = 611.21 * np.exp(22.587 * (t_k - 273.16) / (t_k + 0.7))      # Pa
     w = np.clip((t_k - 253.16) / 20.0, 0.0, 1.0)

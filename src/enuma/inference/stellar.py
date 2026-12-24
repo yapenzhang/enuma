@@ -2,7 +2,7 @@
 integrated out exactly.
 
 The template is a row of node values ``β`` per order in the stellar rest frame, joined by
-straight lines. At fixed tellurics the model is affine in ``β``:
+straight lines. At fixed tellurics the model of exposure ``n`` is affine in ``β``:
 ``model_n(β) = model_n(β⁰) + A_n (β − β⁰)``. Under the prior ``β ~ N(β_ref, Q⁻¹)``, a
 Matérn-3/2 field about the reference spectrum with a banded precision ``Q``, the
 posterior mean ``m`` solves::
@@ -63,6 +63,8 @@ _CHUNK_PIXELS = 32
 _WAVE_SHIFT_MARGIN_PIX = 16.0
 # Quadrature points for the Matérn normalisation integral.
 _N_QUAD = 4096
+# L-BFGS iterations of the evidence fit.
+_HYPER_ITERATIONS = 20
 # Bounds that keep the hyperparameters in a sane range during their fit, in the order of
 # the fields of Hyper. ℓ below ~1 km/s (the thermal width of stellar lines) stops being
 # line-like; above ~10 km/s the template would start to take over continuum-scale structure.
@@ -119,6 +121,7 @@ def _node_sizes(model_wave: np.ndarray, obs_waves: Sequence[np.ndarray], node_km
     pix_samples = max(float(np.max(np.diff(np.log(w), axis=1)))
                       for w in obs_waves) / dlnlam
     support = lsf_kernel_width + math.ceil(pix_samples) + 4     # model samples a pixel sees
+    # The nodes a pixel sees, with 6 to spare, in multiples of 8.
     block = 8 * math.ceil((math.ceil(support / stride) + 6) / 8)
     return dlnlam, stride, pix_samples, block, block // 2 + 2
 
@@ -145,10 +148,6 @@ def template_nodes(model_waves: Sequence[np.ndarray], obs_waves: Sequence[np.nda
             (:func:`mask_order_overlaps` masks them apart); other order edges keep their
             full pixel span.
     """
-    shapes = {np.shape(w) for w in obs_waves}
-    if len(shapes) != 1:
-        raise NotImplementedError("All nights must share the instrument setting (same "
-                                  f"order/pixel layout); got shapes {sorted(shapes)}.")
     # The widest pixel sets the block size and the node margins.
     dlnlam, stride, pix_samples, block, room = _node_sizes(model_waves[0], obs_waves,
                                                            node_kms, lsf_kernel_width)
@@ -275,8 +274,7 @@ def mask_order_overlaps(datasets: Spectra | Sequence[Spectra], fit_config: FitCo
         mask = d.mask.reshape(-1, O, P)
         ok = mask & np.isfinite(flux) & np.isfinite(err) & (err > 0)
         valid[i] = ok.any(axis=0)
-        snr2[i] = (np.where(ok, np.where(ok, flux, 0.0) / np.where(ok, err, 1.0), 0.0)
-                   ** 2).sum(axis=0)
+        snr2[i] = ((np.where(ok, flux, 0.0) / np.where(ok, err, 1.0)) ** 2).sum(axis=0)
         bary = np.atleast_1d(d.meta.barycentric_rv(n_exp=len(flux)))
         u.append(np.log1p((fit_config.priors.rv.mean + bary) / C_KMS))
 
@@ -354,7 +352,7 @@ def mask_order_overlaps(datasets: Spectra | Sequence[Spectra], fit_config: FitCo
 # A night on the nodes
 # ---------------------------------------------------------------------------
 
-class NightGeometry(NamedTuple):
+class NodeLayout(NamedTuple):
     """How a night's model grid and pixels meet the nodes (JAX arrays)."""
 
     #: ``(M,)`` the model-grid samples within an order's nodes.
@@ -373,7 +371,7 @@ class NightGeometry(NamedTuple):
     n_nodes: jnp.ndarray
 
 
-class ProbeSpec(NamedTuple):
+class EquationSizes(NamedTuple):
     """The static sizes of a night's :func:`normal_equations` (hashable: a jit static
     argument)."""
 
@@ -391,12 +389,12 @@ class ProbeSpec(NamedTuple):
     h_ln: float
 
 
-def nodes_to_grid(beta: jnp.ndarray, geom: NightGeometry, n_model: int) -> jnp.ndarray:
+def nodes_to_grid(beta: jnp.ndarray, layout: NodeLayout, n_model: int) -> jnp.ndarray:
     """The template on the night's model grid (rest frame) from its ``(O, n_pad)`` node
     values ``beta``; 1 outside every order's nodes."""
-    vals = ((1.0 - geom.phi_w) * beta[geom.phi_o, geom.phi_j]
-            + geom.phi_w * beta[geom.phi_o, geom.phi_j + 1])
-    return jnp.ones(n_model, beta.dtype).at[geom.phi_q].set(vals)
+    vals = ((1.0 - layout.phi_w) * beta[layout.phi_o, layout.phi_j]
+            + layout.phi_w * beta[layout.phi_o, layout.phi_j + 1])
+    return jnp.ones(n_model, beta.dtype).at[layout.phi_q].set(vals)
 
 
 # ---------------------------------------------------------------------------
@@ -429,8 +427,7 @@ def _template_prior(nodes: TemplateNodes, fit_config: FitConfig,
     ref = fit_config.priors.stellar_template.reference
     beta_ref = np.ones(nodes.real.shape)
     if ref == "newera":
-        # FitConfig checks this only for stellar_model="gp", which fit_nights and
-        # TemplateSolver do not read.
+        # FitConfig checks this only for stellar_model="gp", which TemplateSolver does not read.
         if fit_config.stellar_teff is None or fit_config.stellar_logg is None:
             raise ValueError("The 'newera' reference of priors.stellar_template needs "
                              "stellar_teff and stellar_logg (or use "
@@ -513,10 +510,10 @@ def _matern_band(real: jnp.ndarray, h: jnp.ndarray, ell: jnp.ndarray,
 # Normal equations: A_n read off the forward model, one JVP per node group
 # ---------------------------------------------------------------------------
 
-@partial(jax.jit, static_argnames=("config", "spec"))
+@partial(jax.jit, static_argnames=("config", "sizes"))
 def normal_equations(params: ModelParameters, ctx: ModelContext, config: ModelConfig,
                      obs_flux: jnp.ndarray, obs_w: jnp.ndarray, beta0: jnp.ndarray,
-                     geom: NightGeometry, spec: ProbeSpec
+                     layout: NodeLayout, sizes: EquationSizes
                      ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
     """One night's normal equations at the expansion point ``beta0``.
 
@@ -537,13 +534,13 @@ def normal_equations(params: ModelParameters, ctx: ModelContext, config: ModelCo
         nodes or its chunk, which makes them wrong (the caller raises on it).
     """
     O, P = obs_flux.shape[1:]
-    B, C, Wn = spec.block, spec.chunk, spec.window
+    B, C, Wn = sizes.block, sizes.chunk, sizes.window
     n_chunk = -(-P // C)
     pad = n_chunk * C - P
     u = jnp.arange(B)
     tangents = jnp.broadcast_to(
-        (jnp.arange(spec.n_pad)[None, :] % B == u[:, None]).astype(beta0.dtype)[:, None, :],
-        (B, O, spec.n_pad))
+        (jnp.arange(sizes.n_pad)[None, :] % B == u[:, None]).astype(beta0.dtype)[:, None, :],
+        (B, O, sizes.n_pad))
     a_idx = jnp.arange(Wn)[:, None]
     d_idx = jnp.arange(B)[None, :]
     in_window = (a_idx + d_idx) < Wn                               # (Wn, B)
@@ -561,7 +558,7 @@ def normal_equations(params: ModelParameters, ctx: ModelContext, config: ModelCo
         params_n, ctx_n = exposure_slice(params, ctx, ex)
 
         def model_of(beta):
-            template = nodes_to_grid(beta, geom, spec.n_model)
+            template = nodes_to_grid(beta, layout, sizes.n_model)
             return forward_model(params_n, ctx_n._replace(stellar_template=template), config)
 
         m0, f_jvp = jax.linearize(model_of, beta0)
@@ -573,10 +570,10 @@ def normal_equations(params: ModelParameters, ctx: ModelContext, config: ModelCo
         # Each pixel's probe window starts half a block before the node nearest the
         # pixel's rest-frame centre.
         shift = legendre_polyval(params_n.wave_coeffs, ctx_n.obs_wave_norm) * ctx_n.obs_d_wave
-        lam_off = ctx_n.obs_wave_off + shift + geom.ref_minus_node0[:, None]
-        x = (jnp.log1p(lam_off / geom.lam_node0[:, None])
+        lam_off = ctx_n.obs_wave_off + shift + layout.ref_minus_node0[:, None]
+        x = (jnp.log1p(lam_off / layout.lam_node0[:, None])
              - jnp.log1p((params_n.rv_systemic + ctx_n.baryrv) / C_KMS))
-        s = jnp.round(x / spec.h_ln).astype(jnp.int32) - B // 2     # (O, P)
+        s = jnp.round(x / sizes.h_ln).astype(jnp.int32) - B // 2     # (O, P)
         R = jnp.take_along_axis(Y, (s[None] + u[:, None, None]) % B, axis=0)
         R = jnp.moveaxis(R, 0, -1)                                  # (O, P, B): A[o, p, s + u]
 
@@ -590,7 +587,7 @@ def normal_equations(params: ModelParameters, ctx: ModelContext, config: ModelCo
         # its chunk's window. Masked pixels add nothing, so theirs may fall anywhere,
         # e.g. past a row that ends before a masked overlap.
         overflow = (overflow
-                    | jnp.any((w > 0) & ((s < 0) | (s + B > geom.n_nodes[:, None])))
+                    | jnp.any((w > 0) & ((s < 0) | (s + B > layout.n_nodes[:, None])))
                     | jnp.any((wc > 0) & ((off < 0) | (off > Wn - B))))
 
         D = jnp.zeros((O, n_chunk, C, Wn), R.dtype).at[
@@ -605,14 +602,14 @@ def normal_equations(params: ModelParameters, ctx: ModelContext, config: ModelCo
         # A chunk's window may reach past its row; those entries are zero. Send them
         # past the end to be dropped (negative indices would wrap around).
         def in_row(i):
-            return jnp.where((i >= 0) & (i < spec.n_pad), i, spec.n_pad)
+            return jnp.where((i >= 0) & (i < sizes.n_pad), i, sizes.n_pad)
 
         rows = in_row(s0[..., None, None] + a_idx)                   # (O, n_chunk, Wn, 1)
         band = band.at[oi4, rows, d_idx].add(vals, mode="drop")
         b = b.at[oi4[..., 0], in_row(s0[..., None] + jnp.arange(Wn))].add(bc, mode="drop")
         return (band, b, chi2, overflow), None
 
-    init = (jnp.zeros((O, spec.n_pad, B), beta0.dtype), jnp.zeros((O, spec.n_pad), beta0.dtype),
+    init = (jnp.zeros((O, sizes.n_pad, B), beta0.dtype), jnp.zeros((O, sizes.n_pad), beta0.dtype),
             jnp.zeros((), beta0.dtype), jnp.array(False))
     (band, b, chi2, overflow), _ = jax.lax.scan(body, init, mapped)
     return band, b, chi2, overflow
@@ -698,9 +695,9 @@ def posterior(G_band: jnp.ndarray, b: jnp.ndarray, chi2_0: jnp.ndarray, beta0: j
                      logdet_prior=jnp.sum(ld_prior))
 
 
-@partial(jax.jit, static_argnames=("n_iter",))
+@jax.jit
 def fit_hyperparameters(G_band: jnp.ndarray, b: jnp.ndarray, beta0: jnp.ndarray,
-                        prior: NodePrior, hyper0: Hyper, *, n_iter: int = 20) -> Hyper:
+                        prior: NodePrior, hyper0: Hyper) -> Hyper:
     """The hyperparameters that maximise the evidence: L-BFGS on the :func:`posterior`'s
     −2 ln Z without the χ² at ``beta0``, which needs no forward model. A backtracking line
     search keeps each iteration to a few objective values and one gradient."""
@@ -719,7 +716,8 @@ def fit_hyperparameters(G_band: jnp.ndarray, b: jnp.ndarray, beta0: jnp.ndarray,
         updates, state = solver.update(grad, state, h, value=value, grad=grad, value_fn=loss)
         return (optax.apply_updates(h, updates), state), None
 
-    (hyper, _), _ = jax.lax.scan(step, (hyper0, solver.init(hyper0)), None, length=n_iter)
+    (hyper, _), _ = jax.lax.scan(step, (hyper0, solver.init(hyper0)), None,
+                                 length=_HYPER_ITERATIONS)
     return hyper
 
 
@@ -739,9 +737,9 @@ class _Night(NamedTuple):
     #: ``(N, O, P)`` inverse variances, 0 where masked.
     w: jnp.ndarray
     #: How the night's model grid and pixels meet the nodes.
-    geom: NightGeometry
+    layout: NodeLayout
     #: The static sizes of the night's normal equations.
-    spec: ProbeSpec
+    sizes: EquationSizes
 
 
 def _max_wave_shift_pix(params: ModelParameters, ctx: ModelContext) -> float:
@@ -771,7 +769,7 @@ def _night_on_nodes(problem, nodes: TemplateNodes) -> _Night:
     starts = np.asarray(problem.context.order_start_idx, np.int64)
     order_ref = 0.5 * (model_wave[starts]
                        + model_wave[starts + int(problem.config.order_size) - 1])
-    geom = NightGeometry(
+    layout = NodeLayout(
         phi_q=jnp.asarray(np.concatenate(qs), jnp.int32),
         phi_o=jnp.asarray(np.concatenate(os_), jnp.int32),
         phi_j=jnp.asarray(np.concatenate(js), jnp.int32),
@@ -780,14 +778,17 @@ def _night_on_nodes(problem, nodes: TemplateNodes) -> _Night:
         ref_minus_node0=jnp.asarray(order_ref - lam_node0),
         n_nodes=jnp.asarray(nodes.n_nodes, jnp.int32))
     step = float(np.max(np.diff(np.log(wave), axis=1))) / h_ln   # widest pixel, in nodes
+    # The nodes a chunk's pixels see: a block for the first and a step for each other one,
+    # with a quarter and 8 nodes to spare (normal_equations flags an overflow), in multiples
+    # of 8.
     window = 8 * math.ceil((nodes.block + (_CHUNK_PIXELS - 1) * step * 1.25 + 8) / 8)
-    spec = ProbeSpec(block=nodes.block, chunk=_CHUNK_PIXELS, window=window,
-                     n_pad=nodes.n_pad, n_model=int(model_wave.size), h_ln=float(h_ln))
+    sizes = EquationSizes(block=nodes.block, chunk=_CHUNK_PIXELS, window=window,
+                          n_pad=nodes.n_pad, n_model=int(model_wave.size), h_ln=float(h_ln))
     # The data and their inverse variances, 0 where masked. Where the mask of the prepared
     # spectra holds, flux and error are finite and the error positive.
     flux = jnp.where(problem.obs_mask, problem.obs_flux, 0.0)
     w = jnp.where(problem.obs_mask, 1.0 / problem.obs_err ** 2, 0.0)
-    return _Night(problem.context, problem.config, flux, w, geom, spec)
+    return _Night(problem.context, problem.config, flux, w, layout, sizes)
 
 
 class StellarTemplate(NamedTuple):
@@ -888,7 +889,7 @@ class TemplateSolver:
         for night, p in zip(self.nights, params):
             Gn, bn, cn, overflow = normal_equations(p, night.context, night.config,
                                                     night.flux, night.w, self.beta,
-                                                    night.geom, night.spec)
+                                                    night.layout, night.sizes)
             if bool(overflow):
                 shift = _max_wave_shift_pix(p, night.context)
                 raise RuntimeError(
@@ -946,7 +947,7 @@ class TemplateSolver:
         """Night ``i``'s model context, carrying the current template on its model grid."""
         night = self.nights[i]
         return night.context._replace(
-            stellar_template=nodes_to_grid(self.beta, night.geom, night.spec.n_model))
+            stellar_template=nodes_to_grid(self.beta, night.layout, night.sizes.n_model))
 
     def result(self) -> StellarTemplate:
         """The template of the last star step, with error bars if that step had them."""

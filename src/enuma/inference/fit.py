@@ -218,9 +218,9 @@ class FitProblem(NamedTuple):
             init_values["continuum_coeffs"] = _solve_continuum(
                 {**fixed_values, **init_values}, context, config, obs_flux, obs_err, obs_mask)
         t_end = time.perf_counter()
-        logger.info("Fit prepared in %.2f s: model set up in %.2f s, profile modes in %.2f s, "
-                    "continuum start in %.2f s.", t_end - t_start, t_setup - t_start,
-                    t_modes - t_setup, t_end - t_modes)
+        logger.info("Fit prepared in %.2f s: model set up in %.2f s; noise, line selection and "
+                    "profile modes in %.2f s; continuum start in %.2f s.", t_end - t_start,
+                    t_setup - t_start, t_modes - t_setup, t_end - t_modes)
         return cls(obs_flux, obs_err, obs_mask, context, config, fixed_values, init_values,
                    data, fit_config)
 
@@ -256,8 +256,9 @@ class FitProblem(NamedTuple):
 def _fit_windowed(data: Spectra, fit_config: FitConfig) -> FitResult:
     """Fit the orders that overlap ``fit_config.fit_windows``, then the others.
 
-    Stage 1 fits the full model on the window orders; stage 2 holds that atmosphere and fits
-    the continuum, LSF and wavelength solution of the other orders.
+    Stage 1 fits the full model on the window orders; stage 2 fits the per-order sites of the
+    other orders (the continuum, the wavelength solution and, with
+    ``fit_resolution_per_order``, their departures in R) and holds every other site.
     """
     o_min, o_max = data.wave.min(axis=-1), data.wave.max(axis=-1)      # (O,)
     in_window = np.zeros(o_min.size, dtype=bool)
@@ -289,8 +290,8 @@ def _fit_windowed(data: Spectra, fit_config: FitConfig) -> FitResult:
         sites[name] = (default.at[..., order_idx, :].set(fitted[name])
                        if name in PER_ORDER_SITES else fitted[name])
 
-    logger.info("Stage 2: fit continuum/LSF/wave for the remaining %d orders, "
-                "atmosphere frozen.", rest_idx.size)
+    logger.info("Stage 2: fit the per-order sites of the remaining %d orders, every other "
+                "site held.", rest_idx.size)
     rest = FitProblem.build(data.take_orders(rest_idx), fit_config, opacities=opacities,
                             profile_ctx=stage1.context,
                             pinned={name: value for name, value in sites.items()
@@ -478,7 +479,7 @@ def fit_timeseries(data: Spectra, fit_config: FitConfig, *,
 def _rest_frame(initial: Sequence[FitResult], fit_config: FitConfig) -> tuple[float, float]:
     """``(rv, vsini)`` (km/s): the systemic RV that defines the template's rest frame and
     the rotation of a NewEra reference, the medians of the seed fits when they fitted the
-    star, else the means of the priors."""
+    star, else the mean of ``priors.rv`` and the median of ``priors.vsini``."""
     seeded_star = all(r.config.stellar_enabled for r in initial)
     rv = float(fit_config.priors.rv.mean)
     if seeded_star and fit_config.fit_rv:
@@ -526,7 +527,9 @@ def fit_nights(datasets: Sequence[Spectra], fit_config: FitConfig, *,
     (:func:`~enuma.inference.stellar.mask_order_overlaps`). Then:
 
     0. Every night is fitted with the fixed NewEra template (unless ``initial`` is given),
-       which gives the tellurics and the RV that defines the template's rest frame.
+       which gives the tellurics and the RV that defines the template's rest frame; without
+       ``stellar_teff`` and ``stellar_logg``, the tellurics alone are fitted and the RV is
+       the mean of ``priors.rv``.
     1. Star step (:class:`~enuma.inference.stellar.TemplateSolver`), tellurics fixed: the
        hyperparameters by the evidence, the template, then the continuum.
     2. Telluric step, template fixed: every night refitted from the previous round.
@@ -536,19 +539,22 @@ def fit_nights(datasets: Sequence[Spectra], fit_config: FitConfig, *,
     Args:
         datasets: the spectra of every night, as for :func:`fit_timeseries`.
         fit_config: the fit configuration; ``priors.stellar_template`` and the
-            ``stellar_*`` fields apply, not ``stellar_model``, which the results give as
-            ``"gp"``.
+            ``stellar_*`` fields apply, but for ``stellar_enabled`` and ``stellar_model``,
+            which the results give as ``"gp"``.
         initial: seed fits, one per night, such as NewEra :func:`fit_timeseries` results.
 
     Returns:
         The :class:`~enuma.inference.result.MultiNightResult`; each entry of its ``history``
         is one star step: ``round``, ``neg2_lnz`` (−2 ln evidence without the data-only
         constant), ``chi2``, ``penalty``, ``logdet_post``, ``logdet_prior``, the
-        hyperparameters ``sigma``, ``alpha`` and ``ell_kms`` (per order), the dry-species
-        columns ``dry`` and, after a telluric step, the final losses ``mstep_loss``.
+        hyperparameters ``sigma``, ``alpha`` and ``ell_kms`` (per order) and, one entry per
+        night, the dry-species columns ``dry`` and, but for the last star step, the final losses
+        ``mstep_loss`` of the telluric step that follows.
     """
     if fit_config.fit_windows:
         raise NotImplementedError("fit_windows is not supported with the learned template.")
+    # FitConfig then checks at once that a NewEra reference has its Teff and log g.
+    fit_config = replace(fit_config, stellar_model="gp")
     datasets = [prepare_spectra(d) for d in datasets]
     for i, d in enumerate(datasets):
         if not d.n_exp:
@@ -617,7 +623,7 @@ def fit_nights(datasets: Sequence[Spectra], fit_config: FitConfig, *,
             res = problem._replace(
                 context=solver.context(i),
                 init_values={k: sites[i][k] for k in problem.init_values}).solve()
-            sites[i], traces[i] = dict(res.sites), res.param_history
+            sites[i], traces[i] = res.sites, res.param_history
             losses[i].extend(res.losses)
             mstep_loss.append(float(res.losses[-1]))
         history[-1]["mstep_loss"] = mstep_loss
@@ -628,8 +634,7 @@ def fit_nights(datasets: Sequence[Spectra], fit_config: FitConfig, *,
     for i, problem in enumerate(problems):
         nights.append(_assess(FitResult(
             params=sites_to_params(sites[i]), losses=losses[i], data=datasets[i],
-            context=solver.context(i), config=problem.config,
-            fit_config=replace(fit_config, stellar_model="gp"),
+            context=solver.context(i), config=problem.config, fit_config=fit_config,
             obs_err=np.asarray(problem.obs_err), param_history=traces[i],
             stellar=stellar, stellar_history=history)))
     return MultiNightResult(nights=tuple(nights), stellar=stellar, history=history,

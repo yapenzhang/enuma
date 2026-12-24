@@ -50,7 +50,8 @@ class Normal:
     being 0. An argument left out (None) keeps the default of its :class:`Priors` field.
     """
 
-    #: Prior mean, the parameter's start, and its value when the fit holds it fixed.
+    #: Prior mean, the parameter's start (but for a free continuum, which starts at its best
+    #: fit to the data), and its value when the fit holds it fixed.
     mean: float | None = None
     #: Prior σ, one value or one per Legendre degree for a polynomial parameter.
     sigma: float | tuple[float, ...] | None = None
@@ -259,7 +260,8 @@ class Priors:
     #: Each order's departure from the instrument's ln R model, a Legendre series across
     #: the order (its mean ln R, its slope, …): ``mean`` is the constant term's, and
     #: ``sigma`` gives each degree's width, the last repeating. The default lets an order's
-    #: mean R, and its change across the order, differ from the model's by about 5 % at 1σ.
+    #: mean R, and its change from the centre of the order to an end, differ from the
+    #: model's by about 5 % at 1σ.
     resolution_scatter: Normal = Normal(0.0, (0.05, 0.05))
     #: κ, the share of ln R that follows the pixel dispersion, R ∝ (λ / (dλ/dpix))^κ; 1 for
     #: an LSF of fixed width in pixels (the camera's and detector's blur), 0 for one of

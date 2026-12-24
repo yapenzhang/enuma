@@ -128,8 +128,9 @@ def setup_model(data: Spectra, fit_config: FitConfig, *, opacities: Opacities | 
     RV, line-of-sight winds) and the sites ``config.per_exposure`` names carry a leading
     ``(N,)`` axis. ``opacities`` are grids that several setups share
     (:func:`~enuma.model.opacity.load_opacities`); without them, the grids for
-    ``data.wave`` are loaded. Everything is computed with NumPy and put on the device at
-    once at the end: run op by op, JAX would compile each operation on its first call.
+    ``data.wave`` are loaded. Everything but the grids and the line tables, which are put on
+    the device as they are loaded, is computed with NumPy and put there at once at the end:
+    run op by op, JAX would compile each operation on its first call.
     """
     obs_wave, meta, n_exp = data.wave, data.meta, data.n_exp
     location = meta.location
@@ -230,16 +231,14 @@ def setup_model(data: Spectra, fit_config: FitConfig, *, opacities: Opacities | 
     # The per-exposure terms. A night needs the airmass of every exposure; a single
     # exposure without one is taken at airmass 1. A night always carries its barycentric
     # RV: the learned template of fit_nights is shifted by it with stellar_enabled off.
-    if n_exp:
-        if meta.airmass is None:
-            raise ValueError("A night needs the airmass of every exposure "
-                             "(ObsMetaData.airmass, shape (N,)).")
-        airmass = np.asarray(meta.airmass)
-    elif meta.airmass is None:
+    if meta.airmass is not None:
+        airmass = np.atleast_1d(meta.airmass)
+    elif n_exp:
+        raise ValueError("A night needs the airmass of every exposure "
+                         "(ObsMetaData.airmass, shape (N,)).")
+    else:
         logger.warning("No airmass in the observation metadata; using 1.0.")
         airmass = np.array([1.0])
-    else:
-        airmass = np.array([float(meta.airmass)])
     baryrv = (meta.barycentric_rv(n_exp=n_exp)
               if n_exp or fit_config.stellar_enabled else np.zeros_like(airmass))
     # Each layer's line-of-sight wind (km/s): zeros without wind_enabled, and calm air where
@@ -250,8 +249,8 @@ def setup_model(data: Spectra, fit_config: FitConfig, *, opacities: Opacities | 
         u_ms, v_ms = (no_wind, no_wind) if atmosphere.winds is None else atmosphere.winds
         wind_v_los = meta.wind_los_kms(u_ms, v_ms, n_exp=n_exp)
 
-    # Every array in float64 (the order starts int32, the opacity grids float32), the
-    # velocity step a weakly typed scalar, as a Python float put on the device.
+    # Every array in float64 (the order starts int32), the velocity step a weakly typed
+    # scalar, as a Python float put on the device.
     arrays = jax.device_put(dict(
         z_centers=atmosphere.z_centers,
         t_ref_centers=atmosphere.t_ref_centers,

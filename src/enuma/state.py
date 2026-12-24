@@ -32,13 +32,15 @@ DRY_PREFIX = "dry_vmr_"
 
 
 class ModelParameters(NamedTuple):
-    """Everything the fit optimises; JAX differentiates the model through these."""
+    """Everything the fit optimises; JAX differentiates the model through these. The shapes
+    are those of one exposure (a scalar where none is given): in a night, the sites that
+    ``ModelConfig.per_exposure`` names have a leading ``(N,)`` axis."""
 
     #: Amplitudes of the temperature profile modes, ``(n_modes,)``.
     t_latent: jnp.ndarray
     #: Amplitudes of the H2O profile modes, ``(n_modes,)``.
     h2o_latent: jnp.ndarray
-    #: The column offset (dex) of each dry species, by species.
+    #: The column offset (dex) of each dry species, ``(1,)``, by species.
     dry_vmr_scalars: dict[str, jnp.ndarray]
     #: Legendre coefficients (pixels) of each order's wavelength shift,
     #: ``(O, n_wave_coeffs)``, constant term first.
@@ -64,7 +66,7 @@ class ModelParameters(NamedTuple):
     #: Line-centre shifts (km/s), ``(n_w,)``.
     line_shift_kms: jnp.ndarray
     #: ln(R₀ / R_UNIT), R₀ the instrument's resolving power at the reference dispersion
-    #: D_ref (``ModelContext.res_ref``); ``()`` or ``(N,)``.
+    #: D_ref (``ModelContext.res_ref``).
     resolution_level: jnp.ndarray
     #: ln of the full width of the top-hat LSF's top hat in units of its Gaussian σ; used
     #: only when ``ModelConfig.lsf_profile == "tophat"``.
@@ -136,9 +138,10 @@ class ModelContext(NamedTuple):
     obs_d_wave: jnp.ndarray
     #: Index of each order's first sample on the model grid, ``(O,)``.
     order_start_idx: jnp.ndarray
-    #: Model wavelengths minus the order's central wavelength, ``(O, order_size)``.
+    #: Model wavelengths of each order's chunk minus the chunk's midpoint (nm),
+    #: ``(O, order_size)``.
     model_wave_off: jnp.ndarray
-    #: Observed wavelengths minus the order's central wavelength, ``(O, P)``.
+    #: Observed wavelengths minus the midpoint of the order's model chunk (nm), ``(O, P)``.
     obs_wave_off: jnp.ndarray
     #: Each order's [-1, 1] coordinate (that of ``obs_wave_norm``) on its model chunk, the
     #: coordinate of its ln R departures, ``(O, order_size)``.
@@ -152,15 +155,16 @@ class ModelContext(NamedTuple):
     #: B-spline design matrix of the continuum, ``(P, continuum_n_nodes)``.
     cont_bspline_matrix: jnp.ndarray
 
-    #: Temperature profile modes, ``(n_layers, n_modes)``; the profile's deviation is
-    #: ``temp_basis @ t_latent``.
+    #: Temperature profile modes, ``(n_layers, n_modes)``; ``temp_basis @ t_latent`` is the
+    #: profile's relative deviation from the reference, T / T_ref − 1.
     temp_basis: jnp.ndarray
-    #: H2O profile modes, ``(n_layers, n_modes)``.
+    #: H2O profile modes, ``(n_layers, n_modes)``; ``h2o_basis @ h2o_latent`` is the profile's
+    #: deviation from the reference (dex).
     h2o_basis: jnp.ndarray
-    #: Cholesky factor of the temperature's GP prior covariance over the layers,
+    #: Cholesky factor of the GP prior covariance of the relative temperature deviation,
     #: ``(n_layers, n_layers)``.
     temp_prior_chol: jnp.ndarray
-    #: Cholesky factor of the H2O's GP prior covariance over the layers,
+    #: Cholesky factor of the GP prior covariance of the H2O deviation (dex),
     #: ``(n_layers, n_layers)``.
     h2o_prior_chol: jnp.ndarray
 
@@ -196,7 +200,7 @@ class ModelConfig(NamedTuple):
     order_size: int
     #: Number of coefficients of the wavelength-solution polynomial.
     n_wave_coeffs: int
-    #: Number of coefficients of each order's ln R polynomial.
+    #: Number of coefficients of each order's departure from the instrument's ln R model.
     n_resolution_coeffs: int
     #: The priors and starting values of the sites; the profiles' and the line
     #: corrections' priors are in the context, built from these by the setup.
@@ -221,8 +225,8 @@ class ModelConfig(NamedTuple):
 
 
 # The fields of a night that differ between exposures: the parameters it may fit per
-# exposure (rv_systemic and ln_vsini are always shared) and the context's per-exposure
-# geometry (wind_v_los only with winds).
+# exposure (the others are always shared) and the context's per-exposure geometry
+# (wind_v_los only with winds).
 _EXPOSURE_PARAMS = ("t_latent", "h2o_latent", "continuum_coeffs", "wave_coeffs",
                     "resolution_coeffs", "resolution_level", "dry_vmr_scalars")
 _EXPOSURE_CTX = ("airmass", "baryrv", "wind_v_los")

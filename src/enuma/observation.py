@@ -279,6 +279,12 @@ def load_fits_spectra(path: str | os.PathLike, *,
                       ext_wave: int | str = "WAVE", **meta) -> Spectra:
     """Read the spectra of one exposure or of N exposures from a FITS file with ESO headers.
 
+    The primary header gives the target (``RA``, ``DEC``), the conditions at the observatory
+    (``ESO TEL AMBI``) and, for one exposure, its ``MJD-OBS`` and airmass. Extensions named
+    after the per-exposure fields of :class:`ObsMetaData` (``MJD``, ``AIRMASS``, ``BARYRV``,
+    ...), one value per exposure, take precedence over it; the times and airmasses of N
+    exposures come only from them or from ``meta``.
+
     Args:
         path: the FITS file.
         wave_range: ``(min, max)`` (nm): only the orders that lie fully inside it are kept.

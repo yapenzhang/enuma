@@ -56,10 +56,9 @@ def select_profile_modes(ctx: ModelContext, config: ModelConfig, err: np.ndarray
     ``λ ≥ fit_config.profile_min_singular_value`` (at least one; every mode when it is
     None), each signed so that its largest layer entry is positive.
 
-    ``K`` is taken at the start of the fit, the a priori profiles with every other site at
-    its initial value (for a night at its middle exposure), so the modes depend on the data
-    only through the noise ``err`` and the pixel ``mask``. A pinned profile keeps
-    ``S_a^½`` as its basis.
+    ``K`` is taken with every site at its prior mean (for a night at its middle exposure),
+    so the modes depend on the data only through the noise ``err`` and the pixel ``mask``.
+    A pinned profile keeps ``S_a^½`` as its basis.
     """
     fixed, free = partition_sites(ctx, config, fit_config)
     if not any(site in free for _, site, _ in PROFILES):
@@ -105,7 +104,7 @@ class ProfileInfo(NamedTuple):
     temp_singular_values: np.ndarray
     #: The DOFS of T, ``d_s = Σ λ² / (1 + λ²)``.
     temp_dofs: float
-    #: The modes of T the fit retrieved.
+    #: The number of modes of T the fit retrieved.
     temp_modes: int
     #: ``(n_layers,)`` prior σ of the H2O deviation (dex).
     h2o_sigma_prior_dex: np.ndarray
@@ -117,7 +116,7 @@ class ProfileInfo(NamedTuple):
     h2o_singular_values: np.ndarray
     #: The DOFS of H2O.
     h2o_dofs: float
-    #: The modes of H2O the fit retrieved.
+    #: The number of modes of H2O the fit retrieved.
     h2o_modes: int
     #: Retrieval σ (dex) of each free dry-species column offset, by species.
     dry_sigma_dex: dict[str, float]

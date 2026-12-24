@@ -54,14 +54,14 @@ def _tophat_fwhm(ratio):
 
 
 @partial(jax.jit, static_argnames=("n_chunks", "kernel_width", "profile"))
-def apply_variable_lsf(flux: jnp.ndarray, sigma_pix: jnp.ndarray, *, n_chunks: int,
+def apply_variable_lsf(flux: jnp.ndarray, sigma_samples: jnp.ndarray, *, n_chunks: int,
                        kernel_width: int, profile: str, shape_ratio: float) -> jnp.ndarray:
     """Convolve ``flux`` with an LSF whose width varies along it: each of ``n_chunks``
     equal chunks with the kernel of the width at its centre.
 
     Args:
         flux: ``(n,)`` flux on the model grid.
-        sigma_pix: ``(n,)`` the LSF's FWHM over ``FWHM_PER_SIGMA`` at every sample, in
+        sigma_samples: ``(n,)`` the LSF's FWHM over ``FWHM_PER_SIGMA`` at every sample, in
             samples. The Voigt and top-hat profiles keep this FWHM: their Gaussian core
             narrows as the Lorentzian wings or the top hat widen.
         n_chunks: the number of chunks of constant width.
@@ -81,9 +81,9 @@ def apply_variable_lsf(flux: jnp.ndarray, sigma_pix: jnp.ndarray, *, n_chunks: i
 
     # Pad flux on both sides for kernel reach + tail padding for chunk alignment.
     flux_p = jnp.pad(flux, (pad_k, pad_k + pad_extra), mode="edge")
-    sigma_p = jnp.pad(sigma_pix, (0, pad_extra), mode="edge")
+    sigma_p = jnp.pad(sigma_samples, (0, pad_extra), mode="edge")
 
-    starts = jnp.arange(n_chunks) * chunk        # chunk start indices in flux_p
+    starts = jnp.arange(n_chunks) * chunk        # each chunk's first sample in flux
     chunk_sigmas = sigma_p[starts + chunk // 2]  # σ at each chunk's centre
 
     # The kernels of all the chunks at once.
@@ -94,8 +94,8 @@ def apply_variable_lsf(flux: jnp.ndarray, sigma_pix: jnp.ndarray, *, n_chunks: i
     elif profile == "voigt":
         # The FWHM stays the resolution's and the ratio sets only the shape: by Olivero &
         # Longbothum (1977), a core σ s and a HWHM γ = ratio·s give the FWHM
-        # s (1.0692 ratio + √(0.8664 ratio² + 2.355²)). Otherwise wider wings would widen
-        # the core too, and the fit could not trade the ratio against R.
+        # s (1.0692 ratio + √(0.8664 ratio² + 2.355²)). Otherwise wider wings would raise
+        # the FWHM too, and the ratio would trade against R.
         ratio = shape_ratio
         core = safe_s * FWHM_PER_SIGMA / (
             1.0692 * ratio + jnp.sqrt(0.8664 * ratio ** 2 + FWHM_PER_SIGMA ** 2))
@@ -192,8 +192,8 @@ def _observe_order(wave_coeffs, resolution, obs_d_wave, order_start_idx, obs_wav
         conv_flux = _convolve_valid(jnp.pad(m_flux, (pad, pad), mode="edge"), lsf_kernel)
     else:
         # The model grid is uniform in ln λ, a step of model_dv_kms: the LSF's σ in samples.
-        sigma_pix = C_KMS / (FWHM_PER_SIGMA * model_dv_kms) / resolution
-        conv_flux = apply_variable_lsf(m_flux, sigma_pix, n_chunks=config.lsf_n_chunks,
+        sigma_samples = C_KMS / (FWHM_PER_SIGMA * model_dv_kms) / resolution
+        conv_flux = apply_variable_lsf(m_flux, sigma_samples, n_chunks=config.lsf_n_chunks,
                                        kernel_width=config.lsf_kernel_width,
                                        profile=config.lsf_profile, shape_ratio=shape_ratio)
 

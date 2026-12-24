@@ -10,8 +10,8 @@ value ``λ`` reaches ``line_min_singular_value``. In the notation of
 with ``k_i`` the correction's column of ``K`` and ``σ_a,i`` its prior σ; its retrieval σ
 would be ``σ_a,i / √(1 + λ_i²)``. For a width, ``λ`` is that of the part of its column that
 the line's own strength cannot mimic: both deepen the wings of a saturated line. ``k_i`` is
-taken at the start of the fit, so the selection depends on the data only through the noise
-and the pixel mask.
+taken with every site at its prior mean, so the selection depends on the data only through
+the noise and the pixel mask.
 """
 
 import logging
@@ -61,7 +61,7 @@ def _line_singular_values(params: ModelParameters, ctx: ModelContext, config: Mo
     use = np.asarray(mask, bool).ravel()
     weight = np.zeros(use.size)
     weight[use] = 1.0 / np.asarray(err).ravel()[use]
-    K = (line_columns(params, ctx, config, names) @ sparse.diags(weight)).tocsr()  # S_ε^-½ K
+    K = (line_columns(params, ctx, config, names) @ sparse.diags(weight)).tocsr()  # (S_ε^-½ K)ᵀ
     info = n_exp * np.asarray(K.multiply(K).sum(axis=1)).ravel()  # diag Kᵀ S_ε⁻¹ K
     edges = np.cumsum([0] + [prior[name].size for name in names])
     span = {name: slice(a, b) for name, a, b in zip(names, edges[:-1], edges[1:])}
@@ -86,8 +86,8 @@ def select_lines(ctx: ModelContext, config: ModelConfig, err: np.ndarray, mask: 
     ``line_max_parameters`` of them at most.
 
     A line keeps its width and its shift together, when either is measured, and only when
-    it keeps its strength too. ``K`` is taken at the start of the fit (for a night at its
-    middle exposure), with the noise ``err`` and the pixel ``mask``.
+    it keeps its strength too. ``K`` is taken with every site at its prior mean (for a night
+    at its middle exposure), with the noise ``err`` and the pixel ``mask``.
     """
     tables = ctx.line_tables
     if tables is None:
@@ -164,11 +164,11 @@ def line_posterior(result, *, information: Information | None = None) -> LineInf
 
 def line_table(result) -> dict[str, np.ndarray]:
     """The line corrections of a :class:`~enuma.inference.result.FitResult`, one row per
-    corrected line, as columns by name: the line (``species``, ``iso``, ``nu`` in cm⁻¹,
-    ``wave_nm``, the listed strength ``sw``, its ``row`` in the line list of its species and
-    its peak optical depth ``tau_peak``), and each correction with its retrieval σ
-    (``log_strength``, ``log_width``, ``shift_kms`` and ``*_sigma``; NaN where the line
-    has none). Empty without line corrections."""
+    corrected line by increasing wavelength, as columns by name: the line (``species``,
+    ``iso``, ``nu`` in cm⁻¹, ``wave_nm``, the listed strength ``sw``, its ``row`` in the line
+    list of its species and its peak optical depth ``tau_peak``), and each correction with
+    its retrieval σ (``log_strength``, ``log_width``, ``shift_kms`` and ``*_sigma``; NaN
+    where the line has none). Empty without line corrections."""
     tables = result.context.line_tables
     columns = ("species", "iso", "row", "nu", "wave_nm", "sw", "tau_peak", "log_strength",
                "log_strength_sigma", "log_width", "log_width_sigma", "shift_kms",

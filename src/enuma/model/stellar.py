@@ -25,8 +25,8 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-# The Hamburg FDR records of the PHOENIX-NewEra HSR HDF5 files: the V3 record for
-# Teff >= _NEWERA_V3_MIN_TEFF (the first record below), then the "additional" record.
+# The Hamburg FDR records of the PHOENIX-NewEra HSR HDF5 files: _NEWERA_FDR_V3 for
+# Teff >= _NEWERA_V3_MIN_TEFF, else _NEWERA_FDR, then the "additional" record.
 _NEWERA_FDR = "https://www.fdr.uni-hamburg.de/record/16738/files/"
 _NEWERA_FDR_V3 = "https://www.fdr.uni-hamburg.de/record/17670/files/"
 _NEWERA_FDR_ADD = "https://www.fdr.uni-hamburg.de/record/17936/files/"

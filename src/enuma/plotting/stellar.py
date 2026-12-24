@@ -64,22 +64,22 @@ def plot_static_residuals(result: FitResult, path: str | os.PathLike, *,
     with the noise of the mean (``median σ / √N``).
 
     A model that fits to the noise leaves a mean residual at that noise; a mismatched
-    stellar template leaves line-shaped structure. The time-series residual image subtracts
-    this mean. ``model`` is the best-fit model (:func:`~enuma.model.forward.model_flux`)
+    stellar template leaves line-shaped structure. The time-series residual image divides
+    this mean out. ``model`` is the best-fit model (:func:`~enuma.model.forward.model_flux`)
     when already computed.
     """
     wave = corrected_wave(result.params, result.context)
     if wave.ndim == 3:                            # a wavelength solution per exposure
         wave = wave.mean(axis=0)
     obs, err, mask = result.data.flux, result.data.err, result.obs_mask    # (N, O, P)
-    full = np.asarray(model if model is not None
-                      else model_flux(result.params, result.context, result.config))
-    with np.errstate(divide="ignore", invalid="ignore"), warnings.catch_warnings():
+    model = np.asarray(model if model is not None
+                       else model_flux(result.params, result.context, result.config))
+    with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
-        resid = np.where(mask & (full != 0), obs / full - 1.0, np.nan)
+        resid = np.where(mask & (model != 0), obs / model - 1.0, np.nan)
         mean = np.nanmean(resid, axis=0)                                    # (O, P)
         n_ok = np.sum(np.isfinite(resid), axis=0)
-        noise = np.nanmedian(np.where(mask, err / np.abs(full), np.nan), axis=0) / np.sqrt(
+        noise = np.nanmedian(np.where(mask, err / np.abs(model), np.nan), axis=0) / np.sqrt(
             np.maximum(n_ok, 1))
 
     n_orders = wave.shape[0]
@@ -104,8 +104,8 @@ def plot_static_residuals(result: FitResult, path: str | os.PathLike, *,
 
 
 def plot_stellar_history(result: FitResult, path: str | os.PathLike) -> None:
-    """Plot the rounds of the template fit: the evidence, the prior's hyperparameters and
-    the dry-species columns of every night."""
+    """Plot the star steps of the template fit: the evidence, the medians over the orders of
+    the prior's ℓ and σ, and the dry-species columns of every night."""
     history = result.stellar_history
     rounds = np.array([h["round"] for h in history])
     neg2 = np.array([h["neg2_lnz"] for h in history])

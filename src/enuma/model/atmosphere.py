@@ -39,8 +39,8 @@ _MM_PER_G_CM2 = 10.0
 # MJD of 2000-01-01 0h UTC, and the days of a year.
 _MJD_2000 = 51544.0
 _DAYS_PER_YEAR = 365.25
-# Samples of the pressure profile between the lowest and the highest layer boundary (a few
-# metres apart) from which the layer centres are found.
+# Samples of the pressure profile between the lowest and the highest layer boundary (about
+# 10 m apart) from which the layer centres are found.
 _PROFILE_SAMPLES = 8001
 
 # NOAA GML global annual means from the marine surface sites, as dry-air mole fractions,
@@ -103,32 +103,32 @@ def molecule_name(species: str) -> str:
     return "".join(part.lstrip("0123456789") for part in species.split("_")).lower()
 
 
-def _read_mipas(model_name: str, species: Sequence[str]
+def _read_mipas(species: Sequence[str]
                 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, np.ndarray]]:
-    """The MIPAS profiles of the data file ``<model_name>.atm``, by increasing altitude:
-    altitude (cm), pressure (Ba), temperature (K) and log10 of each species' VMR."""
-    path = data_root() / f"{model_name}.atm"
+    """The profiles of the MIPAS file ``equ.atm``, by increasing altitude: altitude (cm),
+    pressure (Ba), temperature (K) and log10 of each species' VMR."""
+    path = data_root() / "equ.atm"
     if not path.exists():
         raise FileNotFoundError(
-            f"Reference atmosphere '{model_name}.atm' not found at {path}. "
+            f"Reference atmosphere 'equ.atm' not found at {path}. "
             f"Set ${DATA_ENV_VAR} to the data directory.")
     atm = read_atm(path)
     log_vmr = {}
     for name in species:
         molecule = molecule_name(name)
         if molecule not in atm:
-            raise ValueError(f"Species '{molecule}' not found in {model_name}.atm")
+            raise ValueError(f"Species '{molecule}' not found in equ.atm")
         log_vmr[name] = np.log10(atm[molecule]) - LOG10_PPMV_PER_VMR
     return atm["hgt"] * CM_PER_KM, atm["pre"] * _BA_PER_HPA, atm["tem"], log_vmr
 
 
 def standard_atmosphere(species: Sequence[str], *, gdas: tuple | None = None,
-                        mipas_model: str = "equ", obs_mjd: float | None = None) -> Callable:
+                        obs_mjd: float | None = None) -> Callable:
     """The reference atmosphere as a function of altitude, read once: ``at(z)`` returns
     the temperature (K), the pressure (Ba), the VMR of each species and the eastward and
     northward winds (m/s; None without them) at the altitudes ``z`` (cm).
 
-    Every profile comes from the MIPAS file ``<mipas_model>.atm``, unless the GDAS column
+    Every profile comes from the MIPAS file ``equ.atm``, unless the GDAS column
     ``gdas`` (a :class:`~enuma.model.gdas.GdasColumn`) is given: T, P, H2O and O3 then come
     from it up to its top level (1 hPa, ~48 km, before 2021), above which they are MIPAS's,
     the pressure scaled to be continuous; the winds come from it alone. CO2, CH4 and N2O
@@ -136,7 +136,7 @@ def standard_atmosphere(species: Sequence[str], *, gdas: tuple | None = None,
     ``obs_mjd``, each profile keeping its shape; without ``obs_mjd`` they keep the MIPAS
     abundances, with a warning.
     """
-    mipas_height, mipas_press, mipas_temp, mipas_log_vmr = _read_mipas(mipas_model, species)
+    mipas_height, mipas_press, mipas_temp, mipas_log_vmr = _read_mipas(species)
     gases = [gas for gas in _NOAA_GASES if gas in mipas_log_vmr]
     if gases and obs_mjd is None:
         logger.warning("No observation time; %s keep the MIPAS abundances of ~2000.",
@@ -289,7 +289,8 @@ def dry_air_column(p_boundaries):
 
 def zenith_iwv_mm(vmr_h2o, p_boundaries) -> float:
     """The zenith IWV (mm) of the H2O VMR ``vmr_h2o`` of the layers between the pressures
-    ``p_boundaries`` (Ba), on the dry-air column of the forward model."""
+    ``p_boundaries`` (Ba), on their dry-air column (:func:`dry_air_column`), without the
+    forward model's correction for moist air."""
     air_column = dry_air_column(np.asarray(p_boundaries))
     return float(np.sum(np.asarray(vmr_h2o) * air_column)) * MMW_H2O * _MM_PER_G_CM2
 

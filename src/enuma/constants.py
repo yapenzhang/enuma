@@ -41,7 +41,7 @@ ATM = 101325.0
 M_DRY_AIR = 28.9647
 #: Molar mass of water vapour (g/mol).
 M_H2O = 18.01528
-#: Molar mass of ozone (g/mol).
+#: Molar mass of ozone, ¹⁶O₃ (g/mol).
 M_O3 = 47.984745
 
 #: Mean mass of a dry-air molecule (g).
@@ -53,7 +53,7 @@ MMW_H2O = M_H2O * AMU
 C_KMS = 299792.458
 #: FWHM of a Gaussian in units of its σ, 2√(2 ln 2) (dimensionless).
 FWHM_PER_SIGMA = 2.35482
-#: Unit of the resolving power (dimensionless); ``resolution_level`` is ln(R / R_UNIT).
+#: Unit of the resolving power (dimensionless); ``resolution_level`` is ln(R₀ / R_UNIT).
 R_UNIT = 1e5
 #: 0 °C in kelvin (K).
 ZERO_CELSIUS_K = 273.15
