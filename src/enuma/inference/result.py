@@ -196,6 +196,11 @@ def load_model_params(path: str | os.PathLike, data: Spectra) -> FitResult:
     """
     with open(os.path.expanduser(path), "rb") as f:
         saved = pickle.load(f)
+    # Files from before the refactor hold no mask. In later ones n_layers counted the layer
+    # boundaries, one more than the profile modes have rows.
+    if "mask" not in saved or len(saved["context"]["temp_basis"]) != saved["fit_config"].n_layers:
+        raise ValueError(f"{path} was saved by an older version of enuma, whose files can no "
+                         "longer be loaded: run the fit again.")
     data = prepare_spectra(data)
     if data.flux.shape != saved["mask"].shape:
         raise ValueError(f"data are not the spectra fitted in {path}: their flux is "

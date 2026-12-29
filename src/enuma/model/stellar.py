@@ -178,8 +178,9 @@ def _disk_moment_jvp(primals, tangents):
 
 def rotation_half_width(vsini_kms: float, dv_kms: float) -> int:
     """The half-width (samples of ``dv_kms``) of a rotation kernel that holds rotations up
-    to ``vsini_kms``, at least 151 (±45 km/s on the opacity grids)."""
-    return max(151, math.ceil(vsini_kms / dv_kms) + 1)
+    to ``vsini_kms``, at least 151 (±45 km/s on the opacity grids) and at most 1000 km/s,
+    faster than any star: a wide prior would ask for a kernel that fills the memory."""
+    return max(151, math.ceil(min(vsini_kms, 1000.0) / dv_kms) + 1)
 
 
 def rotational_kernel(vsini_kms, dv_kms, *, half_width: int, epsilon: float) -> jnp.ndarray:

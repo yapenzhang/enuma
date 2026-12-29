@@ -1,21 +1,22 @@
 """Wrong inputs stop with a message that says what is wrong, and the LSF is right (no fit, no
 downloads).
 
-They pass only with open-points.patch, the one of the LSF with lsf-linear.patch: run them with
-``pytest tests``, or as ``python test_inputs.py``.
+Run them with ``pytest tests``, or as ``python test_inputs.py``.
 """
 
 import contextlib
 import io
 import logging
 import pathlib
+import pickle
 import tempfile
 
 import numpy as np
 from astropy.io import fits
 
 import enuma
-from enuma import FitConfig, ObsMetaData, Spectra, load_fits_spectra, prepare_spectra
+from enuma import (FitConfig, LogNormal, ObsMetaData, Priors, Spectra, load_fits_spectra,
+                   load_model_params, prepare_spectra)
 
 enuma.set_log_level("ERROR")
 
@@ -55,12 +56,12 @@ def _spectra(**changes) -> Spectra:
     return Spectra(**fields)
 
 
-def test_flux_in_physical_units():                                              # 3.1.2
+def test_flux_in_physical_units():
     data = prepare_spectra(_spectra(flux=np.full((2, 100), 5e-14), err=np.full((2, 100), 5e-16)))
     assert data.mask.all() and abs(data.flux.max() - 1) < 1e-9
 
 
-def test_no_pixel_left():                                                       # 3.1.2
+def test_no_pixel_left():
     _raises(ValueError, "No pixel is left", prepare_spectra, _spectra(err=np.zeros((2, 100))))
     _raises(ValueError, "No pixel is left", prepare_spectra,
             _spectra(mask=np.zeros((2, 100), bool)))
@@ -69,7 +70,7 @@ def test_no_pixel_left():                                                       
     _raises(ValueError, "No pixel is left", FitProblem.build, saturated, FitConfig())
 
 
-def test_wavelengths():                                                         # 3.1.6, 3.2.2
+def test_wavelengths():
     good = _spectra().wave
     red_to_blue, missing, zero = good.copy(), good.copy(), good.copy()
     red_to_blue[1] = red_to_blue[1, ::-1]
@@ -86,7 +87,7 @@ def test_wavelengths():                                                         
     assert len(said) == 1 and "order 1 jump over a gap" in said[0], said
 
 
-def test_metadata_ranges():                                                     # 3.1.7, 3.2.5
+def test_metadata_ranges():
     for name, wrong in (("airmass", 0.0), ("airmass", np.nan), ("airmass", [1.1, 0.0]),
                         ("iwv_mm", 0.0), ("iwv_mm", -1.0), ("ambient_temp_k", 12.0),
                         ("mjd", 2460000.5), ("baryrv", -25000.0)):
@@ -97,7 +98,7 @@ def test_metadata_ranges():                                                     
     assert night.exposure(1).iwv_mm is None and night.exposure(2).iwv_mm == 4.0
 
 
-def test_header_and_extensions():                                               # 3.1.7
+def test_header_and_extensions():
     """What is out of range in a file is left out: one card of a pair, one exposure of a night."""
     card = "HIERARCH ESO TEL "
     header = fits.Header({"MJD-OBS": 60000.0, card + "AIRM START": 1.2, card + "AIRM END": 0.0,
@@ -126,18 +127,31 @@ def test_header_and_extensions():                                               
     _raises(ValueError, "airmass", load, (3, *data.wave.shape), AIRMASS=[1.1, 0.0, 1.3])
 
 
-def test_config_ranges():                                                       # 3.1.8, 3.2.4
+def test_config_ranges():
     for name, wrong in (("z_top_km", 1.0), ("z_top_km", 80_000.0), ("z_sampling_exponent", 0.0),
                         ("lsf_n_chunks", 0), ("saturation_mask_threshold", 5.0)):
         _raises(ValueError, name, FitConfig, **{name: wrong})
+    _raises(ValueError, "resolution", Priors, resolution=LogNormal(60))             # R in thousands
 
 
-def test_kernel_widths_follow_the_priors():                                     # 3.1.4, 3.1.5
-    from enuma import LogNormal, Priors
+def test_kernel_widths_follow_the_priors():
     from enuma.model.setup import lsf_kernel
+    from enuma.model.stellar import rotation_half_width
     widths = [lsf_kernel(FitConfig(priors=Priors(resolution=LogNormal(r))), 0.3)[1]
               for r in (100_000, 25_000, 10_000)]
     assert all(w % 2 for w in widths) and widths[0] < widths[1] < widths[2], widths
+    assert rotation_half_width(1.0, 0.3) < rotation_half_width(200.0, 0.3)
+    assert rotation_half_width(1e9, 0.3) < 4000, "a wide prior of vsini fills the memory"
+
+
+def test_result_files_of_older_versions():
+    counted_boundaries = {"mask": None, "fit_config": FitConfig(n_layers=50),
+                          "context": {"temp_basis": np.zeros((49, 2))}}
+    with tempfile.TemporaryDirectory() as folder:
+        path = pathlib.Path(folder) / "model_params.pkl"
+        for saved in ({"format": 1}, counted_boundaries):
+            path.write_bytes(pickle.dumps(saved))
+            _raises(ValueError, "older version", load_model_params, path, None)
 
 
 def test_lsf_width_varies_smoothly():
@@ -156,7 +170,7 @@ def test_lsf_width_varies_smoothly():
     assert error < 3e-5, error
 
 
-def test_messages_reach_the_users_log():                                        # 3.5.3
+def test_messages_reach_the_users_log():
     own, = logging.getLogger("enuma").handlers
     printed = io.StringIO()
     stream = own.setStream(printed)

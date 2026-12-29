@@ -199,7 +199,7 @@ Line corrections do not yet combine with ``wind_enabled`` or ``fit_windows``.
 
 .. A line is tabulated when its peak optical depth reaches ``tau_min`` (0.05), taken
 .. through the reference atmosphere above 2 km at the zenith, at a resolving power of
-.. 10\ :sup:`5`. Over 300–5200 nm the seven tables hold about 23,000 lines, take 25 MB
+.. 10\ :sup:`5`. Over 300–5200 nm the seven tables hold about 23,000 lines, take 22.5 MB
 .. and are built in about 25 s, so a lower ``tau_min`` costs little. A fit reads only
 .. the lines in its wavelength range. The tables belong to their opacity grids: rebuild
 .. them when the grids change.

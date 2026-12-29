@@ -326,9 +326,10 @@ def check_opacity_grid(species: str, input_dir: str | os.PathLike,
         nodes: ``(pressure index, temperature index)`` pairs; by default every node.
 
     Returns:
-        One dict per window, over the values that are finite in the grid. ``values`` is
-        their number, ``max_abs`` the largest difference in ``log10``, ``frac_exact`` the
-        fraction within 1e-6 and ``frac_step`` the fraction within one rounding step.
+        One dict per window, over the values that a line reaches, in the grid or in the
+        recomputed sum. ``values`` is their number, ``max_abs`` the largest difference in
+        ``log10``, ``frac_exact`` the fraction within 1e-6 and ``frac_step`` the fraction
+        within one rounding step.
     """
     input_dir = Path(input_dir).expanduser()
     grid_path = opacity_path(species, opacity_dir=opacity_dir)

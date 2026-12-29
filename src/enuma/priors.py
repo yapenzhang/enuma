@@ -336,6 +336,10 @@ class Priors:
             if getattr(self, name).median <= 0:
                 raise ValueError(f"Priors.{name}: the median must be positive, as the fit "
                                  f"steps in its log; got {getattr(self, name).median}.")
+        if self.resolution.median < 1000:
+            raise ValueError("Priors.resolution: the median is the resolving power R itself, "
+                             "e.g. LogNormal(60_000), and must be at least 1000; got "
+                             f"{self.resolution.median}.")
 
     def dry_vmr_for(self, species: str) -> Normal:
         """The prior of the column offset (dex) of the dry species ``species``."""
