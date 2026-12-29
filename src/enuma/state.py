@@ -193,7 +193,7 @@ class ModelConfig(NamedTuple):
     lsf_profile: str
     #: Width of the LSF kernel (model-grid samples); odd.
     lsf_kernel_width: int
-    #: Number of chunks of constant σ the variable LSF splits each order into.
+    #: Number of chunks into which the variable LSF splits each order.
     lsf_n_chunks: int
     #: Extent of each order on the model grid (samples).
     order_size: int

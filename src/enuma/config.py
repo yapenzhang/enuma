@@ -86,8 +86,9 @@ class FitConfig:
     #: (the slit's image convolved with a Gaussian, ``priors.lsf_tophat_ratio``) or
     #: ``"custom"``, which ``lsf_kernel_file`` sets.
     lsf_profile: str = "gaussian"
-    #: Number of constant-σ chunks per order that apply the variable-width LSF.
-    lsf_n_chunks: int = 20
+    #: Number of chunks per order for the LSF, whose width varies along the order: its kernel
+    #: runs linearly from one end of a chunk to the other.
+    lsf_n_chunks: int = 80
 
     # ---- Wavelength solution and continuum ----
     #: Fit each order's wavelength-solution correction (``priors.wave_shift``); else it

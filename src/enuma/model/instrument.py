@@ -56,15 +56,15 @@ def _tophat_fwhm(ratio):
 @partial(jax.jit, static_argnames=("n_chunks", "kernel_width", "profile"))
 def apply_variable_lsf(flux: jnp.ndarray, sigma_samples: jnp.ndarray, *, n_chunks: int,
                        kernel_width: int, profile: str, shape_ratio: float) -> jnp.ndarray:
-    """Convolve ``flux`` with an LSF whose width varies along it: each of ``n_chunks``
-    equal chunks with the kernel of the width at its centre.
+    """Convolve ``flux`` with an LSF whose width varies along it: the kernels are those of
+    the widths at the ends of ``n_chunks`` equal chunks, and run linearly between them.
 
     Args:
         flux: ``(n,)`` flux on the model grid.
         sigma_samples: ``(n,)`` the LSF's FWHM over ``FWHM_PER_SIGMA`` at every sample, in
             samples. The Voigt and top-hat profiles keep this FWHM: their Gaussian core
             narrows as the Lorentzian wings or the top hat widen.
-        n_chunks: the number of chunks of constant width.
+        n_chunks: the number of chunks.
         kernel_width: the kernel's extent in samples, odd.
         profile: ``"gaussian"``, ``"voigt"`` or ``"tophat"``.
         shape_ratio: the profile's shape at a given FWHM: the Voigt's Lorentzian HWHM
@@ -75,20 +75,16 @@ def apply_variable_lsf(flux: jnp.ndarray, sigma_samples: jnp.ndarray, *, n_chunk
         The convolved flux, ``(n,)``.
     """
     n = flux.shape[0]
-    chunk = (n + n_chunks - 1) // n_chunks       # ceil — n is static under JIT
-    pad_extra = chunk * n_chunks - n             # tail padding to align chunks
-    pad_k = kernel_width // 2
+    chunk = -(-n // n_chunks)                    # rounded up: the last ones are padded
+    reach = kernel_width // 2
+    flux_p = jnp.pad(flux, (reach, reach + n_chunks * chunk - n), mode="edge")
 
-    # Pad flux on both sides for kernel reach + tail padding for chunk alignment.
-    flux_p = jnp.pad(flux, (pad_k, pad_k + pad_extra), mode="edge")
-    sigma_p = jnp.pad(sigma_samples, (0, pad_extra), mode="edge")
-
-    starts = jnp.arange(n_chunks) * chunk        # each chunk's first sample in flux
-    chunk_sigmas = sigma_p[starts + chunk // 2]  # σ at each chunk's centre
-
-    # The kernels of all the chunks at once.
-    x = jnp.arange(kernel_width) - pad_k
-    safe_s = jnp.maximum(chunk_sigmas[:, None], 1e-5)
+    # The kernels at the ends of all the chunks at once, from their middle outward, as they
+    # are symmetric.
+    ends = jnp.interp(jnp.arange(n_chunks + 1) * chunk, jnp.arange(n), sigma_samples,
+                      right="extrapolate")
+    safe_s = jnp.maximum(ends[:, None], 1e-5)
+    x = jnp.arange(reach + 1)
     if profile == "gaussian":
         kernels = jnp.exp(-0.5 * (x[None, :] / safe_s) ** 2)
     elif profile == "voigt":
@@ -111,14 +107,22 @@ def apply_variable_lsf(flux: jnp.ndarray, sigma_samples: jnp.ndarray, *, n_chunk
     else:
         raise ValueError(f"apply_variable_lsf takes profile 'gaussian', 'voigt' or "
                          f"'tophat'; got {profile!r}.")
-    kernels = kernels / jnp.sum(kernels, axis=1, keepdims=True)
+    kernels = kernels / (2 * jnp.sum(kernels, axis=1, keepdims=True) - kernels[:, :1])
+    along = jnp.arange(chunk) / chunk            # 0 to 1 from a chunk's start to its end
 
-    def conv(start, kernel):
-        cp = jax.lax.dynamic_slice(flux_p, (start,), (chunk + 2 * pad_k,))
-        return _convolve_valid(cp, kernel)          # output size = chunk
+    def shifted(start):
+        return jax.lax.dynamic_slice(flux_p, (start,), (n_chunks * chunk,)).reshape(-1, chunk)
 
-    out = jax.vmap(conv)(starts, kernels)        # (n_chunks, chunk)
-    return out.flatten()[:n]
+    def add(j, total, pair):
+        weight = kernels[:-1, j, None] + (kernels[1:, j, None] - kernels[:-1, j, None]) * along
+        return total + weight * pair
+
+    # A running sum of shifted copies of the flux, as in _convolve_valid: the samples j before
+    # and j after share one weight.
+    total = jax.lax.fori_loop(
+        1, reach + 1, lambda j, total: add(j, total, shifted(reach - j) + shifted(reach + j)),
+        add(0, 0.0, shifted(reach)))
+    return total.ravel()[:n]
 
 
 def legendre_polyval(coeffs, x):
