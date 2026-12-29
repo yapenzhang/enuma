@@ -21,6 +21,16 @@ Fit results
 .. automodapi:: enuma.inference.result
    :no-inheritance-diagram:
 
+.. automodapi:: enuma.inference.summary
+   :no-inheritance-diagram:
+
+
+Fit files
+---------
+
+.. automodapi:: enuma.inference.files
+   :no-inheritance-diagram:
+
 
 Parameter sites
 ---------------

@@ -333,7 +333,27 @@ The fit result
 **************
 
 Both :func:`~enuma.inference.fit.fit_spectrum` and :func:`~enuma.inference.fit.fit_timeseries`
-return a :class:`~enuma.inference.result.FitResult` with the following fields:
+return a :class:`~enuma.inference.result.FitResult`. ``print(result)`` shows the best fit in
+physical units with its errors, which :meth:`~enuma.inference.result.FitResult.summary` gives
+as numbers, and which the fit logs at its end:
+
+.. code-block:: text
+
+    reduced chi2 1.885 (30,056 pixels, 355 free parameters), converged, 0.0 % of the pixels bad and 1.2 % saturated
+      R0                       63,914 ± 25
+      water column (mm)        4.071 ± 0.001
+      CO2 vs reference (%)     -1.71 ± 0.02
+      CH4 vs reference (%)     -0.93 ± 0.03
+      CO vs reference (%)      -8.02 ± 0.76
+      (errors from the noise; those of the line list count only for lines the fit corrects)
+
+The errors are those that the noise of the spectrum gives each parameter, with all others
+fitted jointly. The errors of the line list come on top, except those of the lines that the
+fit corrects (:ref:`method-lines`). A species marked "(not measured)" has the error of its
+prior: its value says nothing about the atmosphere.
+
+:meth:`~enuma.inference.result.FitResult.corrected` gives the spectra corrected for the
+tellurics (:ref:`correcting`). The result has the following fields:
 
 
 .. list-table::
@@ -362,6 +382,8 @@ return a :class:`~enuma.inference.result.FitResult` with the following fields:
        recompute the model.
    * - ``fit_config``
      - The :class:`~enuma.config.FitConfig` used.
+   * - ``converged``
+     - Whether the optimiser converged, rather than stop at ``FitConfig.max_iterations``.
    * - ``param_history``
      - The free parameters over the optimisation, ``{site: trace}``, each trace the
        site of every iteration; used by the convergence plot.
@@ -373,6 +395,9 @@ return a :class:`~enuma.inference.result.FitResult` with the following fields:
        (``temp_singular_values``, ``h2o_singular_values``), the degrees of freedom (DOFS) 
        and the number of modes fitted for T and H2O, and the posterior σ of each 
        fitted dry-species column offset (``dry_sigma_dex``, in dex).
+   * - ``scalar_sigma``
+     - The posterior σ of each fitted parameter that is a single number, by its name in
+       ``sites``, e.g. ``{"resolution_level": ..., "rv_systemic": ...}``.
    * - ``line_info``
      - With line corrections (:ref:`method-lines`), the retrieval σ of every corrected
        line's strength, width and shift, a :class:`~enuma.inference.lines.LineInfo`;
@@ -456,21 +481,20 @@ Given an ``output_dir``, both :func:`~enuma.inference.fit.fit_spectrum` and
 :func:`~enuma.inference.fit.fit_timeseries` functions write the following files and 
 diagnostic plots into it (the plots below are from ``fit_spectrum``):
 
-``model_params.pkl``
-    The best fit: the fields of the ``FitResult`` as a pickled dict.
-    :func:`~enuma.inference.result.load_model_params` rebuilds the ``FitResult`` from it:
+``fit.npz``
+    The best fit with its spectra.
+    :func:`~enuma.inference.files.load_fit` rebuilds the ``FitResult`` from it, without the
+    observed spectra:
 
     .. code-block:: python
 
-        from enuma import load_fits_spectra, load_model_params
+        from enuma import load_fit
 
-        data = load_fits_spectra("input_data.fits", wave_range=(2050, 2500),
-                                 observatory="paranal")
-        result = load_model_params("fit_out/model_params.pkl", data)
+        result = load_fit("fit_out/fit.npz")
 
-
-``best_fit.npz``
-    The best-fit spectrum, to load with ``np.load``. 
+    ``np.load`` reads its arrays, among them the best-fit spectrum. 
+    ``corrected``, ``corrected_err``, ``corrected_mask``: the spectra corrected for the
+    tellurics (:ref:`correcting`), in the unit of the input;
     ``flux``: the observed flux the
     fit used (normalised); ``model``: the full model (telluric × continuum, × star if
     enabled); ``telluric``: the telluric transmission alone; ``mask``: the pixels
@@ -521,10 +545,52 @@ diagnostic plots into it (the plots below are from ``fit_spectrum``):
 
 
 
+.. _correcting:
+
+Correcting the spectra for the tellurics
+****************************************
+
+:meth:`~enuma.inference.result.FitResult.corrected` divides the spectra that were fitted by
+the fitted telluric transmission:
+
+.. code-block:: python
+
+    spec = result.corrected()
+    spec.wave, spec.flux, spec.err, spec.mask, spec.telluric
+
+    import matplotlib.pyplot as plt
+    import numpy as np
+    # order 0 without the deep lines
+    plt.plot(spec.wave[0], np.where(spec.mask[0], spec.flux[0], np.nan))
+
+The wavelengths are those of the fitted wavelength solution; the flux and its error are in
+the unit of the input. The error is the noise of the data divided by the transmission. It
+does not include the errors of the transmission itself, such as those of the line list, which
+show in the deep lines: ``mask`` leaves out the pixels with a transmission below 0.3
+(``min_transmission``), besides the bad ones. With ``divide_by="model"`` the spectra are divided
+by the whole model, star and continuum included, which leaves what the model does not hold,
+such as the lines of a planet.
+
+The fit of a star also corrects another object in the same slit, such as a companion of the
+star. Its spectra need the same exposures and orders; their wavelengths may differ. The
+wavelength shift and the LSF are those fitted to the star. For the spectrum of another
+exposure, see the next section.
+
+.. code-block:: python
+
+    companion = load_fits_spectra("companion.fits", wave_range=(2050, 2500),
+                                  observatory="paranal")
+    spec_b = result.corrected(companion)
+
+
 .. _standard-star:
 
 Correcting a science target with a telluric standard
 ****************************************************
+
+If the science spectrum itself has enough signal, fit it directly and correct it as above. In a
+test with CRIRES+ K-band spectra of a standard star and a science target, this was the better
+correction down to a S/N of about 5 per pixel.
 
 A telluric standard star, observed before or after the science target in the same
 instrument setting, measures the atmosphere of the night. Fit the standard, then
@@ -548,12 +614,19 @@ evaluate its telluric model at the airmass of each science exposure with
 The fitted atmosphere and instrument stay as fitted; only the airmass changes. The
 forward model runs again at each airmass: ``exp(-τ·X)`` before the LSF convolution.
 The result is the telluric transmission alone on the pixels of the standard's spectrum
-(``std.wave``) under its fitted wavelength solution.
+(``std.wave``) under its fitted wavelength solution. So three conditions have to hold:
+
+* the same slit for both, since the LSF is that of the standard star's spectrum;
+* the water vapour of the science exposure, given as ``iwv_mm`` (see below). In the test above,
+  the transmission in the lines was wrong by 17 % without it and by 4 % with it;
+* wavelengths that are stable to about 0.1 pixel from one spectrum to the other, since the
+  wavelength solution is that of the standard star's spectrum.
 
 **Water vapour.** Water changes within minutes. Pass ``iwv_mm`` to scale the fitted
 H2O profile to a different zenith integrated water vapour (IWV, mm), such as the 
 IWV the science header records. However, we note the IWV of the fitted profile for 
 the standard star is not necessarily the same as the recorded IWV value in the header.
+Without ``iwv_mm`` the fitted water is kept, with a warning.
 
 .. code-block:: python
 

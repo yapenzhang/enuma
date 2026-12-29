@@ -45,16 +45,22 @@ fc = FitConfig(
 result = fit_spectrum(data, fc, output_dir="fit_out")
 ```
 
-The model parameters are saved to `model_params.pkl` and the best-fit spectrum 
-to `best_fit.npz`, including the (corrected) wavelength solution, the observed 
-flux, the full model, the telluric transmission alone, and the mask used in the fit. 
-`load_model_params` can load the `model_params.pkl` and return `FitResult`:
+`print(result)` shows the best fit with its errors, and `result.corrected()` gives the
+spectrum with the telluric absorption divided out:
 
 ```python
-from enuma import load_fits_spectra, load_model_params
+spec = result.corrected()      # spec.wave, spec.flux, spec.err, spec.mask, spec.telluric
+```
 
-data = load_fits_spectra("input_spectrum.fits", wave_range=(2050, 2500), observatory="paranal")
-result = load_model_params("fit_out/model_params.pkl", data)
+The model parameters and the best-fit spectrum are saved to `fit.npz`, including the 
+corrected spectrum, the (corrected) wavelength solution, the observed 
+flux, the full model, the telluric transmission alone, and the mask used in the fit. 
+`load_fit` can load the `fit.npz` and return `FitResult`:
+
+```python
+from enuma import load_fit
+
+result = load_fit("fit_out/fit.npz")
 ```
 
 To correct a science target with the fit of a telluric standard star, evaluate the
