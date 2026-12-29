@@ -120,10 +120,11 @@ class FitResult(NamedTuple):
         if self.stellar is not None:
             plotting.plot_stellar_diagnostics(self, output_dir, suffix=suffix, model=model)
 
-    def reduced_chi2(self) -> tuple[float, int, int]:
+    def reduced_chi2(self) -> tuple[float, int, float]:
         """``(reduced chi-square, pixels, free parameters)`` of the best fit: the chi-square
         over the pixels the likelihood used, with their noise ``obs_err``, over the pixels
-        minus the free parameters."""
+        minus the free parameters. A learned template counts with its effective number of
+        parameters, the DOFS ``stellar.dofs``."""
         model = np.asarray(model_flux(self.params, self.context, self.config))
         mask = self.obs_mask
         resid = (self.data.flux[mask] - model[mask]) / self.obs_err[mask]
@@ -131,6 +132,8 @@ class FitResult(NamedTuple):
         n_pix = int(mask.sum())
         sites = self.sites
         n_free = sum(int(np.size(sites[name])) for name in self.free_sites)
+        if self.stellar is not None:
+            n_free += self.stellar.dofs
         return chi2 / max(n_pix - n_free, 1), n_pix, n_free
 
 
@@ -172,7 +175,7 @@ def save_model_params(result: FitResult, path: str | os.PathLike) -> None:
         "context": {name: getattr(ctx, name) for name in _SAVED_CONTEXT},
         "line_keys": (None if tables is None
                       else (tables.lines.key, tables.shape_lines.key))})
-    with open(path, "wb") as f:
+    with open(os.path.expanduser(path), "wb") as f:
         pickle.dump({**arrays, "mask": result.data.mask,
                      **{name: getattr(result, name) for name in _SAVED_FIELDS}}, f)
 
@@ -191,7 +194,7 @@ def load_model_params(path: str | os.PathLike, data: Spectra) -> FitResult:
         configuration, which loads the opacity grids, the line tables and the reference
         atmosphere.
     """
-    with open(path, "rb") as f:
+    with open(os.path.expanduser(path), "rb") as f:
         saved = pickle.load(f)
     data = prepare_spectra(data)
     if data.flux.shape != saved["mask"].shape:
@@ -241,8 +244,8 @@ def save_best_fit_spectrum(result: FitResult, path: str | os.PathLike, *,
         model = model_flux(params, ctx, config)
     if telluric is None:
         telluric = telluric_flux(params, ctx, config)
-    np.savez(path, wave=corrected_wave(params, ctx), flux=result.data.flux, model=model,
-             telluric=telluric, mask=result.obs_mask)
+    np.savez(os.path.expanduser(path), wave=corrected_wave(params, ctx), flux=result.data.flux,
+             model=model, telluric=telluric, mask=result.obs_mask)
 
 
 def save_fit(result: FitResult, output_dir: str | os.PathLike, *, suffix: str = "") -> None:

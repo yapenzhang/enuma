@@ -13,10 +13,10 @@ steps:
    profiles and free column scalings of the other species.
 2. **Radiative transfer**: line-by-line transmission through the layers at a spectral
    resolving power of 10\ :sup:`6`.
-3. **Instrument**: convolution with the line-spread function, wavelength-solution
+3. **Stellar**: optional multiplication by a stellar template spectrum.
+4. **Instrument**: convolution with the line-spread function, wavelength-solution
    correction, resampling onto the observed wavelength grid, and multiplication by 
    a per-order spline continuum.
-4. **Stellar**: optional multiplication by a stellar template spectrum.
 
 The forward model is fully differentiable. It is written in JAX and runs on CPU or GPU.
 
@@ -27,7 +27,7 @@ Atmosphere
 Reference atmosphere
 --------------------
 
-The atmosphere is divided into ``n_layers - 1`` layers between the observatory
+The atmosphere is divided into ``n_layers`` layers between the observatory
 altitude and ``z_top_km`` (80 km by default). The spacing of the layers is set 
 by the power law index ``z_sampling_exponent`` (2 by default), which places more layers 
 near the ground, where most of the absorbing mass sits. Each layer is taken at its
@@ -38,14 +38,14 @@ Each layer initialises from a *reference* temperature, pressure and volume mixin
 ratio (VMR) per species. Two sources are available for the reference atmosphere:
 `MIPAS <https://eodg.atm.ox.ac.uk/RFM/atm/>`_ climatology (stored in ``data/``, 
 e.g., ``equ.atm``, ``day.atm``, ``ngt.atm``; not specific to the night or 
-observatory site), and GDAS meterological data (specific to the night and site,
+observatory site), and GDAS meteorological data (specific to the night and site,
 recommended). 
 
 The NOAA GDAS analysis data closest to the observation (6-hourly cycle and 0.25° 
 grid cell) is fetched automatically given the observation MJD and the observatory, 
 and cached (see :ref:`data`).
 Above the top GDAS level, the T, P, H2O and O3 switch back to MIPAS.
-Dry species (CO2, CH4, N2O, CO, O2, …) always use MIPAS 2001 profiles, with CO2, 
+The other species (CO2, CH4, N2O, CO, O2, …) always use MIPAS 2001 profiles, with CO2, 
 CH4 and N2O rescaled to the NOAA global mean at the observation date to account 
 for the climate change. With the GDAS source, the line-of-sight wind speed can 
 be optionally included in the model with per-layer Doppler shifts.
@@ -72,7 +72,7 @@ profile modes (eigenvectors) and their singular values by decomposing the
 Jacobian of the forward model. Then the fit only retrieves the modes with 
 singular values above the threshold ``profile_min_singular_value`` (=1 by 
 default: the spectrum measures them at least as well as the prior knows them)
-and leaves the rest modes at the reference.
+and leaves the other modes at the reference.
 
 For other species than H2O, the model fixes the shape of the VMR to their 
 reference profiles. Each dry species in ``fit_species`` gets a single scalar 
@@ -91,7 +91,7 @@ For each species, the absorption cross-section of each layer is interpolated fro
 precomputed opacity grids with cubic splines in log pressure and in temperature.
 The opacity tables of a dozen major species have been precomputed using
 `pyROX <https://github.com/samderegt/pyROX>`_ at a resolution of R = 10\ :sup:`6`
-from a custom line list curated by Geoffrey Toon (JPL), and is available for
+from a custom line list curated by Geoffrey Toon (JPL), and are available for
 download (see :ref:`data`).
 
 The optical depth ``τ`` sums cross-section × VMR × air column over all layers 
@@ -114,18 +114,18 @@ The adopted custom line list already outperforms the HITRAN 2024 database in our
 but it is not perfect. The fit can optionally perturb the strength, width and
 position of the strong lines with ``fit_line_strengths``, ``fit_line_widths`` and
 ``fit_line_shifts`` (off by default). The interpolation error of the opacity grid 
-can be absorbed in line's corrections.
+can be absorbed in the lines' corrections.
 
 As the line strength correction on the optical depth is linear (``Δτ = (S'/S - 1) τ_i``), 
-the fit only need to compute the cross-section of strong lines at the (P, T) grid
+the fit only needs to compute the cross-section of strong lines at the (P, T) grid
 once at set up and scale it by the correction factors. 
 For line shape corrections, the model has to compute the line's Voigt profile in 
 every layer.
 
-Regrading the cross-section calculation, a line is described by two regions: 
+Regarding the cross-section calculation, a line is described by two regions: 
 the line core and the far wing.
-A line's core is a window of about four of its Lorentz half-widths at
-1 bar around the centre. Beyond the core, out to the 25 cm⁻¹, 
+A line's core is a window of at least four of its Lorentz half-widths at
+1 bar around the centre. Beyond the core, out to 25 cm⁻¹, 
 the model approximates the Voigt profile's far wing with polynomial expansions.
 
 .. ``A/(π d²) + (3/2 B − C)/(π d⁴)`` at ``d`` from the centre, with ``A = S γ_L``,
@@ -341,7 +341,7 @@ Inference
 *********
 
 The fit uses optimal estimation following Rodgers (2000, *Inverse Methods for Atmospheric Sounding*).
-It minimises the negative log posterior density, :math:`\mathcal{L} = -2 \ln
+It minimises twice the negative log posterior density, :math:`\mathcal{L} = -2 \ln
 P(\mathbf{x} \mid \mathbf{y})` up to a constant, to obtain the maximum a posteriori (MAP)
 estimate. With Gaussian noise and the Normal priors of the fitted parameters it is the
 :math:`\chi^2` plus the prior penalty,

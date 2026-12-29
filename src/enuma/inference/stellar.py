@@ -45,7 +45,8 @@ from enuma.inference.banded import (
 from enuma.model.forward import forward_model
 from enuma.model.instrument import legendre_polyval
 from enuma.model.opacity import opacity_wave_grid
-from enuma.model.stellar import apply_stellar, newera_template
+from enuma.model.setup import lsf_kernel
+from enuma.model.stellar import apply_stellar, newera_template, rotation_half_width
 from enuma.observation import Spectra
 from enuma.state import ModelConfig, ModelContext, ModelParameters, exposure_inputs, exposure_slice
 
@@ -146,7 +147,8 @@ def template_nodes(model_waves: Sequence[np.ndarray], obs_waves: Sequence[np.nda
             exposure counts). Two orders too close for each to have its own nodes, such
             as overlapping orders, are split between their valid pixels instead
             (:func:`mask_order_overlaps` masks them apart); other order edges keep their
-            full pixel span.
+            full pixel span. An order without valid pixels gets the nodes that the others
+            leave of its span, if any.
     """
     # The widest pixel sets the block size and the node margins.
     dlnlam, stride, pix_samples, block, room = _node_sizes(model_waves[0], obs_waves,
@@ -159,8 +161,7 @@ def template_nodes(model_waves: Sequence[np.ndarray], obs_waves: Sequence[np.nda
     margin = room + math.ceil(wave_shift_pix * pix_samples / stride)
 
     # Every order's rest-frame span over every night and exposure, in node units from
-    # lnlam0: of all its pixels (t), and of its valid ones (v), which an order without
-    # valid pixels takes from t.
+    # lnlam0: of all its pixels (t), and of its valid ones (v), infinite when it has none.
     t_lo, t_hi, v_lo, v_hi = [], [], [], []
     for w, v, valid in zip(obs_waves, velocities, obs_valid):
         lnw = np.log(w)                        # (O, P)
@@ -172,8 +173,6 @@ def template_nodes(model_waves: Sequence[np.ndarray], obs_waves: Sequence[np.nda
         v_hi.append((np.where(ok, lnw, -np.inf).max(axis=1) - u.min() - lnlam0) / h_ln)
     t_min, t_max = np.min(t_lo, axis=0), np.max(t_hi, axis=0)
     v_min, v_max = np.min(v_lo, axis=0), np.max(v_hi, axis=0)
-    v_min = np.where(np.isfinite(v_min), v_min, t_min)
-    v_max = np.where(np.isfinite(v_max), v_max, t_max)
     node_lo = (np.floor(t_min) - margin).astype(np.int64)
     node_hi = (np.ceil(t_max) + margin).astype(np.int64)
 
@@ -183,6 +182,7 @@ def template_nodes(model_waves: Sequence[np.ndarray], obs_waves: Sequence[np.nda
     # `room` nodes on both sides. Orders too close for that, overlapping ones say, are
     # tried again with their valid pixels only.
     order = np.argsort(t_min)
+    order = order[np.isfinite(v_min[order])]              # the orders with valid pixels
     for a, b in zip(order[:-1], order[1:]):
         for valid_only, (hi, lo) in enumerate(((t_max[a], t_min[b]), (v_max[a], v_min[b]))):
             mid = np.floor(0.5 * (hi + lo))
@@ -202,12 +202,25 @@ def template_nodes(model_waves: Sequence[np.ndarray], obs_waves: Sequence[np.nda
             node_lo[b] = int(np.floor(lo)) - margin
         if node_hi[a] >= node_lo[b]:
             node_hi[a], node_lo[b] = int(mid) - 1, int(mid)
-    by_start = np.argsort(node_lo)
+    by_start = order[np.argsort(node_lo[order])]
     clash = np.nonzero(node_hi[by_start[:-1]] >= node_lo[by_start[1:]])[0]
     if clash.size:
         a, b = by_start[clash[0]], by_start[clash[0] + 1]
         raise NotImplementedError(f"The template nodes of orders {a} and {b} overlap: an "
                                   "order overlapping more than its neighbours is not supported.")
+    # No pixel needs the nodes of the other orders: each keeps those that the orders placed
+    # before it leave of its span, and reads their template in the rest.
+    placed = list(order)
+    for o in np.flatnonzero(~np.isfinite(v_min)):
+        for a in placed:
+            if node_lo[a] > node_lo[o]:
+                node_hi[o] = min(node_hi[o], node_lo[a] - 1)
+            else:
+                node_lo[o] = max(node_lo[o], node_hi[a] + 1)
+        if node_hi[o] > node_lo[o]:
+            placed.append(o)
+        else:
+            node_hi[o] = node_lo[o] - 1                    # none
     n_nodes = node_hi - node_lo + 1
     for g0, mw in zip(starts, model_waves):
         if (np.any(stride * node_lo < round(g0))
@@ -261,6 +274,17 @@ def mask_order_overlaps(datasets: Spectra | Sequence[Spectra], fit_config: FitCo
     waves = [d.wave for d in nights]
     lnw = np.stack([np.log(w) for w in waves])                    # (nights, O, P)
     O, P = lnw.shape[1:]
+    # The nights list the same orders in the same sequence: the centre of each lies in its
+    # span of the first night.
+    centre = 0.5 * (lnw.min(axis=2) + lnw.max(axis=2))            # (nights, O)
+    moved = np.argwhere((centre < lnw[0].min(axis=1)) | (centre > lnw[0].max(axis=1)))
+    if moved.size:
+        i, o = moved[0]
+        raise ValueError(
+            f"Order {o} of night {i} spans {waves[i][o].min():.0f}–{waves[i][o].max():.0f} nm, "
+            f"that of night 0 {waves[0][o].min():.0f}–{waves[0][o].max():.0f} nm: every night "
+            "must list the same orders in the same sequence (Spectra.take_orders reorders "
+            "them).")
 
     # Any pixel the data keep counts: whatever else the fit masks only moves the
     # orders' unmasked edges further apart. The barycentric term is the one the fit
@@ -282,9 +306,10 @@ def mask_order_overlaps(datasets: Spectra | Sequence[Spectra], fit_config: FitCo
     # wavelength shift on each side, and the velocity spread widens every gap.
     if model_wave is None:
         model_wave = opacity_wave_grid(fit_config.species, opacity_dir=fit_config.opacity_dir)
+    dv_kms = float(np.median(np.diff(np.log(model_wave))) * C_KMS)
     dlnlam, stride, pix_samples, _, room = _node_sizes(model_wave, waves,
                                                        fit_config.stellar_node_kms,
-                                                       fit_config.lsf_kernel_width)
+                                                       lsf_kernel(fit_config, dv_kms)[1])
     h_ln = stride * dlnlam
     shift_pix = (fit_config.priors.wave_shift.polynomial_bound(fit_config.n_wave_coeffs)
                  if fit_config.fit_wave_solution else 0.0)
@@ -437,7 +462,7 @@ def _template_prior(nodes: TemplateNodes, fit_config: FitConfig,
                                          float(np.nanmin(nodes.wave)),
                                          float(np.nanmax(nodes.wave)),
                                          cache_dir=fit_config.cache_dir)
-        half = int(fit_config.stellar_rot_half_width)
+        half = rotation_half_width(vsini_kms, nodes.dlnlam * C_KMS)
         for o in range(nodes.node_lo.size):
             # A fine lattice around the order's nodes, rotated like the fixed template.
             g = np.arange(nodes.stride * nodes.node_lo[o] - half - 2,
@@ -451,11 +476,18 @@ def _template_prior(nodes: TemplateNodes, fit_config: FitConfig,
             idx = nodes.stride * (nodes.node_lo[o] + np.arange(nodes.n_nodes[o])) - g[0]
             beta_ref[o, :nodes.n_nodes[o]] = fine[idx]
     elif ref != "flat":
-        table = np.loadtxt(ref, comments="#")
-        for o in range(nodes.node_lo.size):
-            n = nodes.n_nodes[o]
-            beta_ref[o, :n] = np.interp(nodes.wave[o, :n], table[:, 0], table[:, 1],
-                                        left=1.0, right=1.0)
+        ref_wave, ref_flux = np.loadtxt(os.path.expanduser(ref), comments="#",
+                                        usecols=(0, 1), unpack=True)
+        by_wave = np.argsort(ref_wave)
+        ref_wave, ref_flux = ref_wave[by_wave], ref_flux[by_wave]
+        for o in np.flatnonzero(nodes.n_nodes):
+            wave = nodes.wave[o, :nodes.n_nodes[o]]
+            if not np.any((ref_wave >= wave[0]) & (ref_wave <= wave[-1])):
+                raise ValueError(
+                    f"The reference spectrum {ref} has no wavelength within order {o}, "
+                    f"{wave[0]:.0f}–{wave[-1]:.0f} nm; its first column, the rest-frame "
+                    f"wavelength in nm, spans {ref_wave[0]:g}–{ref_wave[-1]:g}.")
+            beta_ref[o, :wave.size] = np.interp(wave, ref_wave, ref_flux, left=1.0, right=1.0)
 
     # The envelope: |1 − β_ref| on the real nodes, smoothed by a Gaussian of σ = ℓ.
     sigma_nodes = fit_config.priors.stellar_template.length_scale_kms / nodes.h_kms
@@ -477,10 +509,15 @@ class Hyper(NamedTuple):
     log_ell: jnp.ndarray
 
 
+def _within_bounds(hyper: Hyper) -> Hyper:
+    """``hyper`` with every value beyond a bound on that bound."""
+    return Hyper(*(jnp.clip(log_value, math.log(lo), math.log(hi))
+                   for log_value, (lo, hi) in zip(hyper, _HYPER_BOUNDS.values())))
+
+
 def hyper_values(hyper: Hyper) -> dict[str, jnp.ndarray]:
     """The physical (bounded) values, each ``(O,)``: ``sigma``, ``alpha``, ``ell_kms``."""
-    return {name: jnp.exp(jnp.clip(log_value, math.log(lo), math.log(hi)))
-            for log_value, (name, (lo, hi)) in zip(hyper, _HYPER_BOUNDS.items())}
+    return dict(zip(_HYPER_BOUNDS, map(jnp.exp, _within_bounds(hyper))))
 
 
 def _matern_band(real: jnp.ndarray, h: jnp.ndarray, ell: jnp.ndarray,
@@ -696,6 +733,20 @@ def posterior(G_band: jnp.ndarray, b: jnp.ndarray, chi2_0: jnp.ndarray, beta0: j
 
 
 @jax.jit
+def template_dofs(G_nights: list[jnp.ndarray], prior: NodePrior, hyper: Hyper) -> jnp.ndarray:
+    """The degrees of freedom for signal (DOFS) that every night's pixels spend on the
+    template, ``(n_nights,)``: ``tr[G_n (G + Q)⁻¹]`` with ``G = Σ_n G_n``, the derivative of
+    ``ln det(Σ_n t_n G_n + Q)`` with respect to ``t_n`` at 1. A night's χ² falls short of its
+    pixels by as much."""
+    def logdet(t):
+        G_band = sum(t_n * G_n for t_n, G_n in zip(t, G_nights))
+        zero = jnp.zeros_like(prior.beta_ref)          # ln det depends on neither b nor β⁰
+        return posterior(G_band, zero, 0.0, zero, prior, hyper).logdet_post
+
+    return jax.grad(logdet)(jnp.ones(len(G_nights)))
+
+
+@jax.jit
 def fit_hyperparameters(G_band: jnp.ndarray, b: jnp.ndarray, beta0: jnp.ndarray,
                         prior: NodePrior, hyper0: Hyper) -> Hyper:
     """The hyperparameters that maximise the evidence: L-BFGS on the :func:`posterior`'s
@@ -813,12 +864,19 @@ class StellarTemplate(NamedTuple):
     neg2_lnz_order: np.ndarray
     #: The systemic RV that defines the rest frame (km/s).
     rv_kms: float
+    #: The rotation of a NewEra reference (km/s).
+    vsini_kms: float
+    #: The degrees of freedom for signal (DOFS) that the pixels spend on the template, its
+    #: effective number of parameters: over every night in ``MultiNightResult.stellar``, of
+    #: the fit's own night in ``FitResult.stellar``.
+    dofs: float
 
     def save(self, path: str | os.PathLike) -> None:
         """Write every field to an ``.npz`` file, the hyperparameters as ``hyper_<name>``."""
         fields = self._asdict()
         hyper = fields.pop("hyper")
-        np.savez(path, **fields, **{f"hyper_{name}": value for name, value in hyper.items()})
+        np.savez(os.path.expanduser(path), **fields,
+                 **{f"hyper_{name}": value for name, value in hyper.items()})
 
 
 class TemplateSolver:
@@ -843,7 +901,7 @@ class TemplateSolver:
 
     def __init__(self, problems: Sequence, params: Sequence[ModelParameters],
                  fit_config: FitConfig, *, rv_kms: float, vsini_kms: float):
-        self.rv_kms = float(rv_kms)
+        self.rv_kms, self.vsini_kms = float(rv_kms), float(vsini_kms)
         self.n_steps = 0
         velocities = [self.rv_kms + np.asarray(p.context.baryrv) for p in problems]
         v_min = min(float(np.min(np.abs(v))) for v in velocities)
@@ -873,6 +931,7 @@ class TemplateSolver:
                            log_ell=math.log(start.length_scale_kms) * jnp.ones(n_orders))
         self.beta = self.prior.beta_ref
         self.post: Posterior | None = None
+        self.dofs: np.ndarray | None = None         # per night, of the final star step
 
     def solve(self, params: Sequence[ModelParameters], *,
               final: bool = False) -> dict[str, float | np.ndarray]:
@@ -880,12 +939,12 @@ class TemplateSolver:
 
         Accumulates the normal equations at the current template, refits the
         hyperparameters by the evidence and moves the template to the posterior mean;
-        ``final`` also computes its error bars. Returns the evidence terms (``neg2_lnz``,
-        ``chi2``, ``penalty``, ``logdet_post``, ``logdet_prior``) and the hyperparameters
-        (``sigma``, ``alpha``, ``ell_kms``, per order).
+        ``final`` also computes its error bars and its DOFS. Returns the evidence terms
+        (``neg2_lnz``, ``chi2``, ``penalty``, ``logdet_post``, ``logdet_prior``) and the
+        hyperparameters (``sigma``, ``alpha``, ``ell_kms``, per order).
         """
         t0 = time.perf_counter()
-        G = b = chi2_0 = None
+        G_nights, b, chi2_0 = [], 0.0, 0.0
         for night, p in zip(self.nights, params):
             Gn, bn, cn, overflow = normal_equations(p, night.context, night.config,
                                                     night.flux, night.w, self.beta,
@@ -897,10 +956,13 @@ class TemplateSolver:
                     f"the fitted wavelength-solution shifts (up to {shift:.1f} pixels) "
                     f"outgrew the template's node margins ({self.margin_pix:.0f} pixels, less "
                     "where neighbouring orders split the nodes between them).")
-            G, b, chi2_0 = (Gn, bn, cn) if G is None else (G + Gn, b + bn, chi2_0 + cn)
+            G_nights.append(Gn)
+            b, chi2_0 = b + bn, chi2_0 + cn
+        G = sum(G_nights)
         t1 = time.perf_counter()
-        # The hyperparameters follow the tellurics: refit them in every star step.
-        hyper0 = self.hyper
+        # The hyperparameters follow the tellurics: refit them in every star step, from within
+        # their bounds, since beyond a bound the evidence has no gradient to bring them back.
+        hyper0 = _within_bounds(self.hyper)
         self.hyper = fit_hyperparameters(G, b, self.beta, self.prior, hyper0)
         post = posterior(G, b, chi2_0, self.beta, self.prior, self.hyper, with_variance=final)
         if not (np.isfinite(float(post.neg2_lnz)) and bool(jnp.all(jnp.isfinite(post.mean)))):
@@ -909,6 +971,8 @@ class TemplateSolver:
             raise FloatingPointError(
                 f"Star step {self.n_steps}: the template is not finite; the NaN starts in "
                 f"{self._nan_origin(G, b, chi2_0, hyper0, post)}.")
+        if final:
+            self.dofs = np.asarray(template_dofs(G_nights, self.prior, self.hyper))
         t2 = time.perf_counter()
 
         hv = {k: np.asarray(v) for k, v in hyper_values(self.hyper).items()}
@@ -950,7 +1014,7 @@ class TemplateSolver:
             stellar_template=nodes_to_grid(self.beta, night.layout, night.sizes.n_model))
 
     def result(self) -> StellarTemplate:
-        """The template of the last star step, with error bars if that step had them."""
+        """The template of the final star step."""
         post, real = self.post, self.nodes.real
 
         def on_real(x):
@@ -962,4 +1026,4 @@ class TemplateSolver:
             prior_sigma=on_real(post.prior_sigma), reference=on_real(self.prior.beta_ref),
             hyper={k: np.asarray(v) for k, v in hyper_values(self.hyper).items()},
             neg2_lnz=float(post.neg2_lnz), neg2_lnz_order=np.asarray(post.neg2_lnz_order),
-            rv_kms=self.rv_kms)
+            rv_kms=self.rv_kms, vsini_kms=self.vsini_kms, dofs=float(self.dofs.sum()))

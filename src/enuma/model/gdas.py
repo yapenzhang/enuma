@@ -11,7 +11,7 @@ import h5py
 import numpy as np
 from astropy.time import Time
 
-from enuma._paths import cache_root
+from enuma._paths import cache_root, written_whole
 from enuma.constants import M_DRY_AIR, M_H2O, M_O3, METRES_PER_KM, PA_PER_HPA
 from enuma.model.atmosphere import saturation_vapour_pressure
 
@@ -75,22 +75,27 @@ def fetch_gdas_profile(mjd: float, lat: float, lon: float, *, cache_dir: str | N
          for off in (-dt.timedelta(days=1), dt.timedelta(0), dt.timedelta(days=1))),
         key=lambda c: abs((c - date_utc).total_seconds()),
     )
-    # The grid cell, its longitude folded into [0, 360).
+    # The nearest grid cell, its longitude folded into [0, 360).
     lat_cell = round(lat * _CELLS_PER_DEGREE) / _CELLS_PER_DEGREE
-    lon_cell = round((lon % 360.0) * _CELLS_PER_DEGREE) / _CELLS_PER_DEGREE
+    lon_cell = round(lon * _CELLS_PER_DEGREE) / _CELLS_PER_DEGREE % 360.0
 
     out_path = cache_root("gdas", cache_dir=cache_dir) / (
         f"gdas_{cycle:%Y%m%d_%H}_lat{lat_cell:+06.2f}_lon{lon_cell:06.2f}.nc")
     if out_path.exists() and not force_refresh:
-        logger.debug("GDAS cache hit: %s", out_path)
-        return str(out_path)
+        try:
+            read_gdas_profile(str(out_path))
+            logger.debug("GDAS cache hit: %s", out_path)
+            return str(out_path)
+        except ValueError as exc:
+            logger.warning("%s Fetching it again.", exc)
 
     logger.info("Fetching GDAS for cycle %s at lat=%.4f lon=%.4f (cell %.2f, %.2f) -> %s",
                 cycle.strftime("%Y-%m-%d %H:%M UTC"), lat, lon, lat_cell, lon_cell, out_path)
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, written_whole(out_path) as part:
         grib_path = os.path.join(tmp, "gdas.grb2")
         _download_gdas_grib(grib_path, cycle)
-        _extract_gdas_column(grib_path, lat, lon).to_netcdf(str(out_path), engine="h5netcdf")
+        _extract_gdas_column(grib_path, lat_cell, lon_cell).to_netcdf(str(part),
+                                                                      engine="h5netcdf")
     return str(out_path)
 
 
@@ -103,7 +108,8 @@ def _download_gdas_grib(local_path: str, cycle: dt.datetime) -> None:
     if src is None:
         raise FileNotFoundError(
             f"No GDAS 0.25° analysis for cycle {cycle:%Y-%m-%d %H} UTC on the AWS mirror "
-            f"(covers 2017 onward, with gaps). Tried: " + ", ".join(f"s3://{k}" for k in tried))
+            "(covers 2015-06-22 onward, with gaps). Tried: "
+            + ", ".join(f"s3://{k}" for k in tried))
     logger.info("Downloading s3://%s ...", src)
     fs.get(src, local_path)
     logger.info("  → %s  (%.1f MB)", local_path, os.path.getsize(local_path) / 1e6)
@@ -126,8 +132,9 @@ def _q_from_rh(rh_pct, t_k, p_hpa):
 
 
 def _extract_gdas_column(grib_path: str, lat: float, lon: float):
-    """The column nearest the observatory in a GDAS GRIB file, an xarray Dataset of
-    ``_GDAS_VARIABLES`` on descending ``isobaricInhPa``.
+    """The column of the grid cell at ``(lat, lon)`` (deg, the longitude in [0, 360)) in a
+    GDAS GRIB file, an xarray Dataset of ``_GDAS_VARIABLES`` on descending
+    ``isobaricInhPa``.
 
     Each variable is read on its own because the level sets differ between variables and
     eras: v16+ files add 8 sub-hPa ``isobaricInPa`` levels, while pre-v16 files stop at
@@ -145,7 +152,7 @@ def _extract_gdas_column(grib_path: str, lat: float, lon: float):
                 "filter_by_keys": {"typeOfLevel": level_type, "shortName": short_name}})
             if short_name not in ds.data_vars:
                 continue
-            col = ds[short_name].sel(latitude=lat, longitude=lon % 360.0, method="nearest")
+            col = ds[short_name].sel(latitude=lat, longitude=lon, method="nearest")
             p.append(np.atleast_1d(col[level_type].values) * to_hpa)
             vals.append(np.atleast_1d(col.values))
         if not p:

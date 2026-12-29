@@ -4,8 +4,7 @@ the static configuration. Also the parameters as sites, the named parameters of 
 optimiser, and the slicing of a night into its exposures.
 
 In the shapes, ``O`` is the number of orders, ``P`` that of pixels per order, ``N`` that of
-the exposures of a night and ``n_layers`` that of the layers, one less than
-``FitConfig.n_layers``, which counts their boundaries."""
+the exposures of a night and ``n_layers`` that of the layers (``FitConfig.n_layers``)."""
 
 from collections.abc import Iterator, Sequence
 from typing import NamedTuple

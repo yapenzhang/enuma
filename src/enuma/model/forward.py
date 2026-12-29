@@ -167,10 +167,12 @@ def _over_exposures(fn, params: ModelParameters, ctx: ModelContext,
                     config: ModelConfig) -> jnp.ndarray:
     """``fn(params, ctx, config)`` of a single exposure, or of every exposure of a night
     stacked, ``(N, O, P)``: mapped with :func:`jax.lax.map`, so that the memory stays one
-    exposure's."""
+    exposure's, and the gradient's too, which recomputes each exposure
+    (:func:`jax.checkpoint`) instead of keeping what all of them passed through."""
     if not config.n_exp:
         return fn(params, ctx, config)
 
+    @jax.checkpoint
     def one(ex):
         return fn(*exposure_slice(params, ctx, ex), config)
 

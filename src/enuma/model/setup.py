@@ -2,46 +2,59 @@
 :class:`~enuma.config.FitConfig` into the model's context and configuration."""
 
 import logging
+import math
+import os
 
 import jax
 import numpy as np
 from scipy.interpolate import BSpline
 
 from enuma.config import FitConfig
-from enuma.constants import C_KMS, CM_PER_KM
+from enuma.constants import C_KMS, CM_PER_KM, FWHM_PER_SIGMA
 from enuma.model.atmosphere import reference_atmosphere
 from enuma.model.gdas import fetch_gdas_profile, read_gdas_profile
 from enuma.model.lines import load_line_tables
 from enuma.model.opacity import Opacities, load_opacities, mesh_splines, slice_opacities
-from enuma.model.stellar import newera_template
+from enuma.model.stellar import newera_template, rotation_half_width
 from enuma.observation import Spectra
+from enuma.priors import POLYNOMIAL_N_SIGMA
 from enuma.state import DRY_PREFIX, ModelConfig, ModelContext
 
 __all__ = [
+    "lsf_kernel",
     "setup_model",
 ]
 
 logger = logging.getLogger(__name__)
 
 _CM_PER_M = 100.0
-# Each order's model chunk is this many times as long as the longest order, and starts
-# this far (nm) bluer than the order.
-_ORDER_MARGIN = 1.2
-_ORDER_LEAD_NM = 1.0
+# The LSF kernel reaches this many σ of the LSF to each side at the prior's median R, and at
+# least so many model-grid samples (±15 km/s).
+_LSF_REACH = 7.0
+_MIN_LSF_HALF_WIDTH = 50
 
 
-def _order_geometry(model_wave: np.ndarray, obs_wave: np.ndarray) -> tuple[int, dict]:
+def _order_geometry(model_wave: np.ndarray, obs_wave: np.ndarray, kernel_width: int,
+                    shift_pix: float) -> tuple[int, dict]:
     """``(order_size, fields)``: the extent of every order on the model grid (samples), and
-    the per-order fields of :class:`~enuma.state.ModelContext` by name."""
-    obs_len = obs_wave[:, -1] - obs_wave[:, 0]
-    obs_center = (obs_wave[:, -1] + obs_wave[:, 0]) / 2.0
-    model_dwave = np.interp(obs_center, model_wave[:-1], np.diff(model_wave))
-    order_size = int((obs_len / model_dwave).max() * _ORDER_MARGIN)
+    the per-order fields of :class:`~enuma.state.ModelContext` by name.
 
-    max_start = max(model_wave.shape[0] - order_size, 0)
-    order_start_idx = np.clip(
-        np.searchsorted(model_wave, obs_wave[:, 0] - _ORDER_LEAD_NM), 0, max_start,
-    ).astype(np.int32)
+    An order's chunk of the model grid reaches past its first and last pixel by half the
+    LSF kernel, ``kernel_width`` samples wide, and by the largest expected wavelength shift,
+    ``shift_pix`` pixels, with two more for the ends of the pixels. The star's Doppler shift
+    needs no room here: it acts on the whole grid before the chunks are cut.
+    """
+    # The widest pixel at the ends of the orders, in samples.
+    pixel = (np.diff(np.log(obs_wave), axis=1)[:, [0, -1]].max()
+             / np.diff(np.log(model_wave)).mean())
+    margin = kernel_width // 2 + math.ceil((shift_pix + 2) * pixel)
+    first = np.searchsorted(model_wave, obs_wave[:, 0]) - margin
+    last = np.searchsorted(model_wave, obs_wave[:, -1]) + margin
+    # The longest order sets the extent of all; each chunk has its order in the middle, but
+    # at the ends of the grid.
+    order_size = min(int(np.max(last - first)), model_wave.size)
+    order_start_idx = np.clip((first + last - order_size) // 2, 0,
+                              model_wave.size - order_size).astype(np.int32)
 
     # Per-order model chunk and its midpoint reference. The model and obs grids are
     # both stored as offsets from this same reference so the resampler's coordinates
@@ -75,6 +88,17 @@ def _order_geometry(model_wave: np.ndarray, obs_wave: np.ndarray) -> tuple[int, 
         res_ref=np.array([np.log(obs_wave).mean(), disp.mean()]))
 
 
+def lsf_kernel(fit_config: FitConfig, model_dv_kms: float) -> tuple[np.ndarray, int]:
+    """``(kernel, width)`` of the LSF on a model grid of step ``model_dv_kms`` (km/s): the
+    measured kernel of ``fit_config.lsf_kernel_file`` and its extent in samples or, for an
+    analytic profile, a placeholder and the odd extent that ``priors.resolution`` asks for."""
+    if fit_config.lsf_profile == "custom":
+        kernel = _load_lsf_kernel(fit_config.lsf_kernel_file, model_dv_kms)
+        return kernel, kernel.size
+    sigma = C_KMS / (FWHM_PER_SIGMA * model_dv_kms * fit_config.priors.resolution.median)
+    return np.zeros(1), 2 * max(_MIN_LSF_HALF_WIDTH, math.ceil(_LSF_REACH * sigma)) + 1
+
+
 def _load_lsf_kernel(path: str, model_dv_kms: float) -> np.ndarray:
     """An empirical LSF from a text file, resampled onto the model grid.
 
@@ -83,7 +107,7 @@ def _load_lsf_kernel(path: str, model_dv_kms: float) -> np.ndarray:
     ``model_dv_kms``, so the kernel maps onto whole model-grid offsets. The result is
     centred at zero offset, odd-length and normalised to unit sum.
     """
-    raw = np.loadtxt(path, comments="#")
+    raw = np.loadtxt(os.path.expanduser(path), comments="#")
     if raw.ndim != 2 or raw.shape[1] < 2:
         raise ValueError(f"LSF kernel file {path!r} must have two columns and multiple "
                          "rows (velocity[km/s], amplitude).")
@@ -149,14 +173,19 @@ def setup_model(data: Spectra, fit_config: FitConfig, *, opacities: Opacities | 
     missing = [s for s in fit_config.species if s not in opacity_grids]
     if missing:
         raise ValueError(f"Missing opacity grids for species: {missing}.")
-
-    order_size, order_fields = _order_geometry(model_wave, obs_wave)
+    beyond = data.mask & ((obs_wave < model_wave[0]) | (obs_wave > model_wave[-1]))
+    if beyond.any():
+        orders = np.unique(np.nonzero(beyond)[-2])
+        raise ValueError(
+            f"Order {', '.join(map(str, orders))} reaches past the opacity grids, which cover "
+            f"{model_wave[0]:.1f}-{model_wave[-1]:.1f} nm around these spectra: mask the pixels "
+            "beyond (wave_mask_range of load_fits_spectra, or data.mask), or leave the order out.")
 
     # The layer boundaries from the observatory up to z_top_km, packed by the power law near
     # the surface, where most of the absorbing mass sits.
     z_surface = location.height.to_value("m") * _CM_PER_M
     z_top = fit_config.z_top_km * CM_PER_KM
-    s = np.linspace(0.0, 1.0, fit_config.n_layers) ** fit_config.z_sampling_exponent
+    s = np.linspace(0.0, 1.0, fit_config.n_layers + 1) ** fit_config.z_sampling_exponent
     z_boundaries = z_surface + s * (z_top - z_surface)
 
     # A night's reference atmosphere is that of its median time and conditions, with the
@@ -186,10 +215,14 @@ def setup_model(data: Spectra, fit_config: FitConfig, *, opacities: Opacities | 
     # The velocity step of the model grid, which the opacity grids make uniform in velocity.
     model_dv_kms = float(np.median(np.diff(np.log(model_wave))) * C_KMS)
 
-    # Empirical LSF: resample the measured kernel onto the (velocity-uniform) model
-    # grid once; the analytic profiles leave the sentinel in place.
-    lsf_kernel = (_load_lsf_kernel(fit_config.lsf_kernel_file, model_dv_kms)
-                  if fit_config.lsf_profile == "custom" else np.zeros(1))
+    # The extents of the kernels: static, so set by the priors, not by the fitted values.
+    kernel, kernel_width = lsf_kernel(fit_config, model_dv_kms)
+    vsini = fit_config.priors.vsini
+    vsini_max = vsini.median * (math.exp(POLYNOMIAL_N_SIGMA * vsini.sigma)
+                                if fit_config.fit_stellar_vsini else 1.0)
+    order_size, order_fields = _order_geometry(
+        model_wave, obs_wave, kernel_width,
+        fit_config.priors.wave_shift.polynomial_bound(fit_config.n_wave_coeffs))
 
     # Continuum basis: clamped cubic B-splines on per-pixel x in [0, 1], one per weight
     # (FitConfig keeps continuum_n_nodes >= 4).
@@ -233,6 +266,8 @@ def setup_model(data: Spectra, fit_config: FitConfig, *, opacities: Opacities | 
     # RV: the learned template of fit_nights is shifted by it with stellar_enabled off.
     if meta.airmass is not None:
         airmass = np.atleast_1d(meta.airmass)
+        if not np.all(np.isfinite(airmass)):
+            raise ValueError(f"The airmass (ObsMetaData.airmass) must be finite; got {airmass}.")
     elif n_exp:
         raise ValueError("A night needs the airmass of every exposure "
                          "(ObsMetaData.airmass, shape (N,)).")
@@ -272,11 +307,11 @@ def setup_model(data: Spectra, fit_config: FitConfig, *, opacities: Opacities | 
         stellar_template=stellar_template,
         wind_v_los=wind_v_los,
         model_dv_kms=model_dv_kms,
-        lsf_kernel=lsf_kernel,
+        lsf_kernel=kernel,
     ))
     context = ModelContext(opacity_grids=opacity_grids, line_tables=line_tables, **arrays)
     config = ModelConfig(
-        lsf_kernel_width=int(fit_config.lsf_kernel_width),
+        lsf_kernel_width=kernel_width,
         lsf_n_chunks=int(fit_config.lsf_n_chunks),
         order_size=order_size,
         n_wave_coeffs=int(fit_config.n_wave_coeffs),
@@ -284,7 +319,7 @@ def setup_model(data: Spectra, fit_config: FitConfig, *, opacities: Opacities | 
         priors=fit_config.priors,
         lsf_profile=fit_config.lsf_profile,
         stellar_enabled=bool(fit_config.stellar_enabled),
-        stellar_rot_half_width=int(fit_config.stellar_rot_half_width),
+        stellar_rot_half_width=rotation_half_width(vsini_max, model_dv_kms),
         stellar_epsilon=float(fit_config.stellar_epsilon),
         wind_enabled=bool(fit_config.wind_enabled),
         n_exp=int(n_exp),

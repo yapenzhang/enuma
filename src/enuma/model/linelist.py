@@ -46,6 +46,7 @@ _LOCAL_SUBSAMPLING = 5          # bins per grid step
 # with strengths in s^-1 m^2 per molecule; here in cm^-1/(molecule cm^-2).
 _GLOBAL_CUTOFF = 1e-47 / (C_CGS * 1e-4)
 _LOG10_DECIMALS = 3             # decimals of the grids' log10 cross sections
+_LOG10_EMPTY = -200.0           # below any cross section: no line there
 _RECORD = 161                   # bytes per line of the .par: 160 characters and the newline
 
 # The line tables. A line's core window takes the smallest of the half-widths
@@ -339,7 +340,7 @@ def check_opacity_grid(species: str, input_dir: str | os.PathLike,
         their number, ``max_abs`` the largest difference in ``log10``, ``frac_exact`` the
         fraction within 1e-6 and ``frac_step`` the fraction within one rounding step.
     """
-    input_dir = Path(input_dir)
+    input_dir = Path(input_dir).expanduser()
     grid_path = opacity_path(species, opacity_dir=opacity_dir)
     with h5py.File(grid_path, "r") as f:
         wave, p_nodes, t_nodes = f["wave"][:], f["P"][:], f["T"][:]       # m, Pa, K
@@ -368,9 +369,11 @@ def check_opacity_grid(species: str, input_dir: str | os.PathLike,
                 sigma = _cross_section(nu_grid, lo, hi, node) * _M2_PER_CM2
                 with np.errstate(divide="ignore"):
                     total += 10.0 ** np.around(np.log10(sigma), _LOG10_DECIMALS)
-            with np.errstate(divide="ignore"):
-                diff = np.log10(total) - stored[:, i, k]
-            finite = np.isfinite(stored[:, i, k]) & np.isfinite(diff)
+            # Where no line reaches, the grid holds 1e-250 per isotopologue and the sum 0; a
+            # value that only one of the two has counts with its full difference.
+            grid = np.maximum(stored[:, i, k], _LOG10_EMPTY)
+            diff = np.log10(np.maximum(total, 10.0 ** _LOG10_EMPTY)) - grid
+            finite = (grid > _LOG10_EMPTY) | (total > 0)
             worst = max(worst, float(np.max(np.abs(diff[finite]), initial=0.0)))
             n_exact += int(np.sum(np.abs(diff[finite]) < 1e-6))
             n_step += int(np.sum(np.abs(diff[finite]) < 1.5 * 10.0 ** -_LOG10_DECIMALS))
@@ -451,7 +454,7 @@ def build_line_table(species: str, input_dir: str | os.PathLike, *, opacity_dir:
         LookupError: no line of ``species`` is strong enough.
     """
     t_start = time.perf_counter()
-    input_dir = Path(input_dir)
+    input_dir = Path(input_dir).expanduser()
     grid_path = opacity_path(species, opacity_dir=opacity_dir)
     with h5py.File(grid_path, "r") as f:
         wave, p_nodes, t_nodes = f["wave"][:], f["P"][:], f["T"][:]       # m, Pa, K

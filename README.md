@@ -1,12 +1,12 @@
 # enuma
 
 *enuma* is a JAX-based forward model and fitter for telluric transmission in
-high-resolution spectra. The forward model compute the line-by-line transmission spectrum 
-through a layered atmosphere with flexible temperature and mixing ratio profiles informed by meterological data. 
+high-resolution spectra. The forward model computes the line-by-line transmission spectrum 
+through a layered atmosphere with flexible temperature and mixing ratio profiles informed by meteorological data. 
 The model is end-to-end differentiable; it is fitted to the maximum a posteriori by a Levenberg-Marquardt iteration.
 The detailed documentation can be found at this [link](https://enuma.readthedocs.io).
 
-The package contains mostly AI-generated code, but has been reviewed by human.
+The package contains mostly AI-generated code, but has been reviewed by a human.
 
 ## Install
 

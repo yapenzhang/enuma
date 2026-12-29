@@ -72,6 +72,8 @@ def plot_spectrum(result: FitResult, path: str | os.PathLike, *,
     for row, (fx, rx) in enumerate(axes.reshape(n_rows, 2)):
         rx.sharex(fx)
         orders = range(row * orders_per_row, min(n_orders, (row + 1) * orders_per_row))
+        blue, red = min(wave[o][0] for o in orders), max(wave[o][-1] for o in orders)
+        level = {}                      # the line of each order's RMS label, from the top
         for i in orders:
             # Labels on the first order only, so that the legend lists every curve once.
             lab_obs, lab_model, lab_tell, lab_cont = (
@@ -84,12 +86,14 @@ def plot_spectrum(result: FitResult, path: str | os.PathLike, *,
             fx.plot(wave[i], continuum[i], "C2:", label=lab_cont, alpha=0.8, linewidth=1)
             label = (f"RMS: {np.sqrt(np.nanmean(residuals[i] ** 2)) * 100:.2f}%"
                      if mask[i].any() else "all pixels masked")
-            # Each label starts at the blue end of its order.
-            rx.annotate(label, (wave[i][0], 0.85), xycoords=("data", "axes fraction"),
+            # Each label starts at the blue end of its order, below those that start nearby.
+            level[i] = 1 + max((level[j] for j in level
+                                if abs(wave[j][0] - wave[i][0]) < 0.15 * (red - blue)), default=-1)
+            rx.annotate(label, (wave[i][0], 0.85 - 0.15 * level[i]),
+                        xycoords=("data", "axes fraction"),
                         xytext=(20, 0), textcoords="offset points", fontsize="small", color="k")
 
-        rx.set_xlim(float(min(wave[o][0] for o in orders)),
-                    float(max(wave[o][-1] for o in orders)))
+        rx.set_xlim(float(blue), float(red))
         if mask[orders].any():
             ymax = np.nanquantile(np.abs(residuals[orders]), 0.99) * 2.0
             rx.set_ylim(-ymax, ymax)

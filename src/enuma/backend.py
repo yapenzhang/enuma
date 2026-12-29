@@ -49,9 +49,9 @@ def set_log_level(level: str | int = "INFO") -> None:
     """Set which of enuma's messages are printed: ``"DEBUG"``, ``"INFO"`` (the default),
     ``"WARNING"`` or ``"ERROR"``, or a ``logging`` level.
 
-    The messages go to standard error with the time and the module, through a handler of
-    the ``enuma`` logger. They do not reach the root logger's handlers, so a
-    ``logging.basicConfig`` of your own neither repeats them nor changes their level.
+    The messages go to standard error with the time and the module, or to the handlers of
+    the root logger once your script sets some up (``logging.basicConfig``, a log file).
+    Their level stays the one set here.
     """
     package_logger = logging.getLogger("enuma")
     if not any(h.get_name() == _LOG_HANDLER for h in package_logger.handlers):
@@ -59,8 +59,10 @@ def set_log_level(level: str | int = "INFO") -> None:
         handler.set_name(_LOG_HANDLER)
         handler.setFormatter(logging.Formatter(
             "%(asctime)s [%(name)s] %(levelname)s %(message)s", datefmt="%H:%M:%S"))
+        # Silent for what a handler of the root logger, set up by the user's script, takes.
+        handler.addFilter(lambda record: not any(
+            record.levelno >= h.level for h in logging.getLogger().handlers))
         package_logger.addHandler(handler)
-        package_logger.propagate = False
     package_logger.setLevel(level.upper() if isinstance(level, str) else level)
 
 

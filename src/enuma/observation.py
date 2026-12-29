@@ -26,6 +26,28 @@ logger = logging.getLogger(__name__)
 
 # The ObsMetaData fields with one value per exposure, (N,) for a night.
 _PER_EXPOSURE_FIELDS = ("mjd", "airmass", "baryrv", "iwv_mm", "rh_pct", "ambient_temp_k")
+# Those of which the fit takes the median over a night: some of its exposures can lack them.
+_MEDIAN_FIELDS = ("iwv_mm", "rh_pct", "ambient_temp_k")
+# The values a field can take, from … to, and their scale: a value outside is a missing one
+# (0, -1, NaN) or one on another scale (a JD, °C, m/s). The setup skips a humidity outside
+# (0, 100] itself.
+_FIELD_RANGES = {
+    "mjd": (15020.0, 88069.0, "JD - 2400000.5, the years 1900 to 2100"),
+    "airmass": (0.99, 40.0, "1 at the zenith"),
+    "baryrv": (-35.0, 35.0, "km/s"),
+    "iwv_mm": (0.01, 100.0, "mm"),
+    "ambient_temp_k": (180.0, 350.0, "kelvin"),
+}
+
+
+def _out_of_range(name: str, value) -> str | None:
+    """What is wrong with ``value``, one or an array of the :class:`ObsMetaData` field
+    ``name``: ``None`` when it lies in the field's range."""
+    low, high, scale = _FIELD_RANGES.get(name, (-np.inf, np.inf, ""))
+    value = np.atleast_1d(value)
+    wrong = value[~((value >= low) & (value <= high))]
+    return (f"{name} must be between {low:g} and {high:g} ({scale}); got {wrong[0]:g}"
+            if name in _FIELD_RANGES and wrong.size else None)
 
 
 @dataclass(frozen=True, eq=False)
@@ -33,8 +55,9 @@ class ObsMetaData:
     """The observation parameters of one exposure or of N exposures.
 
     Every field but ``observatory``, ``ra`` and ``dec`` is per exposure: a float for one
-    exposure, an ``(N,)`` array for N. Change a value with ``dataclasses.replace``, e.g.
-    ``dataclasses.replace(meta, airmass=1.4)``.
+    exposure, an ``(N,)`` array for N. The water, humidity and temperature of some exposures
+    of a night can be NaN: the fit takes the median of the others. Change a value with
+    ``dataclasses.replace``, e.g. ``dataclasses.replace(meta, airmass=1.4)``.
     """
 
     #: An astropy site name (``EarthLocation.get_site_names()``, e.g. ``"paranal"``), an
@@ -62,11 +85,16 @@ class ObsMetaData:
     ambient_temp_k: float | np.ndarray | None = None
 
     def __post_init__(self):
-        """Convert the fields to floats and float arrays."""
+        """Convert the fields to floats and float arrays, and check their ranges."""
         for name in _PER_EXPOSURE_FIELDS:
             value = getattr(self, name)
             if value is not None:
-                value = np.asarray(value, dtype=float)
+                value = known = np.asarray(value, dtype=float)
+                hint = "Leave out what is not known."
+                if value.ndim and name in _MEDIAN_FIELDS and not np.isnan(value).all():
+                    known, hint = value[~np.isnan(value)], "NaN stands for one that is missing."
+                if problem := _out_of_range(name, known):
+                    raise ValueError(f"ObsMetaData.{problem}. {hint}")
                 object.__setattr__(self, name, float(value) if value.ndim == 0 else value)
         for name in ("ra", "dec"):
             value = getattr(self, name)
@@ -77,15 +105,16 @@ class ObsMetaData:
                              f"alt_m); got {self.observatory}.")
 
     def exposure(self, i: int) -> "ObsMetaData":
-        """The metadata of exposure ``i`` of a time series."""
-        return replace(self, **{name: np.asarray(getattr(self, name))[i]
-                                for name in _PER_EXPOSURE_FIELDS
-                                if getattr(self, name) is not None})
+        """The metadata of exposure ``i`` of a time series, with ``None`` for a NaN."""
+        values = {name: np.asarray(getattr(self, name))[i] for name in _PER_EXPOSURE_FIELDS
+                  if getattr(self, name) is not None}
+        return replace(self, **{name: None if np.isnan(value) else value
+                                for name, value in values.items()})
 
     def median(self) -> "ObsMetaData":
         """The median metadata of a time series: the time and conditions its reference
-        atmosphere is built for."""
-        return replace(self, **{name: np.median(getattr(self, name))
+        atmosphere is built for. NaN is left out."""
+        return replace(self, **{name: np.nanmedian(getattr(self, name))
                                 for name in _PER_EXPOSURE_FIELDS
                                 if getattr(self, name) is not None})
 
@@ -236,15 +265,20 @@ class Spectra:
                                 for name in ("wave", "flux", "err", "mask")})
 
 
-def _header_mean(header, *keys) -> float | None:
-    """The mean of the header cards ``keys`` (one card, or e.g. an ESO START/END pair) that
-    hold a number; ``None`` when none does."""
+def _header_mean(header, name: str, *keys, offset: float = 0.0) -> float | None:
+    """The :class:`ObsMetaData` field ``name`` from the header cards ``keys`` (one card, or
+    e.g. an ESO START/END pair): the mean of those that hold a number, plus ``offset``, in
+    the field's range; ``None`` when none does."""
     values = []
     for key in keys:
         try:
-            values.append(float(header[key]))
+            value = float(header[key]) + offset
         except (KeyError, TypeError, ValueError):    # missing, or e.g. '20:31:26.40'
             continue
+        if problem := _out_of_range(name, value):
+            logger.warning("The header's %s; ignored.", problem)
+        else:
+            values.append(value)
     return sum(values) / len(values) if values else None
 
 
@@ -258,7 +292,7 @@ def _read_header_radec(header) -> tuple[float | None, float | None]:
     """
     if "RA" not in header or "DEC" not in header:
         return None, None
-    ra, dec = _header_mean(header, "RA"), _header_mean(header, "DEC")
+    ra, dec = _header_mean(header, "ra", "RA"), _header_mean(header, "dec", "DEC")
     try:
         if ra is not None and dec is not None:
             target = SkyCoord(ra=ra * u.deg, dec=dec * u.deg, frame="icrs")
@@ -307,20 +341,19 @@ def load_fits_spectra(path: str | os.PathLike, *,
         series = flux.ndim == 3
 
         ra, dec = _read_header_radec(header)
-        ambient_temp_c = _header_mean(header, "HIERARCH ESO TEL AMBI TEMP")
         recorded = {
             "ra": ra,
             "dec": dec,
-            "iwv_mm": _header_mean(header, "HIERARCH ESO TEL AMBI IWV START",
+            "iwv_mm": _header_mean(header, "iwv_mm", "HIERARCH ESO TEL AMBI IWV START",
                                    "HIERARCH ESO TEL AMBI IWV END"),
-            "rh_pct": _header_mean(header, "HIERARCH ESO TEL AMBI RHUM"),
-            "ambient_temp_k": (None if ambient_temp_c is None
-                               else ambient_temp_c + ZERO_CELSIUS_K),
+            "rh_pct": _header_mean(header, "rh_pct", "HIERARCH ESO TEL AMBI RHUM"),
+            "ambient_temp_k": _header_mean(header, "ambient_temp_k",
+                                           "HIERARCH ESO TEL AMBI TEMP", offset=ZERO_CELSIUS_K),
         }
         if not series:    # one exposure: the ESO airmass START/END mean and MJD-OBS
-            recorded["airmass"] = _header_mean(header, "HIERARCH ESO TEL AIRM START",
+            recorded["airmass"] = _header_mean(header, "airmass", "HIERARCH ESO TEL AIRM START",
                                                "HIERARCH ESO TEL AIRM END")
-            recorded["mjd"] = _header_mean(header, "MJD-OBS")
+            recorded["mjd"] = _header_mean(header, "mjd", "MJD-OBS")
 
         # Extensions named after a per-exposure field (MJD, AIRMASS, BARYRV, ...), one
         # value per exposure (a single value for one exposure); they take precedence
@@ -330,6 +363,14 @@ def load_fits_spectra(path: str | os.PathLike, *,
                       if name in hdul and hdul[name].data is not None}
     if extensions:
         logger.info("Read %s from the extensions.", ", ".join(n.upper() for n in extensions))
+    for name in set(_MEDIAN_FIELDS) & set(extensions):
+        if problem := _out_of_range(name, extensions[name]):
+            logger.warning("The extension's %s; ignored.", problem)
+            low, high, _ = _FIELD_RANGES[name]
+            value = extensions.pop(name)
+            good = (value >= low) & (value <= high)
+            if good.any():
+                extensions[name] = np.where(good, value, np.nan)
 
     # The keywords override the file. In a series, a single value of a per-exposure
     # field (a header card, or a keyword) holds for every exposure.
@@ -349,37 +390,75 @@ def load_fits_spectra(path: str | os.PathLike, *,
                       mask=np.broadcast_to(keep_px, flux.shape).copy())
     if wave_range is None:
         return spectra
-    inside = (wave[:, 0] >= wave_range[0]) & (wave[:, -1] <= wave_range[1])
+    # Whatever the direction of the pixels, NaN left out: prepare_spectra checks the orders
+    # that are kept.
+    inside = ((np.fmin.reduce(wave, axis=1) >= wave_range[0])
+              & (np.fmax.reduce(wave, axis=1) <= wave_range[1]))
     if not inside.any():
         raise ValueError(f"No orders fully inside wave_range {wave_range} nm; widen it.")
+    logger.info("Kept %d of %d orders, those fully inside %g-%g nm.", int(inside.sum()),
+                inside.size, *wave_range)
     return spectra.take_orders(np.flatnonzero(inside))
 
 
-def prepare_spectra(data: Spectra, *, min_err: float = 1e-10) -> Spectra:
+def _check_wavelengths(wave: np.ndarray) -> None:
+    """Raise unless the wavelengths ``(O, P)`` are positive and increase from every pixel of
+    an order to the next, as the model takes them to; warn of a gap between two pixels."""
+    step = np.diff(wave, axis=1)
+    for wrong, what in (
+            (~(np.isfinite(wave) & (wave > 0)), "are NaN, 0 or negative: give those pixels "
+             "wavelengths that continue their neighbours' and set their mask to False"),
+            ((step < 0).all(axis=1, keepdims=True), "run from red to blue: reverse the pixels "
+             "of wave, flux, err and mask"),
+            (step <= 0, "do not increase from every pixel to the next")):
+        orders = np.flatnonzero(wrong.any(axis=1))
+        if orders.size:
+            raise ValueError(f"The wavelengths of order {', '.join(map(str, orders))} {what}.")
+    gaps = np.flatnonzero((step > 2.5 * np.median(step, axis=1, keepdims=True)).any(axis=1))
+    if gaps.size:
+        logger.warning("The wavelengths of order %s jump over a gap, next to which the model is "
+                       "wrong: give each detector as an order of its own, and mask bad pixels "
+                       "instead of leaving them out.", ", ".join(map(str, gaps)))
+
+
+def prepare_spectra(data: Spectra) -> Spectra:
     """Prepare the spectra, of one exposure or of N, for a fit.
 
-    1. Mask the pixels whose flux or error is not finite, or whose error is not above
-       ``min_err``, besides those ``data.mask`` leaves out.
-    2. Normalise each order of each exposure, flux and error alike, by the 95th
-       percentile of its valid flux, so that the continuum is about 1.
-    3. Set a flux that is not finite to 0, and the error of an invalid pixel to ``inf``.
+    1. Check that the wavelengths increase along every order.
+    2. Mask the pixels whose flux or error is not finite, or whose error is not positive,
+       besides those ``data.mask`` leaves out.
+    3. Normalise each order of each exposure, flux and error alike, by the 95th
+       percentile of its valid flux, so that the continuum is about 1; without a valid
+       pixel, which only the figures show, by that of its finite flux.
+    4. Set a flux that is not finite to 0, and the error of an invalid pixel to ``inf``.
 
     Returns:
         New :class:`Spectra` with the same ``wave`` and ``meta``.
+
+    Raises:
+        ValueError: the wavelengths of an order do not increase, or no pixel is left to fit.
     """
+    _check_wavelengths(data.wave)
     flux, err = data.flux, data.err
-    valid = np.isfinite(flux) & np.isfinite(err) & (err > min_err)
+    finite = np.isfinite(flux) & np.isfinite(err)
+    valid = finite & (err > 0)
     mask = valid & data.mask
+    if not mask.any():
+        raise ValueError(f"No pixel is left to fit: of {mask.size}, {np.sum(~data.mask)} are "
+                         f"masked, {np.sum(~finite)} have a flux or an error that is not "
+                         f"finite, and {np.sum(finite & ~valid)} an error of 0 or less.")
 
     with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)      # an order with no valid pixel
-        norm = np.nanquantile(np.where(valid, flux, np.nan), 0.95, axis=-1, keepdims=True)
+        warnings.simplefilter("ignore", RuntimeWarning)      # an order with no finite flux
+        counted = np.where(valid.any(axis=-1, keepdims=True), valid, np.isfinite(flux))
+        norm = np.nanquantile(np.where(counted, flux, np.nan), 0.95, axis=-1, keepdims=True)
     norm = np.where(norm > 0, norm, 1.0)
 
     n_orders = data.wave.shape[0]
     scope = f"{data.n_exp} exposures x {n_orders}" if data.n_exp else f"{n_orders}"
     n_masked = int(mask.size - mask.sum())
-    logger.info("Prepared %s orders: %d of %d pixels (%.1f%%) masked.",
-                scope, n_masked, mask.size, 100 * n_masked / mask.size)
+    logger.log(logging.WARNING if n_masked > mask.size / 2 else logging.INFO,
+               "Prepared %s orders: %d of %d pixels (%.1f%%) masked.",
+               scope, n_masked, mask.size, 100 * n_masked / mask.size)
     return replace(data, flux=np.where(np.isfinite(flux), flux / norm, 0.0),
                    err=np.where(valid, err / norm, np.inf), mask=mask)

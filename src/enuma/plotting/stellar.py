@@ -46,7 +46,8 @@ def plot_stellar_template(result: FitResult, path: str | os.PathLike) -> None:
         weak = np.isfinite(s) & (s > 0.5 * template.prior_sigma[o][ok])
         ax.fill_between(w, 0, 1, where=weak, transform=ax.get_xaxis_transform(),
                         color="0.85", alpha=0.6, lw=0)
-        ax.set_xlim(w[0], w[-1])
+        if w.size:                          # an all-masked order may have no nodes
+            ax.set_xlim(w[0], w[-1])
         ax.set_ylabel("Normalised flux")
         ax.set_title(f"Order {o}: prior σ = {template.hyper['sigma'][o]:.3f}, "
                      f"α = {template.hyper['alpha'][o]:.2f}, "

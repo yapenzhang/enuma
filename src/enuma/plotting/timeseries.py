@@ -11,7 +11,8 @@ import numpy as np
 from enuma._paths import add_suffix, output_paths
 from enuma.constants import CM_PER_KM
 from enuma.inference.result import FitResult
-from enuma.model.forward import model_flux, profile_deviations
+from enuma.model.atmosphere import dry_air_column, zenith_iwv_mm
+from enuma.model.forward import integrated_water_vapour, model_flux, profile_deviations
 from enuma.model.instrument import corrected_wave, resolving_power
 from enuma.plotting.spectrum import (
     plot_instrument_diagnostics,
@@ -183,78 +184,89 @@ def plot_timeseries_profiles(result: FitResult, path: str | os.PathLike, *,
 
 
 def plot_timeseries_parameters(result: FitResult, path: str | os.PathLike) -> None:
-    """Plot the fitted parameters of a time-series fit against time.
+    """Plot the fitted parameters of a time-series fit against time, a panel for each of the
+    three that the fit frees.
 
     The panels show the columns of the free dry species relative to the reference, with
-    their ±1σ posterior bands; the mean H2O ratio to the reference, when the model has H2O;
-    and the mean ΔT / T_ref (%), both means over the layers the profile modes move. The
-    dry-species and H2O panels also show the airmass (dotted). The title gives the shared
-    vsini and systemic RV and the mean R.
+    their ±1σ posterior bands; the zenith IWV (mm) of the H2O profile, with that of the
+    reference (dashed); and the mean ΔT / T_ref (%), the layers weighted by their air column.
+    The dry-species and H2O panels also show the airmass (dotted). The title gives the
+    vsini, the systemic RV and the mean R when they are fitted.
     """
     params, ctx, config = result.params, result.context, result.config
     x, xlabel = _time_axis(result)
-    t_dev, _, h2o_dex = _exposure_profiles(result)
-    has_h2o = "h2o" in ctx.vmr_ref_centers
-    # The layers the fitted profile modes move, those at 5 % or more of a basis's largest
-    # layer amplitude; the others stay near the reference and would dilute the means.
-    amp_t = np.linalg.norm(np.asarray(ctx.temp_basis), axis=1)
-    active = amp_t >= 0.05 * amp_t.max()
-    if has_h2o:
-        amp_h = np.linalg.norm(np.asarray(ctx.h2o_basis), axis=1)
-        active |= amp_h >= 0.05 * amp_h.max()
-    t_mean = 100.0 * np.nanmean(t_dev[active], axis=0)         # (N,) percent
+    free = result.free_sites
+    dry = [s for s in result.fit_config.dry_species if f"{DRY_PREFIX}{s}" in free]
+    panels = [name for name, fitted in (("dry", dry), ("h2o", "h2o_latent" in free),
+                                        ("temperature", "t_latent" in free)) if fitted]
+    if not panels:
+        logger.info("No free parameter of the atmosphere to plot — skipping %s.", path)
+        return
+    fig, axes = plt.subplots(1, len(panels), figsize=(5 * len(panels), 4), sharex=True,
+                             squeeze=False, constrained_layout=True)
+    axes = dict(zip(panels, axes[0]))
 
-    n_panels = 3 if has_h2o else 2
-    fig, axes = plt.subplots(1, n_panels, figsize=(5 * n_panels, 4), sharex=True,
-                             constrained_layout=True)
+    if "dry" in axes:
+        ax = axes["dry"]
+        dry_sigma = {} if result.profile_info is None else result.profile_info.dry_sigma_dex
+        for i, species in enumerate(dry):
+            color = f"C{i}"
+            rel = 10.0 ** np.ravel(params.dry_vmr_scalars[species])
+            band = 10.0 ** dry_sigma.get(species, 0.0)
+            if f"{DRY_PREFIX}{species}" in config.per_exposure:
+                ax.plot(x, rel, ".-", color=color, lw=1.2, label=species)
+                if species in dry_sigma:
+                    ax.fill_between(x, rel / band, rel * band, color=color, alpha=0.2, lw=0)
+            else:
+                ax.axhline(float(rel[0]), color=color, ls="--", lw=1.2,
+                           label=f"{species} (shared)")
+                if species in dry_sigma:
+                    ax.axhspan(float(rel[0]) / band, float(rel[0]) * band, color=color,
+                               alpha=0.15, lw=0)
+        ax.set(ylabel="Dry column / reference", title="Dry-species relative columns")
+        ax.legend(fontsize="x-small", ncol=2)
 
-    # The free dry species only: the others stay at the reference, flat at 1.
-    free = result.fit_config.free_species
-    dry_sigma = {} if result.profile_info is None else result.profile_info.dry_sigma_dex
-    for i, species in enumerate(s for s in result.fit_config.dry_species if s in free):
-        color = f"C{i}"
-        value = np.ravel(params.dry_vmr_scalars[species])
-        per_exp = f"{DRY_PREFIX}{species}" in config.per_exposure
-        rel = 10.0 ** value
-        band = 10.0 ** dry_sigma.get(species, 0.0)
-        if per_exp:
-            axes[0].plot(x, rel, ".-", color=color, lw=1.2, label=species)
-            if species in dry_sigma:
-                axes[0].fill_between(x, rel / band, rel * band, color=color, alpha=0.2, lw=0)
-        else:
-            axes[0].axhline(float(rel[0]), color=color, ls="--", lw=1.2,
-                            label=f"{species} (shared)")
-            if species in dry_sigma:
-                axes[0].axhspan(float(rel[0]) / band, float(rel[0]) * band, color=color,
-                                alpha=0.15, lw=0)
-    axes[0].set(ylabel="Dry column / reference", title="Dry-species relative columns")
-    axes[0].legend(fontsize="x-small", ncol=2)
-
-    if has_h2o:
-        h2o_mean = np.nanmean(10.0 ** h2o_dex[active], axis=0)     # (N,) ratio
-        axes[1].plot(x, h2o_mean, "C0.-", lw=1.2)
-        axes[1].set(ylabel="Mean H2O / reference", title="H2O column")
+    if "h2o" in axes:
+        ax = axes["h2o"]
+        ax.plot(x, [integrated_water_vapour(p, c) for p, c in exposures(params, ctx, config)],
+                "C0.-", lw=1.2)
+        ax.axhline(zenith_iwv_mm(ctx.vmr_ref_centers["h2o"], ctx.p_ref_boundaries),
+                   color="k", ls="--", lw=1.2, alpha=0.6, label="Reference")
+        ax.set(ylabel="Zenith IWV (mm)", title="H2O column")
+        ax.legend(fontsize="x-small")
 
     # The airmass on a twin axis of the dry-species and H2O panels.
-    for ax in axes[:-1]:
-        twin = ax.twinx()
-        twin.plot(x, ctx.airmass, color="0.5", ls=":", lw=1.2, alpha=0.8)
-        twin.set_ylabel("airmass", color="0.5", fontsize="small")
-        twin.tick_params(axis="y", labelcolor="0.5", labelsize="small")
+    for name in ("dry", "h2o"):
+        if name in axes:
+            twin = axes[name].twinx()
+            twin.plot(x, ctx.airmass, color="0.5", ls=":", lw=1.2, alpha=0.8)
+            twin.set_ylabel("airmass", color="0.5", fontsize="small")
+            twin.tick_params(axis="y", labelcolor="0.5", labelsize="small")
 
-    axes[-1].plot(x, t_mean, "C3.-", lw=1.2)
-    axes[-1].set(ylabel=r"Mean $\Delta T/T_{\rm ref}$ [%]", title="Temperature")
+    if "temperature" in axes:
+        t_dev, _, _ = _exposure_profiles(result)
+        t_mean = 100.0 * np.average(t_dev, axis=0,
+                                    weights=dry_air_column(np.asarray(ctx.p_ref_boundaries)))
+        axes["temperature"].plot(x, t_mean, "C3.-", lw=1.2)
+        axes["temperature"].set(ylabel=r"Mean $\Delta T/T_{\rm ref}$ [%]", title="Temperature")
 
-    for ax in axes:
+    for ax in axes.values():
         ax.grid(True, alpha=0.3)
         ax.minorticks_on()
         ax.set_xlabel(xlabel)
 
-    # R over the observed span of every order (and exposure), averaged.
-    inside = np.abs(np.asarray(ctx.res_x)) <= 1.0
-    mean_r = float(np.mean(np.asarray(resolving_power(params, ctx))[..., inside]))
-    fig.suptitle(f"Time-series parameters — shared: vsini={np.exp(params.ln_vsini):.2f} km/s, "
-                 f"systemic RV={params.rv_systemic:.2f} km/s, mean R≈{mean_r:,.0f}", fontsize=12)
+    fitted = []
+    if "ln_vsini" in free:
+        fitted.append(f"vsini={np.exp(params.ln_vsini):.2f} km/s")
+    if "rv_systemic" in free:
+        fitted.append(f"systemic RV={params.rv_systemic:.2f} km/s")
+    if "resolution_level" in free:
+        # R over the observed span of every order (and exposure), averaged.
+        inside = np.abs(np.asarray(ctx.res_x)) <= 1.0
+        mean_r = float(np.mean(np.asarray(resolving_power(params, ctx))[..., inside]))
+        fitted.append(f"mean R≈{mean_r:,.0f}")
+    fig.suptitle("Time-series parameters" + (" — " + ", ".join(fitted) if fitted else ""),
+                 fontsize=12)
     fig.savefig(path)
     plt.close(fig)
 

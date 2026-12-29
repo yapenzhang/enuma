@@ -182,7 +182,7 @@ def line_table(result) -> dict[str, np.ndarray]:
     species = np.asarray(sorted(result.context.opacity_grids), dtype=object)
     out["species"] = species[np.asarray(lines.species)]
     for name in ("iso", "row", "nu", "sw", "tau_peak"):
-        out[name][:] = np.asarray(getattr(lines, name))
+        out[name] = np.asarray(getattr(lines, name))       # iso and row stay integers
     out["wave_nm"] = NM_PER_CM / out["nu"]
     # Each correction and its σ, on the lines that have it; a pinned one has no σ.
     for name, at, value in (

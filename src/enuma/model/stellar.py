@@ -2,6 +2,7 @@
 rotational broadening and Doppler shift, differentiable, at run time."""
 
 import logging
+import math
 import shutil
 import urllib.error
 import urllib.request
@@ -12,7 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from enuma._paths import cache_root
+from enuma._paths import cache_root, written_whole
 from enuma.constants import C_KMS
 
 __all__ = [
@@ -50,11 +51,14 @@ def _download(url: str, dest: Path) -> bool:
     """Download ``url`` to ``dest``; False when the server has no such file (HTTP 404)."""
     req = urllib.request.Request(url, headers={"User-Agent": "enuma"})
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            tmp = dest.with_suffix(dest.suffix + ".part")
-            with open(tmp, "wb") as out:
+        with urllib.request.urlopen(req, timeout=120) as resp, written_whole(dest) as part:
+            with open(part, "wb") as out:
                 shutil.copyfileobj(resp, out, length=1 << 20)
-            tmp.replace(dest)
+            # urllib does not tell when the connection drops.
+            size, expected = part.stat().st_size, resp.headers["Content-Length"]
+            if expected is not None and size != int(expected):
+                raise ConnectionError(f"The download of {url} stopped after {size} of "
+                                      f"{expected} bytes; run the fit again.")
         return True
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
@@ -170,6 +174,12 @@ def _disk_moment_jvp(primals, tangents):
     slope = jnp.where(inside, s * jnp.sqrt(1.0 - s * s) + jnp.arcsin(s),
                       0.5 * jnp.pi * jnp.sign(u))
     return _disk_moment(u), slope * du
+
+
+def rotation_half_width(vsini_kms: float, dv_kms: float) -> int:
+    """The half-width (samples of ``dv_kms``) of a rotation kernel that holds rotations up
+    to ``vsini_kms``, at least 151 (±45 km/s on the opacity grids)."""
+    return max(151, math.ceil(vsini_kms / dv_kms) + 1)
 
 
 def rotational_kernel(vsini_kms, dv_kms, *, half_width: int, epsilon: float) -> jnp.ndarray:

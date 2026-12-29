@@ -1,7 +1,9 @@
 """Where enuma reads its data, caches its downloads and writes its outputs."""
 
 import os
-from collections.abc import Callable
+import uuid
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 #: Environment variable that sets the data directory.
@@ -27,6 +29,19 @@ def cache_root(subdir: str, *, cache_dir: str | os.PathLike | None = None) -> Pa
     return path
 
 
+@contextmanager
+def written_whole(path: Path) -> Iterator[Path]:
+    """A new name next to ``path`` to write its file under. The file becomes ``path`` when the
+    block ends, and is deleted when the block raises, so that ``path`` never holds part of a
+    file, whatever stops this process or runs beside it."""
+    part = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.part")
+    try:
+        yield part
+        part.replace(path)
+    finally:
+        part.unlink(missing_ok=True)
+
+
 def add_suffix(path: str | os.PathLike, suffix: str) -> str:
     """``path`` with ``_<suffix>`` before its extension (``best_fit.npz`` becomes
     ``best_fit_<suffix>.npz``), or ``path`` itself when ``suffix`` is empty."""
@@ -40,6 +55,6 @@ def add_suffix(path: str | os.PathLike, suffix: str) -> str:
 def output_paths(output_dir: str | os.PathLike, suffix: str) -> Callable[[str], str]:
     """A function ``path(name)`` that gives the file ``name`` in ``output_dir`` (created if
     needed), with ``_<suffix>`` before its extension (:func:`add_suffix`)."""
-    out = Path(output_dir)
+    out = Path(output_dir).expanduser()
     out.mkdir(parents=True, exist_ok=True)
     return lambda name: add_suffix(out / name, suffix)

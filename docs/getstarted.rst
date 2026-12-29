@@ -60,7 +60,7 @@ the spectra, including:
 * (optional) relative humidity (%) ``rh_pct``;
 * (optional) air temperature (K) ``ambient_temp_k``.
 
-The reference GDAS atmosphere profile is build on the metadata.
+The reference GDAS atmosphere profile is built on the metadata.
 
 
 Loading data
@@ -86,7 +86,7 @@ To build the input data :class:`~enuma.observation.Spectra` by hand:
 Alternatively, :func:`~enuma.observation.load_fits_spectra` reads the spectra from 
 a FITS file with ``FLUX``, ``FLUX_ERR`` and ``WAVE`` extensions (names configurable with
 ``ext_flux``/``ext_err``/``ext_wave``). Pass the metadata through the FITS header (ESO keywords), 
-FITS extensions, or keyword aruguments.
+FITS extensions, or keyword arguments.
 
 
 .. _preparing-data:
@@ -282,9 +282,8 @@ Doppler-shifted and rotationally broadened:
   to hold them at their prior means.
 * The barycentric correction is added to the systemic velocity automatically
   (computed from the coordinates, MJD and observatory).
-* The rotation kernel extends ``stellar_rot_half_width`` model pixels to each
-  side, and one model pixel is about 0.3 km/s. The default of 151 pixels covers
-  ±45 km/s; for fast rotators, raise it to at least vsini / 0.3 km/s.
+* The rotation kernel covers at least ±45 km/s, and more when ``priors.vsini`` allows
+  a faster rotation; for fast rotators, set its median near the star's vsini.
 * The template's own errors (missing, extra and misplaced lines) count as noise:
   ``stellar_template_error`` (1 by default) times the change the template makes to
   the model is added to each pixel's noise in quadrature. It is taken at the start of
@@ -325,9 +324,9 @@ CH4, O2, …) lets the change in airmass over the night constrain them.
     )
     res = fit_timeseries(data, fc, output_dir="fit_out")
 
-All flags default to ``True`` except ``resolution_per_exposure``; all ``True`` is
-equivalent to fitting each exposure
-independently. 
+All flags default to ``True`` except ``resolution_per_exposure``. With all ``True`` the
+exposures still share the reference atmosphere, κ, b and the shape of the LSF, the stellar
+RV and vsini, and the line corrections.
 
 
 The fit result
@@ -371,7 +370,7 @@ return a :class:`~enuma.inference.result.FitResult` with the following fields:
        :class:`~enuma.inference.profile_modes.ProfileInfo`: the prior and posterior
        σ of every layer (``temp_sigma_k``, ``h2o_sigma_dex``), the averaging-kernel
        diagonals, the singular values λ of the pre-whitened weighting functions
-       (``temp_singular_values``, ``h2o_singular_values``), the degree of freedom (DOFS) 
+       (``temp_singular_values``, ``h2o_singular_values``), the degrees of freedom (DOFS) 
        and the number of modes fitted for T and H2O, and the posterior σ of each 
        fitted dry-species column offset (``dry_sigma_dex``, in dex).
    * - ``line_info``
@@ -561,6 +560,6 @@ the standard star is not necessarily the same as the recorded IWV value in the h
     from enuma.model.forward import integrated_water_vapour
 
     iwv_fit = integrated_water_vapour(fit.params, fit.context)
-    # iwv_fit may not equal std.meta.iwv_mm, so maaybe scale it to the science header
+    # iwv_fit may not equal std.meta.iwv_mm, so maybe scale it to the science header
     iwv_sci = iwv_fit * sci.meta.iwv_mm / std.meta.iwv_mm
     transmission = telluric_at_airmass(fit, sci.meta.airmass, iwv_mm=iwv_sci)

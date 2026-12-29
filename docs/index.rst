@@ -36,7 +36,7 @@ Contact
 -------
 
 Contributions, feature requests, or bug reports are welcome through the
-`Github page <https://github.com/yapenzhang/enuma>`_ or email to yazhang@mpia.de
+`GitHub page <https://github.com/yapenzhang/enuma>`_ or email to yazhang@mpia.de
 
 
 .. * :ref:`genindex`

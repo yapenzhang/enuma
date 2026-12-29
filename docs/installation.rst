@@ -49,7 +49,7 @@ file per species. Download them from
   ``no``, ``no2``, ``nh3``, ``hno3``, ``ocs``, ``so2``.
 * Each grid covers 300–5200 nm at a resolving power of about 10\ :sup:`6`, on a
   (pressure, temperature) grid spanning 1–10\ :sup:`5` Pa and 185–305 K.
-* Every species listed  :attr:`FitConfig.species <enuma.config.FitConfig.species>`
+* Every species listed in :attr:`FitConfig.species <enuma.config.FitConfig.species>`
   must have a file, so trim ``species`` to the molecules relevant to your
   wavelength range.
 
@@ -85,7 +85,7 @@ grids (the HITRAN-format ``.par`` file, ``molparam.csv`` and the partition sums)
     for species in ("h2o", "co2", "ch4", "n2o", "co", "o3", "o2"):
         build_line_table(species, "/path/to/input_data")
 
-They take 25 MB for H2O, CO2, CH4, N2O, CO, O3 and O2, and are built in about 25 s.
+They take 22.5 MB for H2O, CO2, CH4, N2O, CO, O3 and O2, and are built in about 25 s.
 :attr:`FitConfig.line_dir <enuma.config.FitConfig.line_dir>` points a fit at another
 directory.
 
@@ -96,7 +96,7 @@ Some features download data on first use and cache it locally:
 
 * the date- and site-specific GDAS atmospheric profile
   (``reference_profile_source="gdas"``), fetched from NOAA's public AWS mirror,
-  which covers 2017 onward (with some missing days);
+  which covers 2015-06-22 onward (with some missing days);
 * the PHOENIX-NewEra stellar template (``stellar_enabled=True``).
 
 Both require internet access the first time. Files are cached in
@@ -108,8 +108,8 @@ the same night, site or stellar parameters run offline.
 Example data
 ************
 
-The scripts in the ``examples/`` folder of the repository fit real spectra taken
-at the VLT and Keck. The data files are not in the repository; they are in the
+The script in the ``examples/`` folder of the repository fits a real spectrum taken
+at the VLT. The data file is not in the repository; it is in the
 same `KEEPER folder <https://keeper.mpdl.mpg.de/d/923d6a75180046e68e6e/>`_ as the
-opacity grids. Download them, then either put them in ``tests/`` (where
-:example:`quick_start.py` looks) or edit the file path at the top of each script.
+opacity grids. Download it, then either put it in ``tests/`` (where
+:example:`quick_start.py` looks) or edit the file path at the top of the script.

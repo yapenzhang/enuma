@@ -210,8 +210,7 @@ def _line_tangents(ctx: ModelContext, config: ModelConfig, names: tuple[str, ...
                              else tables.shape_lines.window for name in names])
     wave, obs = np.asarray(ctx.model_wave), np.asarray(ctx.obs_wave)
     n_orders, n_pix = obs.shape
-    kernel = (np.shape(ctx.lsf_kernel)[0] if config.lsf_profile == "custom"
-              else config.lsf_kernel_width) // 2
+    kernel = config.lsf_kernel_width // 2
     # Pixels either side that the wavelength solution may bring in (the fit warns of
     # coefficients further out than this allows), one for the pixel's bin and one to spare.
     margin = int(np.ceil(config.priors.wave_shift.polynomial_bound(config.n_wave_coeffs))) + 2

@@ -257,7 +257,7 @@ class LineTables(NamedTuple):
 def line_table_path(species: str, *, line_dir: str | None = None) -> Path:
     """The line table of ``species``, ``<line_dir>/<species>.hdf5``; by default in
     ``lines/`` of the data directory."""
-    return (Path(line_dir) if line_dir else data_root() / "lines") / f"{species}.hdf5"
+    return (Path(line_dir).expanduser() if line_dir else data_root() / "lines") / f"{species}.hdf5"
 
 
 def _read_line_tables(species: Sequence[str], model_wave: np.ndarray, tau_min: float,
@@ -309,6 +309,12 @@ def _read_line_tables(species: Sequence[str], model_wave: np.ndarray, tau_min: f
                 doppler=doppler_width(nu, 1.0, read("mass")),
                 strength=read("strength").reshape(n, p_nodes.size * t_nodes.size)))
             reference[s_index] = (f["reference/log10_pressure"][:], f["reference/log10_vmr"][:])
+    if axes is None:
+        raise FileNotFoundError(
+            f"No line table ({', '.join(species)}) in "
+            f"{line_table_path('*', line_dir=line_dir).parent}: "
+            "set $ENUMA_DATA_DIR or FitConfig.line_dir to where they are, build them "
+            "(enuma.model.linelist.build_line_table), or turn the line corrections off.")
     if not columns:
         raise ValueError("No line of the line tables on the model grid has a peak optical depth "
                          f"of {tau_min} or more: build the tables "

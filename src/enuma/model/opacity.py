@@ -134,7 +134,8 @@ def mesh_weights(ctx: ModelContext, p_centers: jnp.ndarray, t_centers: jnp.ndarr
 def opacity_path(species: str, *, opacity_dir: str | None = None) -> Path:
     """The cross-section grid of ``species``, ``<opacity_dir>/<species>.hdf5``; by default
     in ``opacities/`` of the data directory."""
-    return (Path(opacity_dir) if opacity_dir else data_root() / "opacities") / f"{species}.hdf5"
+    folder = Path(opacity_dir).expanduser() if opacity_dir else data_root() / "opacities"
+    return folder / f"{species}.hdf5"
 
 
 def _read_cross_sections(dataset: h5py.Dataset, lo: int, hi: int, pool: ThreadPoolExecutor
@@ -201,7 +202,8 @@ def _load_grid(path: Path, wave_min: float, wave_max: float, pool: ThreadPoolExe
         lo = bisect_left(wave, wave_min, key=lambda w: w * _NM_PER_M)
         hi = bisect_right(wave, wave_max, key=lambda w: w * _NM_PER_M)
         if lo >= hi:
-            raise ValueError(f"No opacity data in {path} over {wave_min}-{wave_max} nm.")
+            raise ValueError(f"No opacity data in {path} over {wave_min:g}-{wave_max:g} nm. "
+                             "Are the wavelengths of the spectra in nm?")
         wave = wave[lo:hi] * _NM_PER_M
         xsec = _read_cross_sections(f["log10(xsec)"], lo, hi, pool)
 

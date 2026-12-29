@@ -17,7 +17,7 @@ import numpy as np
 
 from enuma.backend import on_device
 from enuma.config import FitConfig
-from enuma.constants import R_UNIT
+from enuma.constants import C_KMS, FWHM_PER_SIGMA, R_UNIT
 from enuma.inference.information import best_fit_information, gauss_newton_blocks
 from enuma.inference.lines import line_posterior, select_lines
 from enuma.inference.optimizer import optimize
@@ -26,6 +26,7 @@ from enuma.inference.result import FitResult, MultiNightResult, likelihood_mask,
 from enuma.inference.sites import PER_ORDER_SITES, partition_sites, registry
 from enuma.inference.stellar import TemplateSolver, mask_order_overlaps
 from enuma.model.forward import model_flux
+from enuma.model.instrument import resolving_power
 from enuma.model.opacity import Opacities, load_opacities
 from enuma.model.setup import setup_model
 from enuma.observation import Spectra, prepare_spectra
@@ -184,6 +185,9 @@ class FitProblem(NamedTuple):
         t_start = time.perf_counter()
         obs_flux, obs_err = on_device(data.flux), on_device(data.err)
         obs_mask = on_device(likelihood_mask(data, fit_config))
+        if profile_ctx is None and not obs_mask.any():
+            raise ValueError("No pixel is left to fit: those of the fitted orders are masked, "
+                             "without a valid error or below saturation_mask_threshold.")
         context, config = setup_model(data, fit_config, opacities=opacities)
         t_setup = time.perf_counter()
         if profile_ctx is not None:
@@ -228,6 +232,9 @@ class FitProblem(NamedTuple):
         """Fit by Levenberg-Marquardt (:func:`~enuma.inference.optimizer.optimize`) from
         ``init_values``, with ``fixed_values`` pinned and the free sites' Normal priors."""
         names = tuple(self.init_values)
+        if not names:
+            raise ValueError("fit_config leaves nothing to fit: turn on one of its fit_* "
+                             "switches, or name a species in fit_species.")
         sites = registry(self.fit_config.dry_species)
         prior = {name: sites[name].normal(self.context, self.config) for name in names}
 
@@ -258,7 +265,8 @@ def _fit_windowed(data: Spectra, fit_config: FitConfig) -> FitResult:
 
     Stage 1 fits the full model on the window orders; stage 2 fits the per-order sites of the
     other orders (the continuum, the wavelength solution and, with
-    ``fit_resolution_per_order``, their departures in R) and holds every other site.
+    ``fit_resolution_per_order``, their departures in R) and holds every other site. What the
+    fit measures of the atmosphere (``profile_info``) is what stage 1 does.
     """
     o_min, o_max = data.wave.min(axis=-1), data.wave.max(axis=-1)      # (O,)
     in_window = np.zeros(o_min.size, dtype=bool)
@@ -307,7 +315,7 @@ def _fit_windowed(data: Spectra, fit_config: FitConfig) -> FitResult:
     return FitResult(
         params=sites_to_params(sites), losses=stage1.losses, data=data, context=context,
         config=config, fit_config=fit_config, obs_err=obs_err,
-        param_history=stage1.param_history)
+        param_history=stage1.param_history, profile_info=profile_posterior(stage1))
 
 
 # The per-order instrument coefficients checked against their priors after a fit: each
@@ -362,17 +370,40 @@ def _warn_outlying_instrument(result: FitResult) -> None:
             z[n], f" in exposure {n}" if z.size > 1 else "")
 
 
+def _warn_cut_kernels(result: FitResult) -> None:
+    """Warn when the fitted LSF or rotation is wider than its kernel, whose extent the priors
+    of R and vsini set."""
+    params, ctx, config = result.params, result.context, result.config
+    dv_kms = float(ctx.model_dv_kms)
+    # The lowest of the orders' median R: past an order's ends, and across a gap between its
+    # pixels, the ln R model runs on without data.
+    r = np.asarray(resolving_power(params, ctx))
+    past_ends = np.broadcast_to(np.abs(np.asarray(ctx.res_x)) > 1, r.shape)
+    r_min = float(np.ma.median(np.ma.array(r, mask=past_ends), axis=-1).min())
+    reach = config.lsf_kernel_width // 2 * dv_kms
+    if config.lsf_profile != "custom" and reach < 3 * C_KMS / (FWHM_PER_SIGMA * r_min):
+        logger.warning("The kernel cuts off the wings of the LSF of R = %s at ±%.0f km/s, which "
+                       "biases the fit: set the median of priors.resolution near the "
+                       "instrument's R, which widens it.", f"{r_min:,.0f}", reach)
+    vsini, reach = float(np.exp(params.ln_vsini)), config.stellar_rot_half_width * dv_kms
+    if config.stellar_enabled and 0 < reach < vsini:
+        logger.warning("The kernel cuts off the rotation of vsini = %.0f km/s at ±%.0f km/s, "
+                       "which biases the fit: set the median of priors.vsini near the star's "
+                       "vsini, which widens it.", vsini, reach)
+
+
 def _assess(result: FitResult) -> FitResult:
     """``result`` with what it measures of the profiles and the line corrections; logs its
     quality and resolving power and checks its instrument coefficients."""
     # With line corrections both posteriors take the one linearisation about the best fit.
     information = (best_fit_information(result) if result.context.line_tables is not None
                    else None)
-    result = result._replace(profile_info=profile_posterior(result, information=information))
+    if result.profile_info is None:                 # a windowed fit has that of its stage 1
+        result = result._replace(profile_info=profile_posterior(result, information=information))
     if information is not None:
         result = result._replace(line_info=line_posterior(result, information=information))
     red_chi2, n_pix, n_free = result.reduced_chi2()
-    logger.info("Best fit: reduced chi2 = %.3f (%d pixels, %d free parameters).",
+    logger.info("Best fit: reduced chi2 = %.3f (%d pixels, %.0f free parameters).",
                 red_chi2, n_pix, n_free)
     if result.config.lsf_profile != "custom":
         # The ln R model (enuma.model.instrument.resolving_power).
@@ -388,6 +419,7 @@ def _assess(result: FitResult) -> FitResult:
                     float(p.resolution_dispersion), b,
                     100 * abs(np.expm1(1.5 * b)), "below" if b < 0 else "above")
     _warn_outlying_instrument(result)
+    _warn_cut_kernels(result)
     return result
 
 
@@ -479,7 +511,8 @@ def fit_timeseries(data: Spectra, fit_config: FitConfig, *,
 def _rest_frame(initial: Sequence[FitResult], fit_config: FitConfig) -> tuple[float, float]:
     """``(rv, vsini)`` (km/s): the systemic RV that defines the template's rest frame and
     the rotation of a NewEra reference, the medians of the seed fits when they fitted the
-    star, else the mean of ``priors.rv`` and the median of ``priors.vsini``."""
+    star, else the mean of ``priors.rv`` and the median of ``priors.vsini``. A seed with a
+    learned template counts with the rotation of its reference."""
     seeded_star = all(r.config.stellar_enabled for r in initial)
     rv = float(fit_config.priors.rv.mean)
     if seeded_star and fit_config.fit_rv:
@@ -488,7 +521,8 @@ def _rest_frame(initial: Sequence[FitResult], fit_config: FitConfig) -> tuple[fl
         if np.ptp(rvs) > _RV_SPREAD_KMS:
             logger.warning("Seed fits disagree on the systemic RV (%s km/s); using %.2f.",
                            ", ".join(f"{x:.2f}" for x in rvs), rv)
-    vsini = (float(np.median([np.exp(r.params.ln_vsini) for r in initial]))
+    vsini = (float(np.median([np.exp(r.params.ln_vsini) if r.stellar is None
+                              else r.stellar.vsini_kms for r in initial]))
              if seeded_star else float(fit_config.priors.vsini.median))
     return rv, vsini
 
@@ -560,6 +594,9 @@ def fit_nights(datasets: Sequence[Spectra], fit_config: FitConfig, *,
         if not d.n_exp:
             raise ValueError(f"Night {i} must hold N exposures, flux (N, O, P); got "
                              f"{d.flux.shape}. Fit one exposure with fit_spectrum.")
+        if d.meta.airmass is None or not np.all(np.isfinite(d.meta.airmass)):
+            raise ValueError(f"Night {i} needs the airmass of every exposure "
+                             f"(ObsMetaData.airmass, shape (N,)); got {d.meta.airmass}.")
     if initial is not None and len(initial) != len(datasets):
         raise ValueError("Pass one initial fit per night.")
     if fit_config.dry_vmr_per_exposure or fit_config.temperature_per_exposure:
@@ -636,6 +673,6 @@ def fit_nights(datasets: Sequence[Spectra], fit_config: FitConfig, *,
             params=sites_to_params(sites[i]), losses=losses[i], data=datasets[i],
             context=solver.context(i), config=problem.config, fit_config=fit_config,
             obs_err=np.asarray(problem.obs_err), param_history=traces[i],
-            stellar=stellar, stellar_history=history)))
+            stellar=stellar._replace(dofs=float(solver.dofs[i])), stellar_history=history)))
     return MultiNightResult(nights=tuple(nights), stellar=stellar, history=history,
                             initial=initial)

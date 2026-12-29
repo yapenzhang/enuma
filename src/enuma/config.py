@@ -56,12 +56,12 @@ class FitConfig:
     #: Doppler-shift each layer's opacity by the GDAS line-of-sight wind (to first order);
     #: needs ``reference_profile_source="gdas"``.
     wind_enabled: bool = False
-    #: Number of altitude-grid boundaries; the model has ``n_layers - 1`` layers.
-    n_layers: int = 50
-    #: Top of the model atmosphere (km).
+    #: Number of layers of the model atmosphere.
+    n_layers: int = 49
+    #: Top of the model atmosphere (km), from 30 to 120.
     z_top_km: float = 80.0
-    #: Power-law exponent of the altitude sampling; > 1 packs the layers near the surface,
-    #: where most of the absorbing mass sits.
+    #: Power-law exponent of the altitude sampling, at least 1 (equal steps); > 1 packs the
+    #: layers near the surface, where most of the absorbing mass sits.
     z_sampling_exponent: float = 2.0
 
     # ---- Instrument resolution and LSF ----
@@ -86,8 +86,6 @@ class FitConfig:
     #: (the slit's image convolved with a Gaussian, ``priors.lsf_tophat_ratio``) or
     #: ``"custom"``, which ``lsf_kernel_file`` sets.
     lsf_profile: str = "gaussian"
-    #: Width of the LSF kernel (model-grid samples); odd.
-    lsf_kernel_width: int = 101
     #: Number of constant-σ chunks per order that apply the variable-width LSF.
     lsf_n_chunks: int = 20
 
@@ -120,9 +118,6 @@ class FitConfig:
     fit_rv: bool = True
     #: Fit vsini, as ln vsini (``priors.vsini``).
     fit_stellar_vsini: bool = True
-    #: Half-width of the rotation kernel (model-grid samples); raise it for a fast rotator,
-    #: so that the kernel covers ±vsini.
-    stellar_rot_half_width: int = 151
     #: Linear limb-darkening coefficient of the rotation kernel.
     stellar_epsilon: float = 0.6
     #: Error of the NewEra template's line depths, added to every pixel's noise in
@@ -255,13 +250,20 @@ class FitConfig:
         elif self.lsf_profile == "custom":
             raise ValueError("lsf_profile='custom' requires lsf_kernel_file (a 2-column "
                              "velocity[km/s], amplitude text file).")
-        for name, minimum in (("n_layers", 4), ("continuum_n_nodes", 4), ("n_wave_coeffs", 1),
+        for name, minimum in (("n_layers", 3), ("continuum_n_nodes", 4), ("n_wave_coeffs", 1),
                               ("n_resolution_coeffs", 1), ("max_iterations", 0),
+                              ("z_sampling_exponent", 1), ("lsf_n_chunks", 1),
                               ("line_max_parameters", 1), ("stellar_template_error", 0),
                               ("line_strength_tau_min", 0), ("line_width_tau_min", 0)):
             value = getattr(self, name)
-            if value < minimum:
+            if not value >= minimum:
                 raise ValueError(f"{name} must be >= {minimum}; got {value}.")
+        # Up to 30 km lies 98 % of the air above an observatory; the MIPAS file ends at 120 km.
+        if not 30 <= self.z_top_km <= 120:
+            raise ValueError(f"z_top_km must be between 30 and 120 (km); got {self.z_top_km}.")
+        if not self.saturation_mask_threshold < 1:
+            raise ValueError("saturation_mask_threshold must be below 1, the level of the "
+                             f"normalised continuum; got {self.saturation_mask_threshold}.")
         for name in ("profile_min_singular_value", "line_min_singular_value"):
             value = getattr(self, name)
             if value is not None and value < 0:
