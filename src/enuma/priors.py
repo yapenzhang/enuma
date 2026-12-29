@@ -223,10 +223,14 @@ class _SpeciesMap(Mapping):
 _DEFAULT_DRY_VMR = Normal(0.0, 0.05)
 
 #: A line-correction σ, one value for every line, ``{species: σ}``, or None for the
-#: line tables' own.
+#: default of each species.
 LineSigma = float | Mapping | None
 
 _LINE_CORRECTIONS = ("strength", "width", "shift")
+# The default σ of the line corrections (ln strength, ln width, shift in km/s), for want of
+# errors in the line list: of these species, and of every other one.
+_LINE_SIGMA = dict.fromkeys(("n2o", "o3", "co", "o2"), (0.05, 0.05, 0.1))
+_DEFAULT_LINE_SIGMA = (0.10, 0.10, 0.1)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -299,13 +303,13 @@ class Priors:
 
     # ---- Line corrections ----
     #: σ of the line-strength corrections ln(S / S_list), one value for every line, a
-    #: ``{species: sigma}`` mapping, or None. A species left out keeps the σ of its line
-    #: table: 0.10 for H2O, CO2 and CH4, 0.05 for N2O, O3, CO and O2.
+    #: ``{species: sigma}`` mapping, or None. A species left out takes the default,
+    #: 0.05 for N2O, O3, CO and O2 and 0.10 for every other.
     line_strength: LineSigma = None
-    #: σ of the line-width corrections ln(γ / γ_list), set as ``line_strength``; the line
-    #: tables give the same σ as for the strength.
+    #: σ of the line-width corrections ln(γ / γ_list), set as ``line_strength``, with
+    #: the same defaults.
     line_width: LineSigma = None
-    #: σ of the line-centre shifts (km/s), set as ``line_strength``; the line tables give
+    #: σ of the line-centre shifts (km/s), set as ``line_strength``; by default
     #: 0.1 km/s.
     line_shift: LineSigma = None
 
@@ -339,14 +343,19 @@ class Priors:
             return self.dry_vmr.get(species, _DEFAULT_DRY_VMR)
         return self.dry_vmr
 
-    def line_sigma_for(self, correction: str, species: str) -> float | None:
+    def line_sigma_for(self, correction: str, species: str) -> float:
         """The prior σ of the ``correction`` (``"strength"``, ``"width"`` or
-        ``"shift"``) of the lines of ``species``; None leaves those of its line table."""
+        ``"shift"``) of the lines of ``species``."""
         if correction not in _LINE_CORRECTIONS:
             raise ValueError(f"correction must be one of {_LINE_CORRECTIONS}; got "
                              f"{correction!r}.")
         sigma = getattr(self, f"line_{correction}")
-        return sigma.get(species) if isinstance(sigma, Mapping) else sigma
+        if isinstance(sigma, Mapping):
+            sigma = sigma.get(species)
+        if sigma is None:
+            sigma = _LINE_SIGMA.get(species, _DEFAULT_LINE_SIGMA)[
+                _LINE_CORRECTIONS.index(correction)]
+        return sigma
 
     def named_species(self) -> tuple[str, ...]:
         """The species that ``dry_vmr`` and the line corrections name, when given as

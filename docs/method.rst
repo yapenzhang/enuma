@@ -136,7 +136,7 @@ strength, those of at least ``line_width_tau_min`` a width and a shift. Of those
 the fit frees only the corrections of lines that the spectrum measures (i.e., 
 with singular values above ``line_min_singular_value``). 
 
-The line tables carry the priors of the corrections: σ = 0.10 in ln S and ln γ (about
+The default priors of the corrections are σ = 0.10 in ln S and ln γ (about
 10%) for H2O, CO2 and CH4, 0.05 for N2O, O3, CO and O2, and 0.1 km/s for the shifts.
 ``priors.line_strength``, ``priors.line_width`` and ``priors.line_shift`` override
 them, for every species or species by species (:ref:`priors`).
@@ -176,7 +176,7 @@ Line corrections do not yet combine with ``wind_enabled`` or ``fit_windows``.
 .. ``q<id>.txt``. :func:`~enuma.model.linelist.build_line_table` writes
 .. ``data/lines/<species>.hdf5`` (``line_dir``) for H2O, CO2, CH4, N2O, CO, O3 and O2.
 .. For each line it holds the line's parameters, its peak optical depth,
-.. its prior σ and its strength at every node of the grid. The strength needs the whole
+.. and its strength at every node of the grid. The strength needs the whole
 .. line list, since the grid merges weak lines into a stronger neighbour; the rest of the
 .. line at a node follows from its parameters. It applies the conventions of
 .. the pyROX run that made the grids, fixed in :mod:`enuma.model.lines` and

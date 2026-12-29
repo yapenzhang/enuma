@@ -4,7 +4,7 @@ its shape, its Normal prior and its ``fit_*`` toggle.
 Every prior comes from ``config.priors``, the :class:`~enuma.priors.Priors` of
 :attr:`FitConfig.priors <enuma.config.FitConfig.priors>`, directly or, for the T and H2O
 profiles and the line corrections, through the context the setup built from it. A line
-correction takes the σ of its line table where the priors give none.
+correction takes the default σ of its species where the priors give none.
 """
 
 from collections.abc import Callable

@@ -300,9 +300,6 @@ def _read_line_tables(species: Sequence[str], model_wave: np.ndarray, tau_min: f
                 species=np.full(n, s_index), iso=read("iso").astype(np.int64),
                 row=read("row").astype(np.int64), nu=nu, sw=read("sw"),
                 tau_peak=read("tau_peak").astype(np.float64),
-                prior=np.stack([read(k).astype(np.float64)
-                                for k in ("prior_strength", "prior_width", "prior_shift")],
-                               axis=1),
                 center=center[keep], half=half[keep], gamma_ref=read("gamma_ref"),
                 gamma_air=read("gamma_air"), gamma_self=read("gamma_self"), n_air=read("n_air"),
                 delta_air=read("delta_air"), gamma_nat=read("a") / (4.0 * np.pi * C_CGS),
@@ -348,8 +345,8 @@ def load_line_tables(species: Sequence[str], model_wave: np.ndarray, p_layers: n
             correction; the tables hold no line below their ``tau_min``.
         shape_tau_min: the smallest peak optical depth of a line that also has a width and
             a shift correction, and is computed in every layer; None for no such line.
-        priors: its ``line_strength``, ``line_width`` and ``line_shift`` replace the prior
-            σ of the line tables, for every species or for those they name.
+        priors: its ``line_strength``, ``line_width`` and ``line_shift`` give the
+            prior σ of the corrections.
         line_dir, opacity_dir: where the line tables and the opacity grids are; by default
             ``lines/`` and ``opacities/`` of the data directory.
     """
@@ -372,13 +369,10 @@ def load_line_tables(species: Sequence[str], model_wave: np.ndarray, p_layers: n
         _WING_CORRECTION * _WING_AIRMASS / _WING_FLOOR * columns["tau_peak"]))
     step = float(np.median(np.diff(np.log(model_wave))))
     extent = np.maximum(half, np.ceil(reach / (columns["nu"] * step)).astype(np.int64))
-    # The priors' σ replace the tables' where they are given.
-    for s_index, name in enumerate(species):
-        rows = columns["species"] == s_index
-        for k, correction in enumerate(("strength", "width", "shift")):
-            sigma = priors.line_sigma_for(correction, name)
-            if sigma is not None:
-                columns["prior"][rows, k] = sigma
+    # The prior σ of every line's strength, width and shift, those of its species.
+    columns["prior"] = np.array([[priors.line_sigma_for(c, name)
+                                  for c in ("strength", "width", "shift")]
+                                 for name in species])[columns["species"]]
     lines = CorrectedLines(**columns, extent=extent)
 
     # The species' mixing ratios at every node (iP n_T + iT), then in every layer; 0 for a

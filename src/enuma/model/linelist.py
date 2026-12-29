@@ -30,7 +30,6 @@ from enuma.model.lines import (
 from enuma.model.opacity import opacity_path
 
 __all__ = [
-    "DEFAULT_PRIORS",
     "Lines",
     "read_lines",
     "build_line_table",
@@ -56,15 +55,6 @@ _CORE_WIDTHS = 4.0
 _CORE_NODE = (1.0e5, 260.0)     # (Pa, K): the widest lines of a real atmosphere
 # The node at which a line merged into a stronger neighbour is left out of the table.
 _MERGE_NODE = (74989.42093324558, 275.0)
-#: Default prior σ of the corrections of a line (ln strength, ln collisional width, line
-#: shift in km/s), per species as the ATM list carries no uncertainties; other species
-#: take (0.10, 0.10, 0.1). :func:`build_line_table` writes them into the line tables; the
-#: ``line_*`` fields of :class:`~enuma.priors.Priors` replace them in a fit.
-DEFAULT_PRIORS = {
-    "h2o": (0.10, 0.10, 0.1), "ch4": (0.10, 0.10, 0.1), "co2": (0.10, 0.10, 0.1),
-    "n2o": (0.05, 0.05, 0.1), "o3": (0.05, 0.05, 0.1),
-    "co": (0.05, 0.05, 0.1), "o2": (0.05, 0.05, 0.1),
-}
 
 # Units. The grid files hold wavelengths in m and cross sections in m²; day.atm holds
 # pressures in hPa and mixing ratios in ppmv.
@@ -430,7 +420,7 @@ def build_line_table(species: str, input_dir: str | os.PathLike, *, opacity_dir:
     ``z_ref_km`` at the zenith), seen at a resolving power ``resolution``, reaches
     ``tau_min``, unless the opacity grid merged it into a stronger neighbour. For each one
     the table holds its parameters, its peak optical depth, the half-width of its core
-    window, its prior σ and its strength at every (P, T) node of the opacity grid, after
+    window and its strength at every (P, T) node of the opacity grid, after
     the grid's merges. A fit computes the line from these as the grid holds it, and in
     every layer when it also corrects the line's width or shift
     (:func:`~enuma.model.lines.load_line_tables`).
@@ -515,7 +505,6 @@ def build_line_table(species: str, input_dir: str | os.PathLike, *, opacity_dir:
     table = {key: np.concatenate([p[key] for p in pieces])[by_wave] for key in pieces[0]}
     n = by_wave.size
 
-    priors = DEFAULT_PRIORS.get(species, (0.10, 0.10, 0.1))
     out = line_table_path(species, line_dir=line_dir)
     out.parent.mkdir(parents=True, exist_ok=True)
     with h5py.File(out, "w") as f:
@@ -538,8 +527,6 @@ def build_line_table(species: str, input_dir: str | os.PathLike, *, opacity_dir:
         g["global_id"] = table["global_id"].astype(np.int16)
         g["tau_peak"] = table["tau_peak"].astype(np.float32)
         g["half"], g["center"] = table["half"].astype(np.int32), table["center"].astype(np.int64)
-        for name, value in zip(("prior_strength", "prior_width", "prior_shift"), priors):
-            g[name] = np.full(n, value, np.float32)
     logger.info("%s: %d lines (peak optical depth >= %g) in %s, %.1f MB, %.1f s.", species, n,
                 tau_min, out, out.stat().st_size / 1e6, time.perf_counter() - t_start)
     return out
