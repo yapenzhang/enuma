@@ -43,8 +43,8 @@ def written_whole(path: Path) -> Iterator[Path]:
 
 
 def add_suffix(path: str | os.PathLike, suffix: str) -> str:
-    """``path`` with ``_<suffix>`` before its extension (``best_fit.npz`` becomes
-    ``best_fit_<suffix>.npz``), or ``path`` itself when ``suffix`` is empty."""
+    """``path`` with ``_<suffix>`` before its extension (``fit.npz`` becomes
+    ``fit_<suffix>.npz``), or ``path`` itself when ``suffix`` is empty."""
     path = str(path)
     if not suffix:
         return path

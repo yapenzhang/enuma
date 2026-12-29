@@ -11,17 +11,18 @@ from scipy.interpolate import BSpline
 
 from enuma.config import FitConfig
 from enuma.constants import C_KMS, CM_PER_KM, FWHM_PER_SIGMA
-from enuma.model.atmosphere import reference_atmosphere
+from enuma.model.atmosphere import ReferenceAtmosphere, reference_atmosphere
 from enuma.model.gdas import fetch_gdas_profile, read_gdas_profile
 from enuma.model.lines import load_line_tables
 from enuma.model.opacity import Opacities, load_opacities, mesh_splines, slice_opacities
 from enuma.model.stellar import newera_template, rotation_half_width
-from enuma.observation import Spectra
+from enuma.observation import ObsMetaData, Spectra
 from enuma.priors import POLYNOMIAL_N_SIGMA
 from enuma.state import DRY_PREFIX, ModelConfig, ModelContext
 
 __all__ = [
     "lsf_kernel",
+    "on_pixels",
     "setup_model",
 ]
 
@@ -35,7 +36,8 @@ _MIN_LSF_HALF_WIDTH = 50
 
 
 def _order_geometry(model_wave: np.ndarray, obs_wave: np.ndarray, kernel_width: int,
-                    shift_pix: float) -> tuple[int, dict]:
+                    shift_pix: float, *, fitted_wave: np.ndarray | None = None
+                    ) -> tuple[int, dict]:
     """``(order_size, fields)``: the extent of every order on the model grid (samples), and
     the per-order fields of :class:`~enuma.state.ModelContext` by name.
 
@@ -43,9 +45,14 @@ def _order_geometry(model_wave: np.ndarray, obs_wave: np.ndarray, kernel_width: 
     LSF kernel, ``kernel_width`` samples wide, and by the largest expected wavelength shift,
     ``shift_pix`` pixels, with two more for the ends of the pixels. The star's Doppler shift
     needs no room here: it acts on the whole grid before the chunks are cut.
+
+    The fitted wavelength shift and ln R model are functions of the detector's pixels: those
+    of ``fitted_wave`` when ``obs_wave`` are other pixels than the fit's.
     """
+    fitted_wave = obs_wave if fitted_wave is None else fitted_wave
     # The widest pixel at the ends of the orders, in samples.
-    pixel = (np.diff(np.log(obs_wave), axis=1)[:, [0, -1]].max()
+    pixel = (max(np.diff(np.log(wave), axis=1)[:, [0, -1]].max()
+                 for wave in (obs_wave, fitted_wave))
              / np.diff(np.log(model_wave)).mean())
     margin = kernel_width // 2 + math.ceil((shift_pix + 2) * pixel)
     first = np.searchsorted(model_wave, obs_wave[:, 0]) - margin
@@ -66,26 +73,42 @@ def _order_geometry(model_wave: np.ndarray, obs_wave: np.ndarray, kernel_width: 
     obs_wave_off = obs_wave - order_ref_wave[:, None]
 
     # Per-order [-1, 1] coordinate for the wave-shift polynomial.
-    obs_mean = obs_wave.mean(axis=1, keepdims=True)
-    obs_half = np.abs(obs_wave - obs_mean).max(axis=1, keepdims=True)
-    obs_wave_norm = (obs_wave - obs_mean) / obs_half
+    mean = fitted_wave.mean(axis=1, keepdims=True)
+    half = np.abs(fitted_wave - mean).max(axis=1, keepdims=True)
+    obs_wave_norm = (obs_wave - mean) / half
 
     # The terms of the log-resolution model on each order's model chunk
     # (instrument.resolving_power): the order's own coordinate, as obs_wave_norm's, and
     # D = ln(λ / (dλ/dpix)) of its pixels, constant past its ends. The references are
     # the means of ln λ (where R₀ is quoted) and D over the observed pixels.
-    disp = np.log(obs_wave / np.abs(np.gradient(obs_wave, axis=1)))
+    disp = np.log(fitted_wave / np.abs(np.gradient(fitted_wave, axis=1)))
     res_disp = np.stack([np.interp(chunk, wave, d)
-                         for chunk, wave, d in zip(model_chunks, obs_wave, disp)])
+                         for chunk, wave, d in zip(model_chunks, fitted_wave, disp)])
 
-    d = np.diff(obs_wave, axis=1)
-    obs_d_wave = np.concatenate([d, d[:, -1:]], axis=1)
+    # The width of the detector's pixels, the unit of the wavelength shift.
+    d = np.diff(fitted_wave, axis=1)
+    d = np.concatenate([d, d[:, -1:]], axis=1)
+    obs_d_wave = np.stack([np.interp(*order) for order in zip(obs_wave, fitted_wave, d)])
 
     return order_size, dict(
         order_start_idx=order_start_idx, obs_wave_norm=obs_wave_norm, obs_d_wave=obs_d_wave,
         model_wave_off=model_wave_off, obs_wave_off=obs_wave_off,
-        res_x=(model_chunks - obs_mean) / obs_half, res_disp=res_disp,
-        res_ref=np.array([np.log(obs_wave).mean(), disp.mean()]))
+        res_x=(model_chunks - mean) / half, res_disp=res_disp,
+        res_ref=np.array([np.log(fitted_wave).mean(), disp.mean()]))
+
+
+def on_pixels(ctx: ModelContext, config: ModelConfig, obs_wave: np.ndarray
+              ) -> tuple[ModelContext, ModelConfig]:
+    """``(ctx, config)`` with the orders on the pixels of wavelengths ``obs_wave`` (nm),
+    ``(O, P)``, such as those of another object in the slit, for the telluric transmission
+    there (:func:`~enuma.model.forward.telluric_flux`): the wavelength shift and the LSF stay
+    those of the pixels fitted, and so do the continuum's B-splines."""
+    order_size, fields = _order_geometry(
+        np.asarray(ctx.model_wave), obs_wave, config.lsf_kernel_width,
+        config.priors.wave_shift.polynomial_bound(config.n_wave_coeffs),
+        fitted_wave=np.asarray(ctx.obs_wave))
+    fields.update(obs_wave=obs_wave, res_ref=ctx.res_ref)
+    return ctx._replace(**jax.device_put(fields)), config._replace(order_size=order_size)
 
 
 def lsf_kernel(fit_config: FitConfig, model_dv_kms: float) -> tuple[np.ndarray, int]:
@@ -142,23 +165,48 @@ def _per_exposure_sites(fit_config: FitConfig) -> frozenset[str]:
     return frozenset(names)
 
 
-def setup_model(data: Spectra, fit_config: FitConfig, *, opacities: Opacities | None = None
+def _own_atmosphere(meta: ObsMetaData, fit_config: FitConfig) -> ReferenceAtmosphere:
+    """The reference atmosphere at the time and under the conditions of ``meta``, with the
+    GDAS column of that time and the observatory unless one is given."""
+    location = meta.location
+    # The layer boundaries from the observatory up to z_top_km, packed by the power law near
+    # the surface, where most of the absorbing mass sits.
+    z_surface = location.height.to_value("m") * _CM_PER_M
+    z_top = fit_config.z_top_km * CM_PER_KM
+    s = np.linspace(0.0, 1.0, fit_config.n_layers + 1) ** fit_config.z_sampling_exponent
+    z_boundaries = z_surface + s * (z_top - z_surface)
+
+    gdas = None
+    if fit_config.reference_profile_source == "gdas":
+        path = fit_config.reference_profile_nc_path
+        if path is None:
+            if meta.mjd is None:
+                raise ValueError("reference_profile_source='gdas' requires either "
+                                 "reference_profile_nc_path or the observation's MJD and "
+                                 "observatory.")
+            path = fetch_gdas_profile(meta.mjd, location.lat.deg, location.lon.deg,
+                                      cache_dir=fit_config.cache_dir)
+        gdas = read_gdas_profile(path)
+    return reference_atmosphere(fit_config.species, z_boundaries, meta, gdas=gdas)
+
+
+def setup_model(data: Spectra, fit_config: FitConfig, *, opacities: Opacities | None = None,
+                atmosphere: ReferenceAtmosphere | None = None
                 ) -> tuple[ModelContext, ModelConfig]:
     """The context and configuration of the forward model for ``data``, the spectra of one
     exposure or of a night (``data.n_exp``), as ``fit_config`` sets it up.
 
     The reference atmosphere is that of the observatory, time and conditions of
-    ``data.meta``, a night's median ones. A night's per-exposure terms (airmass, barycentric
-    RV, line-of-sight winds) and the sites ``config.per_exposure`` names carry a leading
-    ``(N,)`` axis. ``opacities`` are grids that several setups share
-    (:func:`~enuma.model.opacity.load_opacities`); without them, the grids for
-    ``data.wave`` are loaded. Everything but the grids and the line tables, which are put on
-    the device as they are loaded, is computed with NumPy and put there at once at the end:
-    run op by op, JAX would compile each operation on its first call.
+    ``data.meta``, a night's median ones, unless ``atmosphere`` is given. A night's
+    per-exposure terms (airmass, barycentric RV, line-of-sight winds) and the sites
+    ``config.per_exposure`` names carry a leading ``(N,)`` axis. ``opacities`` are grids that
+    several setups share (:func:`~enuma.model.opacity.load_opacities`); without them, the
+    grids for ``data.wave`` are loaded. Everything but the grids and the line tables, which
+    are put on the device as they are loaded, is computed with NumPy and put there at once at
+    the end: run op by op, JAX would compile each operation on its first call.
     """
     obs_wave, meta, n_exp = data.wave, data.meta, data.n_exp
-    location = meta.location
-    if location is None:
+    if atmosphere is None and meta.location is None:
         raise ValueError(
             "Observatory location is unavailable. Set the observatory of the ObsMetaData "
             "(e.g. load_fits_spectra(..., observatory='paranal')) to a site name astropy can "
@@ -181,28 +229,8 @@ def setup_model(data: Spectra, fit_config: FitConfig, *, opacities: Opacities | 
             f"{model_wave[0]:.1f}-{model_wave[-1]:.1f} nm around these spectra: mask the pixels "
             "beyond (wave_mask_range of load_fits_spectra, or data.mask), or leave the order out.")
 
-    # The layer boundaries from the observatory up to z_top_km, packed by the power law near
-    # the surface, where most of the absorbing mass sits.
-    z_surface = location.height.to_value("m") * _CM_PER_M
-    z_top = fit_config.z_top_km * CM_PER_KM
-    s = np.linspace(0.0, 1.0, fit_config.n_layers + 1) ** fit_config.z_sampling_exponent
-    z_boundaries = z_surface + s * (z_top - z_surface)
-
-    # A night's reference atmosphere is that of its median time and conditions, with the
-    # GDAS column of that time and the observatory unless one is given.
-    median_meta = meta.median()
-    gdas = None
-    if fit_config.reference_profile_source == "gdas":
-        path = fit_config.reference_profile_nc_path
-        if path is None:
-            if median_meta.mjd is None:
-                raise ValueError("reference_profile_source='gdas' requires either "
-                                 "reference_profile_nc_path or the observation's MJD and "
-                                 "observatory.")
-            path = fetch_gdas_profile(median_meta.mjd, location.lat.deg, location.lon.deg,
-                                      cache_dir=fit_config.cache_dir)
-        gdas = read_gdas_profile(path)
-    atmosphere = reference_atmosphere(fit_config.species, z_boundaries, median_meta, gdas=gdas)
+    if atmosphere is None:
+        atmosphere = _own_atmosphere(meta.median(), fit_config)
 
     # The Cholesky factors S_a^½ of the GP priors of the T and H2O deviations. The model
     # perturbs T relatively, T = T_ref (1 + δ), but the prior's sigma is in kelvin (about

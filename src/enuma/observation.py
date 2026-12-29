@@ -219,6 +219,9 @@ class Spectra:
     meta: ObsMetaData
     #: ``True`` for the pixels to fit, of the shape of ``flux``; every pixel when ``None``.
     mask: np.ndarray | None = None
+    #: What :func:`prepare_spectra` divided ``flux`` and ``err`` by, ``(O, 1)`` or
+    #: ``(N, O, 1)``: times it, they are in the unit of the input. ``None`` before.
+    norm: np.ndarray | None = None
 
     def __post_init__(self):
         """Convert the arrays, and check that they and ``meta`` describe the same orders,
@@ -234,6 +237,9 @@ class Spectra:
         for name in ("err", "mask"):
             if getattr(self, name).shape != flux:
                 raise ValueError(f"{name} {getattr(self, name).shape} must match flux {flux}.")
+        if self.norm is not None and np.shape(self.norm) != flux[:-1] + (1,):
+            raise ValueError(f"norm {np.shape(self.norm)} must be {flux[:-1] + (1,)}, as "
+                             "prepare_spectra gives it, or None.")
         if not isinstance(self.meta, ObsMetaData):
             raise TypeError(f"meta must be an ObsMetaData; got {type(self.meta).__name__}.")
         for name in _PER_EXPOSURE_FIELDS:
@@ -257,12 +263,14 @@ class Spectra:
         if not self.n_exp:
             raise ValueError("These are the spectra of one exposure, not of a time series.")
         return replace(self, flux=self.flux[i], err=self.err[i], mask=self.mask[i],
+                       norm=None if self.norm is None else self.norm[i],
                        meta=self.meta.exposure(i))
 
     def take_orders(self, order_idx) -> "Spectra":
         """The spectra of the orders at the indices ``order_idx`` (an array) only."""
         return replace(self, **{name: np.take(getattr(self, name), order_idx, axis=-2)
-                                for name in ("wave", "flux", "err", "mask")})
+                                for name in ("wave", "flux", "err", "mask", "norm")
+                                if getattr(self, name) is not None})
 
 
 def _header_mean(header, name: str, *keys, offset: float = 0.0) -> float | None:
@@ -433,7 +441,8 @@ def prepare_spectra(data: Spectra) -> Spectra:
     4. Set a flux that is not finite to 0, and the error of an invalid pixel to ``inf``.
 
     Returns:
-        New :class:`Spectra` with the same ``wave`` and ``meta``.
+        New :class:`Spectra` with the same ``wave`` and ``meta``, and in ``norm`` what each
+        order was divided by.
 
     Raises:
         ValueError: the wavelengths of an order do not increase, or no pixel is left to fit.
@@ -461,4 +470,5 @@ def prepare_spectra(data: Spectra) -> Spectra:
                "Prepared %s orders: %d of %d pixels (%.1f%%) masked.",
                scope, n_masked, mask.size, 100 * n_masked / mask.size)
     return replace(data, flux=np.where(np.isfinite(flux), flux / norm, 0.0),
-                   err=np.where(valid, err / norm, np.inf), mask=mask)
+                   err=np.where(valid, err / norm, np.inf), mask=mask,
+                   norm=norm if data.norm is None else data.norm * norm)

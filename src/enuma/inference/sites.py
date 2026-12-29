@@ -24,6 +24,7 @@ __all__ = [
     "LINE_SHIFT",
     "LINE_SITES",
     "STELLAR_SITES",
+    "SCALAR_SITES",
     "PER_ORDER_SITES",
     "registry",
     "partition_sites",
@@ -184,6 +185,11 @@ _LN_VSINI = _scalar(
                         and fit_config.fit_stellar_vsini))
 #: The sites that act through the stellar template alone.
 STELLAR_SITES = (_RV_SYSTEMIC.name, _LN_VSINI.name)
+#: The sites of a single number: the instrument's ln R model, the shape of its LSF and the
+#: star's RV and ln vsini.
+SCALAR_SITES = (*(site.name for site in (_RESOLUTION_LEVEL, _RESOLUTION_DISPERSION,
+                                         _RESOLUTION_CURVATURE, _LSF_GAMMA, _LSF_TOPHAT)),
+                *STELLAR_SITES)
 
 #: The sites of the line corrections ln(S / S_list), ln(γ / γ_list) and the line shift
 #: (km/s), shared by every exposure of a night.

@@ -120,7 +120,7 @@ def optimize(misfit: Callable[[dict[str, jnp.ndarray]],
              KtSeK: Callable[[dict[str, jnp.ndarray]],
                              Sequence[tuple[np.ndarray, Callable[[], np.ndarray]]]],
              max_iterations: int, tolerance: float
-             ) -> tuple[dict[str, jnp.ndarray], list[float], dict[str, np.ndarray]]:
+             ) -> tuple[dict[str, jnp.ndarray], list[float], dict[str, np.ndarray], bool]:
     """Fit by maximum a posteriori.
 
     Args:
@@ -135,8 +135,9 @@ def optimize(misfit: Callable[[dict[str, jnp.ndarray]],
         tolerance: the decrease of the loss below which the Gauss-Newton step ends the fit.
 
     Returns:
-        ``(x̂, losses, history)``: the best fit ``{site: value}``, the loss at ``x_0`` and
-        after every iteration, and the iterates at the same points, ``{site: trace}``.
+        ``(x̂, losses, history, converged)``: the best fit ``{site: value}``, the loss at
+        ``x_0`` and after every iteration, the iterates at the same points,
+        ``{site: trace}``, and whether the fit converged.
     """
     t_start = time.perf_counter()
     names = tuple(x_0)
@@ -217,4 +218,4 @@ def optimize(misfit: Callable[[dict[str, jnp.ndarray]],
                 len(losses) - 1, time.perf_counter() - t_start, stop)
 
     history = {name: np.stack([s[name] for s in iterates]) for name in names}
-    return sites, losses, history
+    return sites, losses, history, stop == "converged"

@@ -9,6 +9,8 @@ A typical fit::
     fit_config = FitConfig(fit_species=("h2o", "co2"),
                            priors=Priors(resolution=LogNormal(60_000)))
     result = fit_spectrum(data, fit_config)
+    print(result)                               # the best fit with its errors
+    corrected = result.corrected()              # .wave, .flux, .err, .mask
     result.plot()
 
 The forward model and its setup are in ``enuma.model``, the fits in ``enuma.inference``
@@ -17,15 +19,9 @@ and the figures in ``enuma.plotting``.
 
 from enuma.backend import set_device, set_log_level
 from enuma.config import FitConfig
+from enuma.inference.files import load_fit, save_fit
 from enuma.inference.fit import fit_nights, fit_spectrum, fit_timeseries
-from enuma.inference.result import (
-    FitResult,
-    MultiNightResult,
-    load_model_params,
-    save_best_fit_spectrum,
-    save_model_params,
-    telluric_at_airmass,
-)
+from enuma.inference.result import FitResult, MultiNightResult, telluric_at_airmass
 from enuma.model.forward import forward_model, model_flux, telluric_flux
 from enuma.model.setup import setup_model
 from enuma.observation import ObsMetaData, Spectra, load_fits_spectra, prepare_spectra
@@ -51,9 +47,8 @@ __all__ = [
     "fit_nights",
     "FitResult",
     "MultiNightResult",
-    "save_model_params",
-    "load_model_params",
-    "save_best_fit_spectrum",
+    "save_fit",
+    "load_fit",
     "telluric_at_airmass",
     # Lower level
     "setup_model",

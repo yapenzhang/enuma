@@ -7,6 +7,8 @@ or as ``python test_synthetic.py [part of a test's name]``.
 import atexit
 import dataclasses
 import functools
+import json
+import logging
 import os
 import pathlib
 import shutil
@@ -22,10 +24,13 @@ from scipy.special import voigt_profile
 
 import enuma
 from enuma import (FitConfig, LogNormal, ObsMetaData, Priors, Spectra, TemplatePrior,
-                   fit_nights, fit_spectrum, fit_timeseries, load_model_params, model_flux,
+                   fit_nights, fit_spectrum, fit_timeseries, load_fit, model_flux, save_fit,
                    setup_model, telluric_at_airmass, telluric_flux)
+from enuma.inference.files import _write
+from enuma.inference.information import best_fit_information
 from enuma.inference.sites import partition_sites
-from enuma.model.forward import integrated_water_vapour
+from enuma.model.atmosphere import zenith_iwv_mm
+from enuma.model.forward import integrated_water_vapour, layer_properties
 from enuma.state import sites_to_params
 
 SNR, CO2_DEX, R, SHIFT_PIX = 300, 0.02, 70_000, 0.4             # the truth of the simulated spectra
@@ -77,17 +82,18 @@ def _night_config() -> FitConfig:
                                temperature_per_exposure=False)
 
 
-def _simulate(fit_config: FitConfig, n_exp: int = 0, star: bool = False) -> Spectra:
+def _simulate(fit_config: FitConfig, n_exp: int = 0, star: bool = False,
+              wave: np.ndarray = WAVE) -> Spectra:
     """Noisy spectra of the model with CO2 up by CO2_DEX, a resolving power R, every order
     shifted by SHIFT_PIX pixels and ten bad pixels in each, which the mask names: one exposure,
     or a night of ``n_exp``, of a ``star`` with lines 40 % deep if asked."""
-    shape = ((n_exp,) if n_exp else ()) + WAVE.shape
+    shape = ((n_exp,) if n_exp else ()) + wave.shape
     meta = ObsMetaData(
         observatory=(-24.6, -70.4, 2635.0),              # no pointing: the airmass is made up
         airmass=np.linspace(1.1, 1.9, n_exp) if n_exp else 1.3,
         mjd=60000.0 + np.arange(n_exp) / 48 if n_exp else 60000.0,
         baryrv=np.linspace(-15, 15, n_exp) if n_exp else 0.0)
-    data = Spectra(wave=WAVE, flux=np.ones(shape), err=np.full(shape, 1 / SNR), meta=meta)
+    data = Spectra(wave=wave, flux=np.ones(shape), err=np.full(shape, 1 / SNR), meta=meta)
     ctx, config = setup_model(data, fit_config)
     fixed, free = partition_sites(ctx, config, fit_config)
     sites = {**fixed, **free}
@@ -95,8 +101,8 @@ def _simulate(fit_config: FitConfig, n_exp: int = 0, star: bool = False) -> Spec
     sites["resolution_level"] = jnp.full_like(sites["resolution_level"], np.log(R / 1e5))
     sites["wave_coeffs"] = sites["wave_coeffs"].at[..., 0].set(SHIFT_PIX)
     if star:
-        wave = np.asarray(ctx.model_wave)
-        lines = sum(np.exp(-0.5 * ((wave - c) / 0.03) ** 2) for c in np.arange(2184, 2215, 0.9))
+        lines = sum(np.exp(-0.5 * ((np.asarray(ctx.model_wave) - c) / 0.03) ** 2)
+                    for c in np.arange(2184, 2215, 0.9))
         ctx = ctx._replace(stellar_template=jnp.asarray(1 - 0.4 * lines))
         config = config._replace(stellar_enabled=True, stellar_rot_half_width=0)
     flux = np.asarray(model_flux(sites_to_params(sites), ctx, config))
@@ -149,21 +155,166 @@ def test_night():
     assert np.all(np.diff(depth) > 0.003), f"the lines do not deepen with the airmass: {depth}"
 
 
-def test_files_and_reload():
-    data, result, folder = _one_exposure()
-    for name in ("model_params.pkl", "best_fit.npz"):
-        assert (folder / name).exists(), name
-    assert any(folder.glob("*.p[dn][fg]")), "no figure"
-    shift = (np.load(folder / "best_fit.npz")["wave"] - WAVE) / np.gradient(WAVE, axis=-1)
-    assert np.abs(shift - SHIFT_PIX).max() < 0.2, "best_fit.npz without the fitted wavelengths"
-    again = load_model_params(folder / "model_params.pkl", data)
-    assert np.array_equal(model_flux(again.params, again.context, again.config),
-                          model_flux(result.params, result.context, result.config))
+def test_corrected_spectra():
+    """The corrected spectra have the level and the unit of the input, their errors are its
+    noise, and N exposures come out the same."""
+    data, result, _ = _one_exposure()
+    unit = 3e-14
+    scaled = fit_spectrum(dataclasses.replace(data, flux=unit * data.flux, err=unit * data.err),
+                          _config())
+    for fit, level in ((result, 1.0), (scaled, unit), (_night()[1], 1.0)):
+        c = fit.corrected()
+        assert c.wave.shape == c.flux.shape == c.err.shape == c.mask.shape == c.telluric.shape
+        assert not c.mask[..., 300:310].any() and not c.mask[c.telluric < 0.3].any()
+        pull = ((c.flux - level) / c.err)[c.mask]
+        assert abs(pull.mean()) < 0.15 and abs(pull.std() - 1) < 0.1, (pull.mean(), pull.std())
+        shift = (c.wave - WAVE) / np.gradient(WAVE, axis=-1)
+        assert np.abs(shift - SHIFT_PIX).max() < 0.2, "not on the fitted wavelengths"
+        flat = fit.corrected(divide_by="model", min_transmission=0.5)
+        assert abs(flat.flux[flat.mask].mean() - 1) < 0.001
+        assert np.array_equal(flat.mask, c.mask & (c.telluric >= 0.5))
 
 
-def test_night_files():
-    folder = _night()[2]
-    assert (folder / "model_params.pkl").exists() and any(folder.glob("*.p[dn][fg]"))
+def test_companion():
+    """Another object in the slit, on other pixels than the star fitted."""
+    data, result, _ = _one_exposure()
+    own = result.corrected()
+    same = result.corrected(dataclasses.replace(data, flux=1e-3 * data.flux, err=1e-3 * data.err))
+    assert np.array_equal(same.telluric, own.telluric) and np.array_equal(same.wave, own.wave)
+    assert np.allclose(1e3 * same.flux, own.flux, rtol=1e-12, equal_nan=True)
+    # Half a pixel away, and without the first 150 pixels of every order.
+    step = np.gradient(WAVE, axis=-1)
+    wave = (WAVE + 0.5 * step)[:, 150:]
+    other = _simulate(_config(), wave=wave)
+    c = result.corrected(other)
+    pull = ((c.flux - 1) / c.err)[c.mask]
+    assert abs(pull.mean()) < 0.15 and abs(pull.std() - 1) < 0.1, (pull.mean(), pull.std())
+    assert np.allclose(c.wave, own.wave[:, 150:] + 0.5 * step[:, 150:], atol=1e-5)
+    # A shift that varies along the order belongs to the detector, not to the pixels given.
+    bent = result._replace(params=result.params._replace(
+        wave_coeffs=jnp.tile(jnp.array([0.3, 2.0, -1.0]), (len(WAVE), 1))))
+    shift = np.array([np.interp(*o) for o in zip(wave, WAVE, bent.corrected().wave - WAVE)])
+    off = np.abs(bent.corrected(other).wave - wave - shift)[:, :-1]   # the last is off the detector
+    assert off.max() < 1e-6, off.max()
+    exposures = _night()[1].corrected(_simulate(_night_config(), 4, wave=wave))
+    pull = ((exposures.flux - 1) / exposures.err)[exposures.mask]
+    assert abs(pull.std() - 1) < 0.1, pull.std()
+    later = dataclasses.replace(other, meta=dataclasses.replace(other.meta, airmass=1.6))
+    try:
+        result.corrected(later)
+    except ValueError as error:
+        assert "airmass is 1.600, that of the fit 1.300" in str(error), error
+    else:
+        raise AssertionError("the spectrum of another exposure was corrected")
+
+
+def test_summary():
+    data, result, _ = _one_exposure()
+    s = result.summary()
+    assert s.converged and s.reduced_chi2 == result.reduced_chi2()[0]
+    r0, sigma = s.resolving_power
+    assert abs(r0 - R) < 4 * sigma and abs(sigma / 760 - 1) < 0.1, s.resolving_power
+    co2, sigma = s.dry_percent["co2"]
+    assert abs(co2 - 100 * (10 ** CO2_DEX - 1)) < 4 * sigma
+    water, sigma = s.iwv_mm
+    assert water == integrated_water_vapour(result.params, result.context)
+    # The error of the water from the covariance of the whole state vector, gᵀ Ŝ g, with g the
+    # change of the water by a deviation (dex) of each layer.
+    info = best_fit_information(result)
+    vmr = np.asarray(layer_properties(result.params, result.context)[3]["h2o"])
+    g = np.zeros(len(info.KtSeK))
+    g[info.spans["h2o_latent"]] = np.log(10) * np.array(
+        [zenith_iwv_mm(vmr * one, result.context.p_ref_boundaries) for one in np.eye(vmr.size)])
+    half = info.Sa_sqrt.T @ g
+    full = half @ np.linalg.solve(
+        np.eye(g.size) + info.Sa_sqrt.T @ info.KtSeK @ info.Sa_sqrt, half)
+    assert abs(sigma / np.sqrt(full) - 1) < 1e-6, (sigma, np.sqrt(full))
+    assert str(s) == str(result) and "water column" in str(s) and len(repr(result)) < 200
+    held = fit_spectrum(data, dataclasses.replace(_config(), fit_species=("h2o",),
+                                                  fit_resolution=False, max_iterations=0))
+    text = str(held)
+    assert "NOT CONVERGED" in text and "80,000 (held)" in text and "CO2" not in text, text
+    weak = result._replace(profile_info=result.profile_info._replace(dry_sigma_dex={"co2": 0.049}))
+    assert weak.summary().unmeasured == ("co2",) and "(not measured)" in str(weak), str(weak)
+    night = _night()[1].summary()
+    assert night.iwv_mm[0].shape == (4,) and night.iwv_mm[1] > 0 and "[" in str(night)
+
+
+@functools.cache
+def _windowed():
+    return fit_spectrum(_one_exposure()[0],
+                        dataclasses.replace(_config(), fit_windows=((2184, 2194),)))
+
+
+@functools.cache
+def _voigt():
+    return fit_spectrum(_one_exposure()[0], dataclasses.replace(
+        _config(), lsf_profile="voigt", fit_resolution_dispersion=True,
+        fit_resolution_curvature=True, fit_resolution_per_order=True))
+
+
+def _measured_lsf():
+    """A fit with a measured LSF, wider than the prior of R would have it, whose file is gone."""
+    path, v = _folder() / "lsf.txt", np.linspace(-40, 40, 801)
+    np.savetxt(path, np.stack([v, np.exp(-0.5 * (v / (299_792 / 2.355 / R)) ** 2)], axis=1))
+    result = fit_spectrum(_one_exposure()[0], dataclasses.replace(
+        _config(), lsf_kernel_file=str(path)))
+    path.unlink()
+    return result
+
+
+def _equal(a, b) -> bool:
+    """Whether two results, or parts of them, hold the same numbers."""
+    if isinstance(a, dict):
+        return list(a) == list(b) and all(_equal(a[k], b[k]) for k in a)
+    if isinstance(a, tuple):
+        return len(a) == len(b) and all(map(_equal, a, b))
+    return a is b or a == b if a is None or isinstance(a, (str, bool)) else np.array_equal(
+        a, b, equal_nan=True)
+
+
+def test_every_fit_comes_back_from_its_file():
+    """The file alone gives back the same fit, to correct spectra with and to plot."""
+    fits = {"one exposure": _one_exposure()[1], "night": _night()[1], "windowed": _windowed(),
+            "voigt": _voigt(), "measured LSF": _measured_lsf(), "learned": _learned_night()}
+    for name, fit in fits.items():
+        path = _folder() / "fit.npz"
+        _write(fit, str(path))
+        again = load_fit(path)
+        assert again.config == fit.config and again.fit_config == fit.fit_config, name
+        for part in ("sites", "losses", "obs_err", "converged", "profile_info", "scalar_sigma",
+                     "stellar", "free_sites", "obs_mask"):
+            assert _equal(getattr(again, part), getattr(fit, part)), (name, part)
+        assert _equal(again.corrected(), fit.corrected()) and str(again) == str(fit), name
+        assert _equal(again.corrected(divide_by="model"), fit.corrected(divide_by="model")), name
+        file = np.load(path)
+        assert np.array_equal(file["corrected"], fit.corrected().flux, equal_nan=True), name
+        assert json.loads(str(file["info"]))["summary"] == str(fit), name
+        if fit.config.n_exp:
+            again.plot(path.parent)
+            assert any(path.parent.glob("*.p[dn][fg]")), name
+
+
+def test_output_files():
+    for _, _, folder in (_one_exposure(), _night()):
+        assert (folder / "fit.npz").exists() and any(folder.glob("*.p[dn][fg]"))
+    # A run that stops while it writes leaves the earlier file as it is.
+    _, result, folder = _one_exposure()
+    before = (folder / "fit.npz").read_bytes()
+    savez = np.savez
+
+    def stopped(file, **arrays):
+        file.write(b"a part")
+        raise KeyboardInterrupt
+
+    np.savez = stopped
+    try:
+        save_fit(result, folder)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        np.savez = savez
+    assert (folder / "fit.npz").read_bytes() == before and not any(folder.glob("*.part"))
 
 
 def test_other_airmass():
@@ -181,6 +332,19 @@ def test_other_airmass():
     assert np.allclose(wetter, telluric_flux(result.params, ctx, result.config), atol=1e-6)
 
 
+def test_other_airmass_warns_without_the_water():
+    records, handler = [], logging.Handler()
+    handler.emit = lambda record: records.append(record.getMessage())
+    logging.getLogger("enuma").addHandler(handler)
+    try:
+        telluric_at_airmass(_one_exposure()[1], 1.3, iwv_mm=2.0)
+        assert not records, records
+        telluric_at_airmass(_one_exposure()[1], 1.3)
+        assert len(records) == 1 and "iwv_mm" in records[0], records
+    finally:
+        logging.getLogger("enuma").removeHandler(handler)
+
+
 def test_prior_holds_its_site():
     """A prior narrower than what the spectrum measures keeps its site."""
     result = fit_spectrum(_one_exposure()[0], dataclasses.replace(
@@ -189,17 +353,16 @@ def test_prior_holds_its_site():
 
 
 def test_windowed_fit():
-    result = fit_spectrum(_one_exposure()[0],
-                          dataclasses.replace(_config(), fit_windows=((2184, 2194),)))
+    result = _windowed()
     _check_co2(result)                                                       # from the window
     assert 0.9 < result.reduced_chi2()[0] < 1.1                              # of both orders
 
 
 def test_voigt_and_free_resolution_terms():
-    result = fit_spectrum(_one_exposure()[0], dataclasses.replace(
-        _config(), lsf_profile="voigt", fit_resolution_dispersion=True,
-        fit_resolution_curvature=True, fit_resolution_per_order=True))
+    result = _voigt()
     assert 0.9 < result.reduced_chi2()[0] < 1.1
+    assert set(result.scalar_sigma) == {"resolution_level", "resolution_dispersion",
+                                        "resolution_curvature", "ln_lsf_gamma_ratio"}
 
 
 def _learned(rounds: int) -> FitConfig:
@@ -209,9 +372,14 @@ def _learned(rounds: int) -> FitConfig:
                                    stellar_template=TemplatePrior(reference="flat")))
 
 
+@functools.cache
+def _learned_night():
+    return fit_nights([_simulate(_night_config(), 4, star=True)], _learned(1),
+                      initial=[_night()[1]]).nights[0]
+
+
 def test_learned_template():
-    result, = fit_nights([_simulate(_night_config(), 4, star=True)], _learned(1),
-                         initial=[_night()[1]]).nights
+    result = _learned_night()
     _check_co2(result)
     assert result.stellar is not None and 0.5 < result.reduced_chi2()[0] < 1.2
 

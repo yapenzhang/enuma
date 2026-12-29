@@ -1,51 +1,62 @@
-"""Fit results and their persistence: :class:`FitResult` and :class:`MultiNightResult`, the
-pixels the likelihood uses, saving and loading a best fit, and the telluric transmission of
-a fit at other airmasses."""
+"""Fit results: :class:`FitResult` and :class:`MultiNightResult`, the spectra corrected for
+the tellurics, the pixels the likelihood uses, and the telluric transmission of a fit at
+other airmasses."""
 
 import logging
 import os
-import pickle
-from dataclasses import replace
 from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
-from enuma._paths import output_paths
 from enuma.config import FitConfig
 from enuma.inference.lines import LineInfo
 from enuma.inference.profile_modes import ProfileInfo
 from enuma.inference.sites import partition_sites
 from enuma.inference.stellar import StellarTemplate
+from enuma.inference.summary import FitSummary, summarise
 from enuma.model.forward import integrated_water_vapour, model_flux, telluric_flux, telluric_only
 from enuma.model.instrument import corrected_wave
-from enuma.model.lines import subset_lines
-from enuma.model.setup import setup_model
+from enuma.model.setup import on_pixels
 from enuma.observation import Spectra, prepare_spectra
 from enuma.state import ModelConfig, ModelContext, ModelParameters, params_to_sites
 
 __all__ = [
+    "CorrectedSpectra",
     "FitResult",
     "MultiNightResult",
     "likelihood_mask",
-    "save_model_params",
-    "load_model_params",
-    "save_best_fit_spectrum",
-    "save_fit",
     "telluric_at_airmass",
 ]
 
 logger = logging.getLogger(__name__)
 
 
+class CorrectedSpectra(NamedTuple):
+    """Spectra with the telluric absorption divided out (:meth:`FitResult.corrected`), each
+    array ``(O, P)`` for one exposure or ``(N, O, P)`` for N."""
+
+    #: Vacuum wavelength (nm) of every pixel under the fitted wavelength solution.
+    wave: np.ndarray
+    #: Corrected flux, in the unit of the input; NaN where the input has none.
+    flux: np.ndarray
+    #: Its 1σ error from the noise; ``inf`` for an invalid pixel.
+    err: np.ndarray
+    #: ``True`` for the pixels to use.
+    mask: np.ndarray
+    #: The telluric transmission.
+    telluric: np.ndarray
+
+
 class FitResult(NamedTuple):
     """The result of the fit of one exposure or of a night.
 
     It comes from :func:`~enuma.inference.fit.fit_spectrum`,
-    :func:`~enuma.inference.fit.fit_timeseries` or :func:`~enuma.inference.fit.fit_nights`;
+    :func:`~enuma.inference.fit.fit_timeseries` or :func:`~enuma.inference.fit.fit_nights`,
+    or from the file of a fit (:func:`~enuma.inference.files.load_fit`);
     ``model_flux(params, context, config)`` (:func:`~enuma.model.forward.model_flux`)
-    regenerates its best-fit model.
+    regenerates its best-fit model. ``print`` shows its :meth:`summary`.
     """
 
     #: Best-fit (MAP) parameters, free and pinned.
@@ -66,6 +77,10 @@ class FitResult(NamedTuple):
     #: The noise σ of every pixel in ``S_ε``, ``data.err`` with the NewEra template's error
     #: added in quadrature when the fit adds it (``FitConfig.stellar_template_error``).
     obs_err: np.ndarray
+    #: Whether the optimiser converged, rather than stop at ``FitConfig.max_iterations`` or
+    #: after rejected steps: in both stages of a windowed fit, in the last telluric step with
+    #: the learned template.
+    converged: bool = True
     #: Traces ``{site: trace}`` of the free sites at the start and after every iteration, of
     #: stage 1 in a windowed fit, of the last telluric step with the learned template (``None``
     #: without one); ``None`` for a loaded fit.
@@ -80,6 +95,9 @@ class FitResult(NamedTuple):
     #: What the spectrum measures of the line corrections
     #: (:func:`~enuma.inference.lines.line_table` lists them); ``None`` without them.
     line_info: LineInfo | None = None
+    #: Retrieval σ of each free site of a single number, by site (``"resolution_level"``,
+    #: ``"rv_systemic"``, …), for a night's per-exposure one that of the middle exposure.
+    scalar_sigma: dict[str, float] | None = None
 
     @property
     def sites(self) -> dict[str, jnp.ndarray]:
@@ -97,6 +115,60 @@ class FitResult(NamedTuple):
     def obs_mask(self) -> np.ndarray:
         """The pixels the likelihood used (:func:`likelihood_mask`)."""
         return likelihood_mask(self.data, self.fit_config)
+
+    def __repr__(self) -> str:
+        shape = " x ".join(map(str, self.data.flux.shape))
+        return (f"FitResult(flux {shape}, loss {self.losses[-1]:.2f} after "
+                f"{len(self.losses) - 1} iterations; print() shows the best fit)")
+
+    def __str__(self) -> str:
+        return str(self.summary())
+
+    def summary(self) -> FitSummary:
+        """The best fit in physical units with its errors, which a fit logs at its end and
+        ``print`` shows as text."""
+        return summarise(self)
+
+    def corrected(self, companion: Spectra | None = None, *, divide_by: str = "telluric",
+                  min_transmission: float = 0.3) -> CorrectedSpectra:
+        """The spectra with the fitted telluric transmission divided out, on the fitted
+        wavelengths and in the unit of the input.
+
+        Their error is the noise of the data divided likewise, so that it grows as 1/T; the
+        errors of the transmission itself, such as those of the line list, are not in it.
+        They show in the deep lines, which the mask leaves out.
+
+        Args:
+            companion: the spectra of another object in the slit, such as a companion of the
+                star fitted, to correct instead: the same exposures and orders, on pixels
+                that may have other wavelengths. The wavelength shift and the LSF are those
+                fitted to the star.
+            divide_by: ``"telluric"``, or ``"model"`` for the whole model, star and continuum
+                included, which leaves 1 but for what the model does not hold, such as the
+                lines of a planet.
+            min_transmission: the transmission below which the mask leaves a pixel out,
+                besides those that the mask of the data does.
+        """
+        if divide_by not in ("telluric", "model"):
+            raise ValueError(f"divide_by must be 'telluric' or 'model'; got {divide_by!r}.")
+        params, ctx, config, data = self.params, self.context, self.config, self.data
+        if companion is not None:
+            if divide_by == "model":
+                raise ValueError("divide_by='model' takes no companion: the model holds the "
+                                 "star that was fitted.")
+            data = prepare_spectra(companion)
+            _check_companion(data, self)
+            ctx, config = on_pixels(ctx, config, data.wave)
+        telluric = np.asarray(telluric_flux(params, ctx, config))
+        divisor = (telluric / data.norm if divide_by == "telluric"
+                   else np.asarray(model_flux(params, ctx, config)))
+        divisor = np.where(divisor > 0, divisor, np.nan)
+        # prepare_spectra set a flux that is not finite to 0 and its error to inf.
+        flux = np.where((data.flux == 0) & np.isinf(data.err), np.nan, data.flux)
+        wave = np.array(np.broadcast_to(corrected_wave(params, ctx), flux.shape))
+        return CorrectedSpectra(wave, flux / divisor, data.err / divisor,
+                                data.mask & (telluric >= min_transmission) & (divisor > 0),
+                                telluric)
 
     def plot(self, output_dir: str | os.PathLike = ".", *, suffix: str = "",
              model: np.ndarray | None = None, telluric: np.ndarray | None = None) -> None:
@@ -157,117 +229,29 @@ def likelihood_mask(data: Spectra, fit_config: FitConfig) -> np.ndarray:
     return data.mask & (data.flux >= fit_config.saturation_mask_threshold)
 
 
-# The context fields that load_model_params, which sets the model up without the star, may not
-# give back: the profile modes, the star's template, the barycentric RV of a single exposure
-# and, after a windowed fit, the ln R references of its stage 1.
-_SAVED_CONTEXT = ("temp_basis", "h2o_basis", "baryrv", "stellar_template", "res_ref")
-# The fields of FitResult that save_model_params keeps as they are.
-_SAVED_FIELDS = ("losses", "config", "fit_config", "stellar", "stellar_history",
-                 "profile_info", "line_info", "obs_err")
-
-
-def save_model_params(result: FitResult, path: str | os.PathLike) -> None:
-    """Save the best fit of ``result``, of one exposure or of N, as a pickle file from
-    which :func:`load_model_params` rebuilds the result."""
-    ctx, tables = result.context, result.context.line_tables
-    arrays = jax.device_get({
-        "params": result.params._asdict(),
-        "context": {name: getattr(ctx, name) for name in _SAVED_CONTEXT},
-        "line_keys": (None if tables is None
-                      else (tables.lines.key, tables.shape_lines.key))})
-    with open(os.path.expanduser(path), "wb") as f:
-        pickle.dump({**arrays, "mask": result.data.mask,
-                     **{name: getattr(result, name) for name in _SAVED_FIELDS}}, f)
-
-
-def load_model_params(path: str | os.PathLike, data: Spectra) -> FitResult:
-    """The :class:`FitResult` of the best fit saved by :func:`save_model_params`.
-
-    Args:
-        path: the fit's ``model_params.pkl``.
-        data: the spectra the fit was given, as
-            :func:`~enuma.observation.load_fits_spectra` returns them or built by hand;
-            they are prepared again and take the mask the fit used.
-
-    Returns:
-        The fit's result, its model set up again for ``data`` with the saved fit
-        configuration, which loads the opacity grids, the line tables and the reference
-        atmosphere.
-    """
-    with open(os.path.expanduser(path), "rb") as f:
-        saved = pickle.load(f)
-    # Files from before the refactor hold no mask. In later ones n_layers counted the layer
-    # boundaries, one more than the profile modes have rows.
-    if "mask" not in saved or len(saved["context"]["temp_basis"]) != saved["fit_config"].n_layers:
-        raise ValueError(f"{path} was saved by an older version of enuma, whose files can no "
-                         "longer be loaded: run the fit again.")
-    data = prepare_spectra(data)
-    if data.flux.shape != saved["mask"].shape:
-        raise ValueError(f"data are not the spectra fitted in {path}: their flux is "
-                         f"{data.flux.shape}, not {saved['mask'].shape}. Load them as for "
-                         "the fit, from the same file with the same wave_range.")
-    data = replace(data, mask=saved["mask"])
-    fit_config = saved["fit_config"]
-
-    # Without the star: the saved template replaces the one setup would load.
-    context, _ = setup_model(data, replace(fit_config, stellar_enabled=False))
-    # The lines the fit corrected, of those the line tables hold; none when it corrected
-    # none.
-    tables = None
-    if saved["line_keys"] is not None:
-        keys_s, keys_w = saved["line_keys"]
-        keep_s = np.isin(context.line_tables.lines.key, keys_s)
-        keep_w = np.isin(context.line_tables.shape_lines.key, keys_w)
-        if keep_s.sum() != keys_s.size or keep_w.sum() != keys_w.size:
-            raise ValueError(f"The lines corrected in {path} are not all in the line "
-                             "tables: they changed since the fit.")
-        tables = subset_lines(context.line_tables, keep_s, keep_w)
-    context = context._replace(line_tables=tables, **jax.device_put(saved["context"]))
-
-    # JAX's tree functions sort dict keys: the dry species go back in the fit's order.
-    params = jax.device_put(ModelParameters(**saved["params"]))
-    params = params._replace(dry_vmr_scalars={s: params.dry_vmr_scalars[s]
-                                              for s in fit_config.dry_species})
-    return FitResult(params=params, data=data, context=context,
-                     **{name: saved[name] for name in _SAVED_FIELDS})
-
-
-def save_best_fit_spectrum(result: FitResult, path: str | os.PathLike, *,
-                           model: np.ndarray | None = None,
-                           telluric: np.ndarray | None = None) -> None:
-    """Save the best-fit spectrum of one exposure or of N as an ``.npz`` file.
-
-    Its arrays are ``wave``, the pixels' wavelengths under the fitted wavelength solution
-    (:func:`~enuma.model.instrument.corrected_wave`); ``flux``, the normalised flux the fit
-    used; ``model``, the full model (:func:`~enuma.model.forward.model_flux`);
-    ``telluric``, the telluric transmission alone
-    (:func:`~enuma.model.forward.telluric_flux`); and ``mask``, the pixels the likelihood
-    used. ``model`` and ``telluric`` are computed unless given.
-    """
-    params, ctx, config = result.params, result.context, result.config
-    if model is None:
-        model = model_flux(params, ctx, config)
-    if telluric is None:
-        telluric = telluric_flux(params, ctx, config)
-    np.savez(os.path.expanduser(path), wave=corrected_wave(params, ctx), flux=result.data.flux,
-             model=model, telluric=telluric, mask=result.obs_mask)
-
-
-def save_fit(result: FitResult, output_dir: str | os.PathLike, *, suffix: str = "") -> None:
-    """Write the outputs of a fit into ``output_dir``, created if needed.
-
-    They are the best fit (``model_params.pkl``), the best-fit spectrum (``best_fit.npz``),
-    the learned template if any (``stellar_template.npz``) and the diagnostic plots, every
-    file name ending in ``_<suffix>`` when ``suffix`` is given.
-    """
-    path = output_paths(output_dir, suffix)
-    model = np.asarray(model_flux(result.params, result.context, result.config))
-    telluric = np.asarray(telluric_flux(result.params, result.context, result.config))
-    save_model_params(result, path("model_params.pkl"))
-    save_best_fit_spectrum(result, path("best_fit.npz"), model=model, telluric=telluric)
-    if result.stellar is not None:
-        result.stellar.save(path("stellar_template.npz"))
-    result.plot(output_dir, suffix=suffix, model=model, telluric=telluric)
+def _check_companion(data: Spectra, result: FitResult) -> None:
+    """Raise unless ``data`` has the exposures, by their airmass, and the orders of the spectra
+    ``result`` fitted, in the same sequence, on wavelengths that its model covers."""
+    fitted, model_wave = result.data, np.asarray(result.context.model_wave)
+    if data.flux.shape[:-1] != fitted.flux.shape[:-1]:
+        raise ValueError("The companion must have the exposures and orders of the fit, flux "
+                         f"{fitted.flux.shape[:-1] + ('P',)}; got {data.flux.shape}.")
+    if data.meta.airmass is not None and fitted.meta.airmass is not None:
+        airmass, fit_airmass = np.ravel(data.meta.airmass), np.ravel(fitted.meta.airmass)
+        i = np.argmax(np.abs(airmass - fit_airmass))
+        if abs(airmass[i] - fit_airmass[i]) > 0.01:
+            raise ValueError("The companion must come from the exposures fitted: its airmass is "
+                             f"{airmass[i]:.3f}, that of the fit {fit_airmass[i]:.3f}. For the "
+                             "spectrum of another exposure, use telluric_at_airmass.")
+    middle = data.wave.mean(axis=1)
+    wrong = np.flatnonzero(
+        (middle < fitted.wave[:, 0]) | (middle > fitted.wave[:, -1])
+        | (data.wave[:, 0] < model_wave[0]) | (data.wave[:, -1] > model_wave[-1]))
+    if wrong.size:
+        spans = [f"{wave[wrong[0], 0]:.1f}-{wave[wrong[0], -1]:.1f} nm"
+                 for wave in (data.wave, fitted.wave)]
+        raise ValueError("The companion must have the orders of the fit in the same sequence: "
+                         f"its order {wrong[0]} spans {spans[0]}, that of the fit {spans[1]}.")
 
 
 def telluric_at_airmass(result: FitResult, airmass: float | np.ndarray, *,
@@ -279,13 +263,13 @@ def telluric_at_airmass(result: FitResult, airmass: float | np.ndarray, *,
 
     Args:
         result: the fit (:func:`~enuma.inference.fit.fit_spectrum`, or
-            :func:`load_model_params` for a saved one).
+            :func:`~enuma.inference.files.load_fit` for a saved one).
         airmass: the airmass, a scalar or an array.
         iwv_mm: the zenith integrated water vapour (mm) to scale the fitted H2O profile to,
             keeping its shape: a scalar or an array that broadcasts with ``airmass``, such
             as the science frames' ``ObsMetaData.iwv_mm``, on the scale of
             :func:`~enuma.model.forward.integrated_water_vapour`. ``None`` keeps the fitted
-            profile.
+            profile, with a warning: water changes within the hour.
 
     Returns:
         The transmission on the fitted pixels, ``(O, P)``, with the broadcast shape of
@@ -311,6 +295,10 @@ def telluric_at_airmass(result: FitResult, airmass: float | np.ndarray, *,
         shape = np.broadcast_shapes(shape, iwv.shape)
         h2o_scale = np.broadcast_to(iwv / fitted_iwv, shape)
         h2o_ref = np.asarray(ctx.vmr_ref_centers["h2o"])
+    elif "h2o" in ctx.vmr_ref_centers:
+        logger.warning("The water column stays that of the fitted exposure, %.2f mm. It changes "
+                       "within the hour: give iwv_mm, that of the science exposure.",
+                       integrated_water_vapour(params, ctx))
     if config.wind_enabled:
         logger.warning("The line-of-sight winds stay those of the fitted pointing.")
 

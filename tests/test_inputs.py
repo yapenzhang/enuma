@@ -5,6 +5,7 @@ Run them with ``pytest tests``, or as ``python test_inputs.py``.
 """
 
 import contextlib
+import dataclasses
 import io
 import logging
 import pathlib
@@ -15,8 +16,8 @@ import numpy as np
 from astropy.io import fits
 
 import enuma
-from enuma import (FitConfig, LogNormal, ObsMetaData, Priors, Spectra, load_fits_spectra,
-                   load_model_params, prepare_spectra)
+from enuma import (FitConfig, LogNormal, ObsMetaData, Priors, Spectra, load_fit,
+                   load_fits_spectra, prepare_spectra)
 
 enuma.set_log_level("ERROR")
 
@@ -145,13 +146,24 @@ def test_kernel_widths_follow_the_priors():
 
 
 def test_result_files_of_older_versions():
-    counted_boundaries = {"mask": None, "fit_config": FitConfig(n_layers=50),
-                          "context": {"temp_basis": np.zeros((49, 2))}}
     with tempfile.TemporaryDirectory() as folder:
-        path = pathlib.Path(folder) / "model_params.pkl"
-        for saved in ({"format": 1}, counted_boundaries):
-            path.write_bytes(pickle.dumps(saved))
-            _raises(ValueError, "older version", load_model_params, path, None)
+        pickled, spectrum = pathlib.Path(folder, "model_params.pkl"), pathlib.Path(folder, "b.npz")
+        pickled.write_bytes(pickle.dumps({"params": np.zeros(3)}))
+        np.savez(spectrum, wave=np.zeros(3), model=np.zeros(3))
+        cut = pathlib.Path(folder, "cut.npz")
+        cut.write_bytes(spectrum.read_bytes()[:200])
+        for path in (pickled, spectrum, cut):
+            _raises(ValueError, "run the fit again", load_fit, path)
+
+
+def test_spectra_keep_their_unit():
+    raw = _spectra(flux=np.full((2, 100), 5e-14), err=np.full((2, 100), 5e-16))
+    data = prepare_spectra(raw)
+    twice = prepare_spectra(data)                               # as a fit does with prepared ones
+    for prepared in (data, twice, data.take_orders([1])):
+        assert np.allclose(prepared.flux * prepared.norm, 5e-14, rtol=1e-12, atol=0)
+    _raises(ValueError, "norm", dataclasses.replace, data, flux=np.ones((3, 2, 100)),
+            err=np.ones((3, 2, 100)), mask=None)
 
 
 def test_lsf_width_varies_smoothly():

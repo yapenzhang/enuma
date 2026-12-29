@@ -18,12 +18,13 @@ import numpy as np
 from enuma.backend import on_device
 from enuma.config import FitConfig
 from enuma.constants import C_KMS, FWHM_PER_SIGMA, R_UNIT
+from enuma.inference.files import save_fit
 from enuma.inference.information import best_fit_information, gauss_newton_blocks
 from enuma.inference.lines import line_posterior, select_lines
 from enuma.inference.optimizer import optimize
 from enuma.inference.profile_modes import profile_posterior, select_profile_modes
-from enuma.inference.result import FitResult, MultiNightResult, likelihood_mask, save_fit
-from enuma.inference.sites import PER_ORDER_SITES, partition_sites, registry
+from enuma.inference.result import FitResult, MultiNightResult, likelihood_mask
+from enuma.inference.sites import PER_ORDER_SITES, SCALAR_SITES, partition_sites, registry
 from enuma.inference.stellar import TemplateSolver, mask_order_overlaps
 from enuma.model.forward import model_flux
 from enuma.model.instrument import resolving_power
@@ -247,7 +248,7 @@ class FitProblem(NamedTuple):
             return gauss_newton_blocks(params, self.context, self.config,
                                        self.obs_err, self.obs_mask, names)
 
-        opt_sites, losses, param_history = optimize(
+        opt_sites, losses, param_history, converged = optimize(
             misfit, x_0=self.init_values,
             x_a={name: loc for name, (loc, _) in prior.items()},
             Sa_inv={name: scale ** -2.0 for name, (_, scale) in prior.items()},
@@ -257,7 +258,19 @@ class FitProblem(NamedTuple):
             params=sites_to_params({**opt_sites, **self.fixed_values}), losses=losses,
             data=self.data, context=self.context, config=self.config,
             fit_config=self.fit_config, obs_err=np.asarray(self.obs_err),
-            param_history=param_history)
+            converged=converged, param_history=param_history)
+
+
+def _with_errors(result: FitResult) -> FitResult:
+    """``result`` with what it measures of the atmosphere, the line corrections and the scalar
+    sites, all from one linearisation about its best fit."""
+    information = best_fit_information(result)
+    return result._replace(
+        profile_info=profile_posterior(result, information=information),
+        line_info=(None if result.context.line_tables is None
+                   else line_posterior(result, information=information)),
+        scalar_sigma={name: float(information.posterior_sigma(name)[0])
+                      for name in result.free_sites if name in SCALAR_SITES})
 
 
 def _fit_windowed(data: Spectra, fit_config: FitConfig) -> FitResult:
@@ -266,7 +279,8 @@ def _fit_windowed(data: Spectra, fit_config: FitConfig) -> FitResult:
     Stage 1 fits the full model on the window orders; stage 2 fits the per-order sites of the
     other orders (the continuum, the wavelength solution and, with
     ``fit_resolution_per_order``, their departures in R) and holds every other site. What the
-    fit measures of the atmosphere (``profile_info``) is what stage 1 does.
+    fit measures of the atmosphere and of R₀ (``profile_info``, ``scalar_sigma``) is what
+    stage 1 does.
     """
     o_min, o_max = data.wave.min(axis=-1), data.wave.max(axis=-1)      # (O,)
     in_window = np.zeros(o_min.size, dtype=bool)
@@ -284,8 +298,8 @@ def _fit_windowed(data: Spectra, fit_config: FitConfig) -> FitResult:
 
     logger.info("Stage 1: fit windows %s, %d/%d orders.",
                 list(fit_config.fit_windows), order_idx.size, in_window.size)
-    stage1 = FitProblem.build(data.take_orders(order_idx), fit_config,
-                              opacities=opacities).solve()
+    stage1 = _with_errors(FitProblem.build(data.take_orders(order_idx), fit_config,
+                                           opacities=opacities).solve())
 
     # Stage 2 starts from stage 1's sites on every order, the per-order sites of the other
     # orders at their defaults.
@@ -304,8 +318,10 @@ def _fit_windowed(data: Spectra, fit_config: FitConfig) -> FitResult:
                             profile_ctx=stage1.context,
                             pinned={name: value for name, value in sites.items()
                                     if name not in PER_ORDER_SITES})
+    converged = stage1.converged
     if rest.init_values:
-        fitted = rest.solve().sites
+        stage2 = rest.solve()
+        fitted, converged = stage2.sites, converged and stage2.converged
         for name in rest.init_values:               # the per-order sites: the others are pinned
             sites[name] = sites[name].at[..., rest_idx, :].set(fitted[name])
 
@@ -314,8 +330,9 @@ def _fit_windowed(data: Spectra, fit_config: FitConfig) -> FitResult:
     obs_err[..., rest_idx, :] = np.asarray(rest.obs_err)
     return FitResult(
         params=sites_to_params(sites), losses=stage1.losses, data=data, context=context,
-        config=config, fit_config=fit_config, obs_err=obs_err,
-        param_history=stage1.param_history, profile_info=profile_posterior(stage1))
+        config=config, fit_config=fit_config, obs_err=obs_err, converged=converged,
+        param_history=stage1.param_history, profile_info=stage1.profile_info,
+        scalar_sigma=stage1.scalar_sigma)
 
 
 # The per-order instrument coefficients checked against their priors after a fit: each
@@ -393,18 +410,11 @@ def _warn_cut_kernels(result: FitResult) -> None:
 
 
 def _assess(result: FitResult) -> FitResult:
-    """``result`` with what it measures of the profiles and the line corrections; logs its
-    quality and resolving power and checks its instrument coefficients."""
-    # With line corrections both posteriors take the one linearisation about the best fit.
-    information = (best_fit_information(result) if result.context.line_tables is not None
-                   else None)
+    """``result`` with what it measures (:func:`_with_errors`); logs its summary and
+    resolving power and checks its instrument coefficients."""
     if result.profile_info is None:                 # a windowed fit has that of its stage 1
-        result = result._replace(profile_info=profile_posterior(result, information=information))
-    if information is not None:
-        result = result._replace(line_info=line_posterior(result, information=information))
-    red_chi2, n_pix, n_free = result.reduced_chi2()
-    logger.info("Best fit: reduced chi2 = %.3f (%d pixels, %.0f free parameters).",
-                red_chi2, n_pix, n_free)
+        result = _with_errors(result)
+    logger.info("Best fit: %s", result.summary())
     if result.config.lsf_profile != "custom":
         # The ln R model (enuma.model.instrument.resolving_power).
         p = result.params
@@ -439,11 +449,11 @@ def fit_spectrum(data: Spectra, fit_config: FitConfig, *,
         data: the spectra of one exposure (:func:`~enuma.observation.load_fits_spectra`);
             the fit masks and normalises them (:func:`~enuma.observation.prepare_spectra`).
         fit_config: what to fit, the priors and the optimiser settings.
-        output_dir: directory, created if needed, for the best fit (``model_params.pkl``),
-            the best-fit spectrum (``best_fit.npz``) and the diagnostic plots
-            (:func:`~enuma.inference.result.save_fit`); ``None`` writes nothing.
+        output_dir: directory, created if needed, for the fit with its spectra (``fit.npz``,
+            which :func:`~enuma.inference.files.load_fit` reads) and the diagnostic plots
+            (:func:`~enuma.inference.files.save_fit`); ``None`` writes nothing.
         suffix: ends every file name, before the extension: ``suffix="zetCMa"`` writes
-            ``model_params_zetCMa.pkl``, so that several fits can share one directory.
+            ``fit_zetCMa.npz``, so that several fits can share one directory.
 
     Returns:
         The :class:`~enuma.inference.result.FitResult`.
@@ -630,6 +640,7 @@ def fit_nights(datasets: Sequence[Spectra], fit_config: FitConfig, *,
     history: list[dict] = []
     traces = [None] * len(problems)              # param_history of the latest telluric step
     losses: list[list[float]] = [[] for _ in problems]
+    converged = [True] * len(problems)           # and whether that step converged
     n_rounds = fit_config.stellar_em_iterations
     for r in itertools.count():
         final = r >= n_rounds
@@ -660,7 +671,7 @@ def fit_nights(datasets: Sequence[Spectra], fit_config: FitConfig, *,
             res = problem._replace(
                 context=solver.context(i),
                 init_values={k: sites[i][k] for k in problem.init_values}).solve()
-            sites[i], traces[i] = res.sites, res.param_history
+            sites[i], traces[i], converged[i] = res.sites, res.param_history, res.converged
             losses[i].extend(res.losses)
             mstep_loss.append(float(res.losses[-1]))
         history[-1]["mstep_loss"] = mstep_loss
@@ -672,7 +683,7 @@ def fit_nights(datasets: Sequence[Spectra], fit_config: FitConfig, *,
         nights.append(_assess(FitResult(
             params=sites_to_params(sites[i]), losses=losses[i], data=datasets[i],
             context=solver.context(i), config=problem.config, fit_config=fit_config,
-            obs_err=np.asarray(problem.obs_err), param_history=traces[i],
+            obs_err=np.asarray(problem.obs_err), converged=converged[i], param_history=traces[i],
             stellar=stellar._replace(dofs=float(solver.dofs[i])), stellar_history=history)))
     return MultiNightResult(nights=tuple(nights), stellar=stellar, history=history,
                             initial=initial)

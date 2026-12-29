@@ -23,8 +23,11 @@ from enuma.inference.information import (
     Information,
     best_fit_information,
     information_at,
+    middle_exposure,
 )
 from enuma.inference.sites import partition_sites
+from enuma.model.atmosphere import zenith_iwv_mm
+from enuma.model.forward import layer_properties
 from enuma.state import DRY_PREFIX, ModelConfig, ModelContext, sites_to_params
 
 __all__ = [
@@ -118,6 +121,9 @@ class ProfileInfo(NamedTuple):
     h2o_dofs: float
     #: The number of modes of H2O the fit retrieved.
     h2o_modes: int
+    #: Retrieval σ of the water column (mm), for a night that of its middle exposure; NaN
+    #: without H2O in the model.
+    iwv_sigma_mm: float
     #: Retrieval σ (dex) of each free dry-species column offset, by species.
     dry_sigma_dex: dict[str, float]
     #: Prior σ (dex) of each free dry-species column offset, by species.
@@ -141,7 +147,7 @@ def profile_posterior(result, *, information: Information | None = None) -> Prof
     if info is None and (dry or any(site in free for _, site, _ in PROFILES)):
         info = best_fit_information(result)
     t_ref = np.asarray(ctx.t_ref_centers)
-    fields = {}
+    fields = {"iwv_sigma_mm": np.nan}
     for _, site, prefix in PROFILES:
         Sa_sqrt = np.asarray(getattr(ctx, f"{prefix}_prior_chol"))
         # K_kᵀ S_y⁻¹ K_k, none for a pinned profile.
@@ -160,6 +166,13 @@ def profile_posterior(result, *, information: Information | None = None) -> Prof
             f"{prefix}_dofs": float(np.sum(lam2 / (1.0 + lam2))),
             f"{prefix}_modes": np.shape(getattr(ctx, f"{prefix}_basis"))[1] if site in free else 0,
         })
+        if prefix == "h2o" and "h2o" in ctx.vmr_ref_centers:
+            # The water column is linear in the VMRs, which change by ln 10 per dex.
+            p, c, _, _ = middle_exposure(result.params, ctx, result.config, result.obs_err,
+                                         result.obs_mask)
+            vmr = np.asarray(layer_properties(p, c)[3]["h2o"])
+            fields["iwv_sigma_mm"] = float(np.log(10.0) * np.linalg.norm(
+                [zenith_iwv_mm(vmr * column, c.p_ref_boundaries) for column in Shat_sqrt.T]))
     return ProfileInfo(
         z_km=np.asarray(ctx.z_centers) / CM_PER_KM, **fields,
         dry_sigma_dex={s: float(info.posterior_sigma(f"{DRY_PREFIX}{s}")[0]) for s in dry},
